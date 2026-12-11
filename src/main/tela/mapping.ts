@@ -10,15 +10,35 @@ export interface RefBundle {
   mask?: string
 }
 
-const withCommon = (gen: NodeGen): Partial<TelaVideoRequest> => ({
-  sampler: gen.sampler || 'auto',
-  steps: Number.isFinite(gen.steps) ? gen.steps : 0,
-  cfg: Number.isFinite(gen.cfg) ? gen.cfg : 1,
-  seed: Number.isFinite(gen.seed) ? gen.seed : -1,
-  batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
-  batch_seed_mode: gen.batchSeedMode || 'random',
-  ...(gen.lora ? { lora: gen.lora, lora_strength: gen.loraStrength ?? 1 } : {})
-})
+/**
+ * 没选配方时，LoRA 不该再带上任何配方的痕迹。
+ * 历史画布里存过「取消配方但 lora 残留」的节点，这类跨线组合会被 Tela 的防呆直接拦下，
+ * 整个任务失败；这里按当前路线摘掉明显跨线的残留，任务照常跑。
+ */
+function stripStaleLora(lora: string, submode?: string): string {
+  if (!lora) return ''
+  // 没选配方时，只有用户在专家面板手选的权重文件名才该留下；
+  // auto_xxx 这类别名只可能来自配方「自动 LoRA」，属于取消后的残留。
+  if (!/\.(safetensors|ckpt|pt|pth|bin)$/i.test(lora)) return ''
+  const route = String(submode ?? '')
+  const low = lora.toLowerCase()
+  if (route === 'fl2va' && low.includes('ref2va')) return ''
+  if (route === 'multiref' && low.includes('fl2va')) return ''
+  return lora
+}
+
+const withCommon = (gen: NodeGen): Partial<TelaVideoRequest> => {
+  const lora = gen.recipeId ? gen.lora ?? '' : stripStaleLora(gen.lora ?? '', gen.submode)
+  return {
+    sampler: gen.sampler || 'auto',
+    steps: Number.isFinite(gen.steps) ? gen.steps : 0,
+    cfg: Number.isFinite(gen.cfg) ? gen.cfg : 1,
+    seed: Number.isFinite(gen.seed) ? gen.seed : -1,
+    batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
+    batch_seed_mode: gen.batchSeedMode || 'random',
+    ...(lora ? { lora, lora_strength: gen.loraStrength ?? 1 } : {})
+  }
+}
 
 /**
  * 配方采样参数透传：knots / spark_* / step_cache / window_* 等只在 Tela 侧解释，
@@ -76,6 +96,14 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
   for (const k of RECIPE_KEYS) {
     const v = raw[k]
     if (v !== undefined && v !== null && v !== '') out[k] = v
+  }
+  // 取消配方后残留的第二个 LoRA 同样是跨线隐患
+  if (!gen.recipeId && typeof out.lora2 === 'string') {
+    out.lora2 = stripStaleLora(out.lora2, gen.submode)
+    if (!out.lora2) {
+      delete out.lora2
+      delete out.lora2_strength
+    }
   }
   return out
 }

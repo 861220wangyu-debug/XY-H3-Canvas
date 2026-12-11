@@ -16,6 +16,19 @@ import { TelaExpert } from './TelaExpert'
 
 const SEL = 'h-6 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
 
+/** 配方写进 recipeParams 的「路线 / 权重」键：混挂会被 Tela 防呆直接拦下 */
+const STALE_RECIPE_KEYS = [
+  'lora',
+  'lora_strength',
+  'lora2',
+  'lora2_strength',
+  'lora_mode',
+  'checkpoint',
+  'text_encoder',
+  'image_vae',
+  'denoise'
+]
+
 /**
  * Tela 通道参数条（画布节点级）。
  * 只放「有语义」的档位：子模式 / 画幅 / 像素档 / 时长 / 采样器 / 步数 / CFG / 种子 / 批量 / 配方。
@@ -78,22 +91,55 @@ export function TelaParams({
 
   const recipe = useMemo(() => recipes.find((r) => r.id === gen.recipeId), [recipes, gen.recipeId])
 
+  /**
+   * 取消配方：配方带进来的参数必须一起撤掉。
+   * 以前只清 recipeId，recipeParams 与 gen.lora 留在节点上继续往后端送，
+   * 于是「底座 FL2VA + REF2VA 的 LoRA」这种跨线组合被防呆拦截，每次生成都失败。
+   */
+  const clearRecipe = (extra?: Partial<NodeGen>): void => {
+    const prev = recipes.find((r) => r.id === gen.recipeId)
+    const prevParams = (prev?.params ?? {}) as Record<string, unknown>
+    const rp = { ...(gen.recipeParams ?? {}) }
+    for (const k of Object.keys(prevParams)) delete rp[k]
+    // 节点上没有配方记录（老画布的残留、或列表还没拉回来）时，没人告诉我们配方写过哪些键。
+    // 这种情况只摘「路线 / 权重」这几项：这是会被 Tela 防呆拦下的元凶，
+    // 而 shift/knots/spark/cache 这类纯调优值多半是专家面板手调的，留着无害。
+    if (!prev) for (const k of STALE_RECIPE_KEYS) delete rp[k]
+    const had = (k: string): boolean => !prev || k in prevParams // 列表没拉到就整块清，别留错误 LoRA
+    set({
+      recipeId: '',
+      recipeParams: Object.keys(rp).length ? rp : undefined,
+      ...(had('lora') ? { lora: undefined } : {}),
+      ...(had('lora_strength') ? { loraStrength: undefined } : {}),
+      ...(had('sampler') ? { sampler: undefined } : {}),
+      ...(had('steps') ? { steps: undefined } : {}),
+      ...(had('cfg') ? { cfg: undefined } : {}),
+      ...(extra ?? {})
+    })
+  }
+
   const applyRecipe = (id: string): void => {
     const hit = recipes.find((r) => r.id === id)
     if (!hit) {
-      set({ recipeId: '' })
+      clearRecipe()
       return
     }
-    const p = hit.params ?? {}
+    const p = (hit.params ?? {}) as Record<string, unknown>
+    // 换配方时先把上一个配方写进去的键摘掉，否则 A 的 LoRA 会带到 B 上
+    const prevParams = (recipes.find((r) => r.id === gen.recipeId)?.params ?? {}) as Record<string, unknown>
+    const rp = { ...(gen.recipeParams ?? {}) }
+    for (const k of Object.keys(prevParams)) delete rp[k]
+    Object.assign(rp, p)
     set({
       recipeId: id,
       // 原样透传：knots / spark_* / step_cache / window_* 等采样细节由 Tela 解释
-      recipeParams: p,
-      ...(typeof p.sampler === 'string' ? { sampler: p.sampler } : {}),
-      ...(typeof p.steps === 'number' ? { steps: p.steps } : {}),
-      ...(typeof p.cfg === 'number' ? { cfg: p.cfg } : {}),
-      ...(typeof p.lora === 'string' ? { lora: p.lora } : {}),
-      ...(typeof p.lora_strength === 'number' ? { loraStrength: p.lora_strength } : {}),
+      recipeParams: rp,
+      // 新配方没带的采样项回落到全局默认，不继承上一个配方的值
+      sampler: typeof p.sampler === 'string' ? p.sampler : undefined,
+      steps: typeof p.steps === 'number' ? p.steps : undefined,
+      cfg: typeof p.cfg === 'number' ? p.cfg : undefined,
+      lora: typeof p.lora === 'string' ? p.lora : undefined,
+      loraStrength: typeof p.lora_strength === 'number' ? p.lora_strength : undefined,
       ...(typeof p.aspect === 'string' ? { aspect: p.aspect } : {}),
       ...(typeof p.mp === 'string' ? { mp: p.mp } : {}),
       ...(typeof p.seconds === 'number' ? { seconds: p.seconds } : {})
@@ -119,7 +165,12 @@ export function TelaParams({
           className={SEL}
           value={current}
           title={submodes.find((s) => s.id === current)?.hint}
-          onChange={(e) => set({ submode: e.target.value })}
+          onChange={(e) => {
+            const next = e.target.value
+            // 换底座 = 换路线，旧配方（含它的 LoRA）大概率跨线，留着只会被 Tela 拦下
+            if (gen.recipeId) clearRecipe({ submode: next })
+            else set({ submode: next })
+          }}
         >
           {submodes.map((s) => (
             <option key={s.id} value={s.id}>
@@ -242,7 +293,7 @@ export function TelaParams({
             className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11px] ${
               gen.recipeId ? 'text-white/60 hover:bg-white/6' : 'bg-white/10 text-white'
             }`}
-            onClick={() => set({ recipeId: '' })}
+            onClick={() => clearRecipe()}
           >
             不使用配方（走全局默认）
           </button>
