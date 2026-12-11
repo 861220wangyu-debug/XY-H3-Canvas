@@ -38,12 +38,13 @@ export function TelaParams({
   const backend = gen.backend ?? config?.gen.backend ?? 'tela'
 
   useEffect(() => {
-    if (backend !== 'tela' || !open) return
+    // 面板一出现就拉一次：配方名要显示在按钮上，不能等下拉展开才知道自己选了什么
+    if (backend !== 'tela' || !isVideo) return
     void window.api.tela
       .recipes()
       .then(setRecipes)
       .catch(() => setRecipes([]))
-  }, [backend, open])
+  }, [backend, isVideo])
 
   const submodes = isVideo ? VIDEO_SUBMODES : IMAGE_SUBMODES
   const mps = isVideo ? VIDEO_MPS : IMAGE_MPS
