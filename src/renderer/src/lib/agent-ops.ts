@@ -37,7 +37,7 @@ export const ALLOWED_VISION_KEYS = ['style', 'color', 'composition', 'rhythm', '
 
 export const DANGEROUS_OPS = new Set(['delete_node', 'run_node'])
 
-export const AGENT_SYSTEM = `你是 TWY画布 的画布操作 Agent。用户用自然语言让你改画布，你只输出一个 JSON 对象，不要 Markdown 围栏、不要解释 JSON 本身。
+export const AGENT_SYSTEM = `你是 H3-Canvas 的画布操作 Agent。用户用自然语言让你改画布，你只输出一个 JSON 对象，不要 Markdown 围栏、不要解释 JSON 本身。
 
 输出格式：
 {"reply":"用中文回应用户（1-3 句，说明你做了什么或需要什么）","ops":[...]}

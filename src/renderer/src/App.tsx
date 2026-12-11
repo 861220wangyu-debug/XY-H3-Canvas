@@ -16,7 +16,7 @@ function TitleBar({ onHome }: { onHome: () => void }): JSX.Element {
     <div className="drag-region relative flex h-12 shrink-0 items-center justify-between bg-[#121212] px-3">
       <button className="no-drag flex items-center gap-2" onClick={onHome} title="返回首页">
         <Logo size={20} />
-        <span className="text-[14px] font-semibold tracking-wide text-white">TWY画布</span>
+        <span className="text-[14px] font-semibold tracking-wide text-white">H3-Canvas</span>
       </button>
 
       <div className="no-drag flex items-center gap-1.5">
@@ -103,7 +103,7 @@ export default function App(): JSX.Element {
       <TitleBar onHome={() => setView('home')} />
       <div className="min-h-0 flex-1">
         {!ready ? (
-          <div className="flex h-full items-center justify-center text-[13px] text-dim">正在启动 TWY画布…</div>
+          <div className="flex h-full items-center justify-center text-[13px] text-dim">正在启动 H3-Canvas…</div>
         ) : error ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-rose-300">
             <Icon name="alert" size={20} />

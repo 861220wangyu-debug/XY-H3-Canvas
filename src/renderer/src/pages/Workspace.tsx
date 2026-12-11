@@ -15,6 +15,7 @@ import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
 import { MediaLightbox } from '../components/canvas/MediaLightbox'
+import { DIRECTOR_ENABLED } from '../lib/features'
 
 // 3D 导演台整包带 three（约 1.3MB），只在真正打开时才加载，避免拖慢画布首屏
 const DirectorStage = React.lazy(() =>
@@ -1330,6 +1331,8 @@ export default function Workspace({
    */
   const openDirector = useCallback(
     (nodeId?: string | null): void => {
+      // 导演台暂不对外开放（lib/features.ts 里的开关）
+      if (!DIRECTOR_ENABLED) return
       const target = nodeId ?? spawnRef.current('director')?.id
       if (!target) return
       setDirectorNodeId(target)
@@ -2151,7 +2154,7 @@ export default function Workspace({
                   { icon: 'folder', label: '连接本地素材', kind: 'asset' as NodeKind },
                   { icon: 'image', label: '生成图片', kind: 'image' as NodeKind },
                   { icon: 'video', label: '生成视频', kind: 'video' as NodeKind },
-                  { icon: 'compass', label: '导演台', kind: 'director' as NodeKind }
+                  ...(DIRECTOR_ENABLED ? [{ icon: 'compass', label: '导演台', kind: 'director' as NodeKind }] : [])
                 ].map((c) => (
                   <button
                     key={c.label}

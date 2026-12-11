@@ -145,7 +145,7 @@ export default function Editor(): JSX.Element {
       }
       // 用 concat filter 一次性合成（不需要中间 list 文件）
       const outPath = await window.api.system.saveFile({
-        defaultPath: `TWY画布_${Date.now()}.mp4`,
+        defaultPath: `H3-Canvas_${Date.now()}.mp4`,
         filters: [{ name: 'MP4', extensions: ['mp4'] }]
       })
       if (!outPath) {
@@ -279,7 +279,7 @@ export default function Editor(): JSX.Element {
               </div>
             </Field>
             <div className="mt-1 text-[9.5px] leading-relaxed text-muted">
-              自带运行时：<span className="mono">E:\TWY画布\resources\media-runtime\bin\ffmpeg.exe</span>（也可点 … 自选）
+              自带运行时：<span className="mono">E:\H3-Canvas\resources\media-runtime\bin\ffmpeg.exe</span>（也可点 … 自选）
             </div>
           </div>
           <Button

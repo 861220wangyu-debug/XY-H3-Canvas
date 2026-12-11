@@ -77,7 +77,7 @@ export function AgentPanel({
     const sys: ChatMessage = {
       role: 'system',
       content:
-        '你是 TWY画布 画布里的创作 Agent，服务于 AI 视频/图像创作。直接给可用的东西：提示词给完整可粘贴版本，分镜给编号列表。' +
+        '你是 H3-Canvas 画布里的创作 Agent，服务于 AI 视频/图像创作。直接给可用的东西：提示词给完整可粘贴版本，分镜给编号列表。' +
         (contextHint ? `\n\n画布上下文：\n${contextHint}` : '') +
         (assets.length ? `\n项目素材：${assets.length} 个` : '')
     }

@@ -78,7 +78,7 @@ function AboutTab(): JSX.Element {
       <div className="flex items-center gap-3">
         <Logo size={44} />
         <div>
-          <div className="text-[15px] font-bold tracking-wide">TWY画布</div>
+          <div className="text-[15px] font-bold tracking-wide">H3-Canvas</div>
           <div className="text-[11px] text-muted">本地 Tela 引擎 · ComfyUI 预留通道 · 无登录 · 无云端绑定</div>
         </div>
       </div>

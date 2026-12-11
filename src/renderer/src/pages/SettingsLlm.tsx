@@ -3,7 +3,7 @@ import { Button, Field, Input, Tag } from '../components/ui'
 import { useApp } from '../lib/store'
 import type { LlmConfig } from '@shared/types'
 
-/** 设置页 · 模型 API：画布自带 LLM（提示词优化 / 呼吸球 Agent / 导演台规划共用） */
+/** 设置页 · 模型 API：画布自带 LLM（提示词优化 / 呼吸球 Agent 共用） */
 export function LlmTab(): JSX.Element {
   const config = useApp((s) => s.config)
   const patchConfig = useApp((s) => s.patchConfig)
@@ -82,7 +82,7 @@ export function LlmTab(): JSX.Element {
       <div>
         <div className="text-[14px] font-semibold">模型 API</div>
         <div className="mt-0.5 text-[11.5px] text-muted">
-          画布自带的大模型通道（OpenAI 兼容 <span className="mono">/chat/completions</span>）。提示词优化、右下角呼吸球 Agent、导演台 AI 全部走这里；
+          画布自带的大模型通道（OpenAI 兼容 <span className="mono">/chat/completions</span>）。提示词优化、右下角呼吸球 Agent 走这里；
           生成仍然走 Tela，不经过这个接口。
         </div>
       </div>
@@ -107,7 +107,7 @@ export function LlmTab(): JSX.Element {
         </Field>
 
         <div className="grid grid-cols-2 gap-3">
-          <Field label="文本模型" hint="提示词优化、Agent 指令、导演台分镜">
+          <Field label="文本模型" hint="提示词优化、Agent 指令、分镜重写">
             {models.length ? (
               <select
                 value={draft.model}
@@ -181,7 +181,6 @@ export function LlmTab(): JSX.Element {
         {[
           ['节点面板 · AI 优化提示词', '按节点类型与子模式套 H3 官方规则（文生 / 图生 / 参考生 / 首尾帧 / 图片摄影）'],
           ['右下角呼吸球 Agent', '把自然语言转成画布指令：改提示词、改参数、建节点、连线、跑生成'],
-          ['导演台 · AI 编排', '生成场景 JSON + 分镜表 + 每镜 H3 提示词，可一键发到画布视频节点']
         ].map(([k, v]) => (
           <div key={k} className="flex gap-2 text-[11.5px] leading-[1.6]">
             <span className="shrink-0 text-white/70">{k}</span>

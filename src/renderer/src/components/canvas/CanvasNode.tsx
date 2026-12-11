@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react'
 import { Icon } from '../Icon'
 import { assetUrl } from '../../lib/store'
+import { DIRECTOR_ENABLED } from '../../lib/features'
 import { Thumb } from '../Thumb'
 import type { ImageNodeData, VideoNodeData } from '../ParamPanels'
 import type { DirectorState } from '../director/DirectorScene'
@@ -378,15 +379,19 @@ function DirectorPlaceholder({ onOpen }: { onOpen: () => void }): JSX.Element {
           <div className="absolute left-[7px] top-[38px] h-6 w-[4px] rounded bg-[#2a5fd4]" />
           <div className="absolute right-[7px] top-[38px] h-6 w-[4px] rounded bg-[#2a5fd4]" />
         </div>
-        <button
-          onClick={(e) => {
-            e.stopPropagation()
-            onOpen()
-          }}
-          className="mt-3 rounded-lg bg-white/10 px-3 py-1.5 text-[12px] text-white/80 hover:bg-white/[0.16]"
-        >
-          打开导演台
-        </button>
+        {DIRECTOR_ENABLED ? (
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              onOpen()
+            }}
+            className="mt-3 rounded-lg bg-white/10 px-3 py-1.5 text-[12px] text-white/80 hover:bg-white/[0.16]"
+          >
+            打开导演台
+          </button>
+        ) : (
+          <div className="mt-3 rounded-lg bg-white/[0.04] px-3 py-1.5 text-[11px] text-white/30">导演台暂未开放</div>
+        )}
       </div>
     </div>
   )

@@ -161,7 +161,7 @@ export const EFFECT_GROUPS: EffectGroup[] = [
       {
         id: 'fx-glitch',
         name: '故障艺术',
-        author: 'TWY画布',
+        author: 'H3-Canvas',
         prompt: 'digital glitch, RGB channel split, datamosh artifacts, VHS distortion',
         colors: ['#0a0a0a', '#ff004c', '#00ffd0'],
         texture: 'scan'
@@ -169,7 +169,7 @@ export const EFFECT_GROUPS: EffectGroup[] = [
       {
         id: 'fx-double',
         name: '双重曝光',
-        author: 'TWY画布',
+        author: 'H3-Canvas',
         prompt: 'double exposure blend of two scenes, soft overlay, dreamy',
         colors: ['#1f2937', '#6b7280', '#e5e7eb'],
         texture: 'glow'
@@ -177,7 +177,7 @@ export const EFFECT_GROUPS: EffectGroup[] = [
       {
         id: 'fx-pixel',
         name: '像素化',
-        author: 'TWY画布',
+        author: 'H3-Canvas',
         prompt: 'pixel art style, 16-bit sprite aesthetic, limited palette',
         colors: ['#111827', '#7c3aed', '#34d399'],
         texture: 'dots'
@@ -185,7 +185,7 @@ export const EFFECT_GROUPS: EffectGroup[] = [
       {
         id: 'fx-trail',
         name: '慢门拖影',
-        author: 'TWY画布',
+        author: 'H3-Canvas',
         prompt: 'long exposure light trails, motion streaks, night city',
         colors: ['#05070d', '#1e3a8a', '#f472b6'],
         texture: 'scan'

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { Icon } from '../Icon'
 import { Button } from '../ui'
 import { assetUrl, useApp } from '../../lib/store'
+import { DIRECTOR_ENABLED } from '../../lib/features'
 import { MOTION_PRESETS } from '../../lib/motions'
 import {
   IMAGE_COUNTS,
@@ -138,7 +139,11 @@ function NodePanelInner({
       className="absolute z-[55] w-[660px] rounded-[14px] border border-white/8 bg-[#1a1a1a] p-3 shadow-2xl"
     >
       {node.kind === 'director' ? (
-        <DirectorPanel value={node.text ?? ''} onChange={(v) => onPatch({ text: v })} onOpen={onOpenDirector} />
+        DIRECTOR_ENABLED ? (
+          <DirectorPanel value={node.text ?? ''} onChange={(v) => onPatch({ text: v })} onOpen={onOpenDirector} />
+        ) : (
+          <div className="px-2 py-6 text-center text-[12px] text-white/35">导演台暂未开放</div>
+        )
       ) : node.kind === 'audio' ? (
         <AudioPanel node={node} onPatch={onPatch} onClose={onClose} />
       ) : node.kind === 'text' || node.kind === 'script' ? (
