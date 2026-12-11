@@ -25,6 +25,7 @@ import { TelaParams } from './TelaParams'
 import { UpscaleParams } from './UpscaleParams'
 import { Select } from '../ui'
 import { collectRefs, llmMissingHint, llmReady, optimizeNodePrompt, stripThink, callLlm } from '../../lib/ai'
+import { clearRecipePatch } from '../../lib/recipe'
 import { H3_MODE_LABEL, resolveH3Mode } from '@shared/h3'
 import type { CanvasNodeData, NodeKind } from './CanvasNode'
 
@@ -673,7 +674,12 @@ function GeneratePanel({
         draft={prompt}
         upstreamNodes={upstreamNodes}
         onResult={(t) => setPrompt(t, mentions)}
-        onSwitchSubmode={(submode) => onPatch({ tela: { ...(node.tela ?? {}), submode } })}
+        onSwitchSubmode={(submode) =>
+          onPatch({
+            // 换底座就换路线了，旧配方（尤其 LoRA）留着会被 Tela 防呆拦下
+            tela: { ...(node.tela ?? {}), ...clearRecipePatch(node.tela ?? {}, undefined, { submode }) }
+          })
+        }
       />
       {promptOverlay && (
         <TextOverlay

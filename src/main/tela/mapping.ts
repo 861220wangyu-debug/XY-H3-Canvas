@@ -28,7 +28,9 @@ function stripStaleLora(lora: string, submode?: string): string {
 }
 
 const withCommon = (gen: NodeGen): Partial<TelaVideoRequest> => {
-  const lora = gen.recipeId ? gen.lora ?? '' : stripStaleLora(gen.lora ?? '', gen.submode)
+  // 一律按路线过滤：跨线 LoRA 组合后端一定拦下，整个任务作废，
+  // 前端各入口（取消配方 / 换底座 / 历史画布）都可能留下这种值。
+  const lora = stripStaleLora(gen.lora ?? '', gen.submode)
   return {
     sampler: gen.sampler || 'auto',
     steps: Number.isFinite(gen.steps) ? gen.steps : 0,
@@ -97,8 +99,8 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
     const v = raw[k]
     if (v !== undefined && v !== null && v !== '') out[k] = v
   }
-  // 取消配方后残留的第二个 LoRA 同样是跨线隐患
-  if (!gen.recipeId && typeof out.lora2 === 'string') {
+  // 第二个 LoRA 走同一条规则，别让跨线组合把任务打挂
+  if (typeof out.lora2 === 'string') {
     out.lora2 = stripStaleLora(out.lora2, gen.submode)
     if (!out.lora2) {
       delete out.lora2

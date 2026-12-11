@@ -13,21 +13,9 @@ import type { CanvasNodeData } from './CanvasNode'
 import type { NodeGen } from '@shared/types'
 import type { TelaRecipe } from '@shared/tela'
 import { TelaExpert } from './TelaExpert'
+import { clearRecipePatch } from '../../lib/recipe'
 
 const SEL = 'h-6 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
-
-/** 配方写进 recipeParams 的「路线 / 权重」键：混挂会被 Tela 防呆直接拦下 */
-const STALE_RECIPE_KEYS = [
-  'lora',
-  'lora_strength',
-  'lora2',
-  'lora2_strength',
-  'lora_mode',
-  'checkpoint',
-  'text_encoder',
-  'image_vae',
-  'denoise'
-]
 
 /**
  * Tela 通道参数条（画布节点级）。
@@ -98,24 +86,7 @@ export function TelaParams({
    */
   const clearRecipe = (extra?: Partial<NodeGen>): void => {
     const prev = recipes.find((r) => r.id === gen.recipeId)
-    const prevParams = (prev?.params ?? {}) as Record<string, unknown>
-    const rp = { ...(gen.recipeParams ?? {}) }
-    for (const k of Object.keys(prevParams)) delete rp[k]
-    // 节点上没有配方记录（老画布的残留、或列表还没拉回来）时，没人告诉我们配方写过哪些键。
-    // 这种情况只摘「路线 / 权重」这几项：这是会被 Tela 防呆拦下的元凶，
-    // 而 shift/knots/spark/cache 这类纯调优值多半是专家面板手调的，留着无害。
-    if (!prev) for (const k of STALE_RECIPE_KEYS) delete rp[k]
-    const had = (k: string): boolean => !prev || k in prevParams // 列表没拉到就整块清，别留错误 LoRA
-    set({
-      recipeId: '',
-      recipeParams: Object.keys(rp).length ? rp : undefined,
-      ...(had('lora') ? { lora: undefined } : {}),
-      ...(had('lora_strength') ? { loraStrength: undefined } : {}),
-      ...(had('sampler') ? { sampler: undefined } : {}),
-      ...(had('steps') ? { steps: undefined } : {}),
-      ...(had('cfg') ? { cfg: undefined } : {}),
-      ...(extra ?? {})
-    })
+    set(clearRecipePatch(gen, prev?.params as Record<string, unknown> | undefined, extra))
   }
 
   const applyRecipe = (id: string): void => {
