@@ -1,0 +1,16 @@
+# 依赖
+node_modules/
+# 构建产物（可重建）
+out/
+dist/
+*.tsbuildinfo
+# 系统垃圾
+.DS_Store
+Thumbs.db
+*.log
+# 运行时生成
+.vite/
+
+# 第三方商业 bundle：3D 导演台本体移植自第三方软件，不进公开仓库。
+# 打包前需在本地放好 resources/director-desk/（见 README「第三方组件」）。
+resources/director-desk/

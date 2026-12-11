@@ -1,0 +1,215 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult } from '@shared/ipc'
+import type { DirectorImageEvent, DirectorOpenArgs, DirectorVideoEvent } from '@shared/ipc'
+import type {
+  Asset,
+  AppConfig,
+  ChatRequest,
+  ComboOptions,
+  ComfyStatus,
+  BackendStatus,
+  GenerationImageRequest,
+  Job,
+  LlmCompleteArgs,
+  LlmResult,
+  Project,
+  Provider
+} from '@shared/types'
+import type { TelaQueueSnapshot, TelaRecipe, TelaTask, TelaUploadResponse } from '@shared/tela'
+
+const api = {
+  config: {
+    get: (): Promise<AppConfig> => ipcRenderer.invoke(IPC.configGet),
+    patch: (patch: Partial<AppConfig>): Promise<AppConfig> => ipcRenderer.invoke(IPC.configPatch, patch),
+    setProvider: (p: Provider): Promise<Provider> => ipcRenderer.invoke(IPC.configSetProvider, p),
+    removeProvider: (id: string): Promise<AppConfig> => ipcRenderer.invoke(IPC.configRemoveProvider, id)
+  },
+  provider: {
+    test: (p: Provider): Promise<{ ok: boolean; count?: number; sample?: string[]; error?: string }> =>
+      ipcRenderer.invoke(IPC.providerTest, p),
+    models: (p: Provider): Promise<string[]> => ipcRenderer.invoke(IPC.providerModels, p)
+  },
+  chat: {
+    start: (req: ChatRequest): Promise<boolean> => ipcRenderer.invoke(IPC.chatStart, req),
+    abort: (streamId: string): Promise<boolean> => ipcRenderer.invoke(IPC.chatAbort, streamId),
+    on: (cb: (e: ChatEvent) => void): (() => void) => {
+      const handler = (_: unknown, e: ChatEvent): void => cb(e)
+      ipcRenderer.on(IPC.chatEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.chatEvent, handler)
+    }
+  },
+  image: {
+    generate: (req: GenerationImageRequest): Promise<Asset[]> => ipcRenderer.invoke(IPC.imageGenerate, req)
+  },
+  /** 画布自带 LLM 通道 */
+  llm: {
+    complete: (args: LlmCompleteArgs): Promise<LlmResult> => ipcRenderer.invoke(IPC.llmComplete, args),
+    models: (): Promise<string[]> => ipcRenderer.invoke(IPC.llmModels),
+    test: (model?: string): Promise<{ ok: boolean; model?: string; reply?: string; latencyMs?: number; error?: string }> =>
+      ipcRenderer.invoke(IPC.llmTest, model)
+  },
+  comfy: {
+    status: (): Promise<ComfyStatus> => ipcRenderer.invoke(IPC.comfyStatus),
+    options: (force?: boolean): Promise<ComboOptions> => ipcRenderer.invoke(IPC.comfyOptions, force),
+    files: (node: string, key: string, force?: boolean): Promise<string[]> =>
+      ipcRenderer.invoke(IPC.comfyFiles, node, key, force),
+    queue: (args: { kind: 'h3' | 'moss' | 'custom'; projectId: string; params: unknown }): Promise<Job> =>
+      ipcRenderer.invoke(IPC.comfyQueue, args),
+    cancel: (jobId: string): Promise<boolean> => ipcRenderer.invoke(IPC.comfyCancel, jobId),
+    interrupt: (): Promise<boolean> => ipcRenderer.invoke(IPC.comfyInterrupt),
+    upload: (filePath: string): Promise<string> => ipcRenderer.invoke(IPC.comfyUpload, filePath),
+    on: (cb: (e: ComfyEvent) => void): (() => void) => {
+      const handler = (_: unknown, e: ComfyEvent): void => cb(e)
+      ipcRenderer.on(IPC.comfyEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.comfyEvent, handler)
+    }
+  },
+  /** Tela 本地后端（生成模型 / 工作流接口） */
+  tela: {
+    status: (): Promise<BackendStatus> => ipcRenderer.invoke(IPC.telaStatus),
+    recipes: (): Promise<TelaRecipe[]> => ipcRenderer.invoke(IPC.telaRecipes),
+    saveRecipe: (body: { name: string; params: Record<string, unknown>; desc?: string; id?: string }): Promise<{
+      ok: boolean
+      recipe: TelaRecipe
+      recipes: TelaRecipe[]
+    }> => ipcRenderer.invoke(IPC.telaRecipeSave, body),
+    queue: (): Promise<TelaQueueSnapshot> => ipcRenderer.invoke(IPC.telaQueue),
+    generate: (args: TelaGenerateArgs): Promise<Job> => ipcRenderer.invoke(IPC.telaGenerate, args),
+    cancel: (jobId: string): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke(IPC.telaCancel, jobId),
+    upload: (filePath: string): Promise<TelaUploadResponse> => ipcRenderer.invoke(IPC.telaUpload, filePath),
+    saveSettings: (body: { models_dir?: string; gpu_device?: number; vram_budget_mode?: string }): Promise<BackendStatus> =>
+      ipcRenderer.invoke(IPC.telaSettings, body),
+    launch: (): Promise<{ ok: boolean; message: string; root?: string; lifecycle?: { root: string | null; running: boolean } }> =>
+      ipcRenderer.invoke(IPC.telaLaunch),
+    lifecycle: (): Promise<{ root: string | null; running: boolean; baseUrl: string }> =>
+      ipcRenderer.invoke(IPC.telaLifecycle),
+    openWorkbench: (): Promise<boolean> => ipcRenderer.invoke(IPC.telaWorkbench),
+    models: (): Promise<import('@shared/tela').TelaScan> => ipcRenderer.invoke(IPC.telaModels),
+    downloadModels: (ids: string[]): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.telaDownloadModels, ids),
+    downloadBundle: (body: {
+      path?: string
+      precision?: 'auto' | 'nvfp4' | 'int4' | 'int8'
+      playstyles?: Array<'swap' | 'image' | 'video'>
+    }): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaDownloadBundle, body),
+    task: (): Promise<import('@shared/tela').TelaTaskState> => ipcRenderer.invoke(IPC.telaTask),
+    /** 队列控制：暂停 / 调序 / 清空 */
+    queuePause: (paused: boolean): Promise<{ ok: boolean; paused: boolean; queue: TelaQueueSnapshot }> =>
+      ipcRenderer.invoke(IPC.telaQueuePause, paused),
+    queueReorder: (taskId: string, direction: 'up' | 'down' | 'top'): Promise<{ ok: boolean; queue?: TelaQueueSnapshot }> =>
+      ipcRenderer.invoke(IPC.telaQueueReorder, taskId, direction),
+    queueClear: (): Promise<{ ok: boolean; queue?: TelaQueueSnapshot }> => ipcRenderer.invoke(IPC.telaQueueClear),
+    /** 抽视频最后一帧（落项目资产），用于「尾帧续拍」 */
+    lastFrame: (args: { projectId: string; videoPath: string }): Promise<TelaLastFrameResult> =>
+      ipcRenderer.invoke(IPC.telaLastFrame, args),
+    /** 保存局部重绘遮罩（dataURL → 项目内 PNG），返回绝对路径 */
+    saveMask: (args: { projectId: string; dataUrl: string }): Promise<{ ok: boolean; path: string }> =>
+      ipcRenderer.invoke(IPC.telaSaveMask, args),
+    logsFull: (): Promise<{ lines: string[] }> => ipcRenderer.invoke(IPC.telaLogsFull),
+    logsStart: (): Promise<boolean> => ipcRenderer.invoke(IPC.telaLogsStart),
+    logsStop: (): Promise<boolean> => ipcRenderer.invoke(IPC.telaLogsStop),
+    onLog: (cb: (line: string) => void): (() => void) => {
+      const handler = (_: unknown, e: TelaEvent): void => {
+        if (e.type === 'logline' && e.line) cb(e.line)
+      }
+      ipcRenderer.on(IPC.telaEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.telaEvent, handler)
+    },
+    updateStatus: (): Promise<import('@shared/tela').TelaUpdateStatus> => ipcRenderer.invoke(IPC.telaUpdateStatus),
+    updateCheck: (force?: boolean): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateCheck, force),
+    updatePrepare: (mirror?: string): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdatePrepare, mirror),
+    updateRestart: (): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateRestart),
+    updateRollback: (backupName?: string): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke(IPC.telaUpdateRollback, backupName),
+    updateSkip: (version: string): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateSkip, version),
+    /** 引擎（tela.exe + dll）自更新：查最新版 / 下载替换 */
+    engineCheck: (): Promise<import('@shared/tela').EngineCheckResult> => ipcRenderer.invoke(IPC.telaEngineCheck),
+    engineUpdate: (): Promise<import('@shared/tela').EngineUpdateResult & { status?: BackendStatus }> =>
+      ipcRenderer.invoke(IPC.telaEngineUpdate),
+    onEngine: (cb: (p: import('@shared/tela').EngineProgress) => void): (() => void) => {
+      const handler = (_: unknown, p: import('@shared/tela').EngineProgress): void => cb(p)
+      ipcRenderer.on(IPC.telaEngineEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.telaEngineEvent, handler)
+    },
+    on: (cb: (e: TelaEvent) => void): (() => void) => {
+      const handler = (_: unknown, e: TelaEvent): void => cb(e)
+      ipcRenderer.on(IPC.telaEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.telaEvent, handler)
+    }
+  },
+  /** 3D 导演台（独立窗口；导演台窗口里暴露的是同一套 director 命名） */
+  director: {
+    isElectron: true,
+    open: (args: DirectorOpenArgs): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.directorOpen, args),
+    queryState: (): Promise<{ nodeId: string | null }> => ipcRenderer.invoke(IPC.directorQueryState),
+    closeByMain: (): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.directorCloseByMain),
+    onState: (cb: (e: { nodeId: string | null }) => void): (() => void) => {
+      const handler = (_: unknown, e: { nodeId: string | null }): void => cb(e)
+      ipcRenderer.on(IPC.directorState, handler)
+      return () => ipcRenderer.removeListener(IPC.directorState, handler)
+    },
+    onImage: (cb: (e: DirectorImageEvent) => void): (() => void) => {
+      const handler = (_: unknown, e: DirectorImageEvent): void => cb(e)
+      ipcRenderer.on(IPC.directorImageExported, handler)
+      return () => ipcRenderer.removeListener(IPC.directorImageExported, handler)
+    },
+    onVideo: (cb: (e: DirectorVideoEvent) => void): (() => void) => {
+      const handler = (_: unknown, e: DirectorVideoEvent): void => cb(e)
+      ipcRenderer.on(IPC.directorVideoExported, handler)
+      return () => ipcRenderer.removeListener(IPC.directorVideoExported, handler)
+    }
+  },
+  project: {
+    list: (): Promise<Project[]> => ipcRenderer.invoke(IPC.projectList),
+    create: (name: string): Promise<Project> => ipcRenderer.invoke(IPC.projectCreate, name),
+    update: (id: string, patch: Partial<Project>): Promise<Project | null> =>
+      ipcRenderer.invoke(IPC.projectUpdate, id, patch),
+    remove: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.projectDelete, id),
+    saveCanvas: (id: string, canvas: unknown): Promise<boolean> => ipcRenderer.invoke(IPC.projectSaveCanvas, id, canvas),
+    loadCanvas: (id: string): Promise<unknown> => ipcRenderer.invoke(IPC.projectLoadCanvas, id),
+    loadTimeline: (id: string): Promise<unknown> => ipcRenderer.invoke(IPC.projectLoadTimeline, id),
+    saveTimeline: (id: string, timeline: unknown): Promise<boolean> =>
+      ipcRenderer.invoke(IPC.projectSaveTimeline, id, timeline)
+  },
+  asset: {
+    list: (projectId: string): Promise<Asset[]> => ipcRenderer.invoke(IPC.assetList, projectId),
+    import: (projectId: string, filePath: string): Promise<Asset> => ipcRenderer.invoke(IPC.assetImport, projectId, filePath),
+    remove: (projectId: string, assetId: string): Promise<boolean> =>
+      ipcRenderer.invoke(IPC.assetDelete, projectId, assetId)
+  },
+  job: {
+    list: (projectId?: string): Promise<Job[]> => ipcRenderer.invoke(IPC.jobList, projectId)
+  },
+  system: {
+    open: (target: string): Promise<boolean> => ipcRenderer.invoke(IPC.shellOpen, target),
+    showItem: (target: string): Promise<boolean> => ipcRenderer.invoke(IPC.shellShowItem, target),
+    openFile: (opts?: { filters?: { name: string; extensions: string[] }[]; multi?: boolean }): Promise<string[]> =>
+      ipcRenderer.invoke(IPC.dialogOpenFile, opts ?? {}),
+    saveFile: (opts?: { defaultPath?: string; filters?: { name: string; extensions: string[] }[] }): Promise<string | null> =>
+      ipcRenderer.invoke(IPC.dialogSaveFile, opts ?? {}),
+    pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(IPC.dialogDirectory),
+    /** 取缩略图（大图只在这里解码一次，返回可直接给 img 的小图路径） */
+    thumb: (filePath: string, size?: number): Promise<{ ok: boolean; path: string; video?: boolean }> =>
+      ipcRenderer.invoke(IPC.thumbGet, { path: filePath, size }),
+    info: (): Promise<{
+      name: string
+      version: string
+      userData: string
+      dataRoot: string
+      isDev: boolean
+      electron: string
+      node: string
+    }> => ipcRenderer.invoke(IPC.appInfo),
+    window: (action: 'minimize' | 'maximize' | 'close'): Promise<void> => ipcRenderer.invoke(IPC.windowControl, action),
+    probe: (filePath: string): Promise<{ kind: string; width?: number; height?: number; size: number }> =>
+      ipcRenderer.invoke(IPC.fileProbe, filePath),
+    readText: (filePath: string): Promise<string> => ipcRenderer.invoke(IPC.fileReadText, filePath),
+    exportTimeline: (args: { ffmpeg: string; args: string[]; output: string }): Promise<{ ok: boolean; log: string }> =>
+      ipcRenderer.invoke(IPC.editorExport, args)
+  },
+  /** 本地资产文件 → 可被 <img>/<video> 读取的 URL */
+  assetUrl: (filePath: string): string => `twyasset://local/${encodeURIComponent(filePath).replace(/%5C/g, '/')}`
+}
+
+export type TwyApi = typeof api
+
+contextBridge.exposeInMainWorld('api', api)

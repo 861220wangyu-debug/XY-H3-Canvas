@@ -1,0 +1,38 @@
+{
+  "name": "h3-canvas",
+  "productName": "H3-Canvas",
+  "version": "1.0.0",
+  "description": "H3-Canvas - 无限画布 AI 视频/图像创作工作台（本地 Tela 引擎驱动）",
+  "main": "out/main/index.js",
+  "private": true,
+  "author": "H3-Canvas",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/861220wangyu-debug/XY-H3-Canvas.git"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
+  },
+  "dependencies": {
+    "zustand": "^4.5.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.17",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.7.0",
+    "autoprefixer": "^10.7.1",
+    "electron": "^33.4.11",
+    "electron-vite": "^2.3.0",
+    "postcss": "^8.5.34",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tailwindcss": "^3.4.19",
+    "typescript": "^5.9.3",
+    "vite": "^5.4.21"
+  }
+}

@@ -1,0 +1,580 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   TWY画布 设计系统 —— 尺寸/颜色对齐 LibTV 实测值
+   page #141414 · panel #121212 · canvas #1a1a1a · card rgba(255,255,255,.05)
+   radius: item 8 / card 12 / big 20 / block 24 / agent 29 / pill 32
+   font: 14 base · 16 title · 13 body-sm · 12 meta
+   ============================================================ */
+:root {
+  --nt-bg: #141414;
+  --nt-panel: #121212;
+  --nt-canvas: #1a1a1a;
+  --nt-overlay: rgba(255, 255, 255, 0.05);
+  --nt-overlay-hover: rgba(255, 255, 255, 0.09);
+  --nt-border: rgba(255, 255, 255, 0.08);
+  --nt-border-strong: rgba(255, 255, 255, 0.16);
+  --nt-text: #f7f7f7;
+  --nt-text-2: rgba(255, 255, 255, 0.6);
+  --nt-text-3: rgba(255, 255, 255, 0.3);
+  --nt-accent: #13d5ff;
+  --nt-danger: #ff5c6c;
+
+  --accent: var(--nt-accent);
+  --muted: var(--nt-text-2);
+  --line: var(--nt-border);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--nt-bg);
+  color: var(--nt-text);
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', Inter, 'Noto Sans SC', 'Microsoft YaHei',
+    sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji';
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+::selection {
+  background: rgba(19, 213, 255, 0.25);
+  color: #fff;
+}
+
+input,
+textarea,
+select,
+button {
+  font-family: inherit;
+  color: inherit;
+}
+
+@layer components {
+  .drag-region {
+    -webkit-app-region: drag;
+  }
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  /* 卡片 / 面板 */
+  .card {
+    border-radius: 12px;
+    border: 1px solid var(--nt-border);
+    background: var(--nt-overlay);
+    transition:
+      background-color 0.15s ease,
+      border-color 0.15s ease;
+  }
+  .card-hover:hover {
+    background: var(--nt-overlay-hover);
+  }
+  .panel {
+    background: var(--nt-panel);
+    border-radius: 12px;
+  }
+
+  /* 按钮：高 28 / 圆角 8 / 12px */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1;
+    background: var(--nt-overlay);
+    color: var(--nt-text);
+    border: none;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.15s ease;
+  }
+  .btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.12);
+  }
+  .btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: #ffffff;
+    color: #000000;
+    font-weight: 500;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.9);
+  }
+
+  .btn-ghost {
+    background: transparent;
+  }
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--nt-overlay);
+  }
+
+  .btn-sm {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  /* 输入：bg rgba(255,255,255,.05) / 8px */
+  .input {
+    width: 100%;
+    background: var(--nt-overlay);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 13px;
+    color: var(--nt-text);
+    outline: none;
+    transition:
+      background-color 0.15s ease,
+      border-color 0.15s ease;
+  }
+  .input:hover {
+    background: rgba(255, 255, 255, 0.07);
+  }
+  .input:focus {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: var(--nt-border-strong);
+  }
+  .input::placeholder {
+    color: var(--nt-text-3);
+  }
+
+  textarea.input {
+    resize: none;
+    line-height: 1.6;
+  }
+
+  select.input {
+    appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, rgba(255, 255, 255, 0.4) 50%),
+      linear-gradient(135deg, rgba(255, 255, 255, 0.4) 50%, transparent 50%);
+    background-position:
+      calc(100% - 14px) 52%,
+      calc(100% - 9px) 52%;
+    background-size:
+      5px 5px,
+      5px 5px;
+    background-repeat: no-repeat;
+    padding-right: 24px;
+  }
+
+  /* 原生下拉展开面板由系统绘制（白底），文字必须显式改深色，否则白底白字 */
+  select.input option,
+  select option {
+    background-color: #ffffff;
+    color: #111111;
+    font-size: 13px;
+  }
+  select.input option:checked,
+  select option:checked {
+    background-color: #e8f6fb;
+    color: #0b3b4a;
+  }
+
+  .label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    font-size: 12px;
+    color: var(--nt-text-2);
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: var(--nt-overlay);
+    border: 1px solid var(--nt-border);
+    color: var(--nt-text);
+    font-size: 13px;
+  }
+  .chip:hover {
+    background: var(--nt-overlay-hover);
+  }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 6px;
+    font-size: 11px;
+    background: var(--nt-overlay);
+    color: var(--nt-text-2);
+  }
+
+  /* 侧栏导航项：40 高 / 8 圆角 / 14px */
+  .nav-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 40px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 14px;
+    color: rgba(255, 255, 255, 0.72);
+    transition: background-color 0.15s ease;
+    cursor: pointer;
+    width: 100%;
+  }
+  .nav-row:hover {
+    background: var(--nt-overlay);
+    color: #fff;
+  }
+  .nav-row.active {
+    background: var(--nt-overlay);
+    color: #fff;
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--nt-border);
+  }
+
+  .scroll-area {
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, 'JetBrains Mono', Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer utilities {
+  .text-muted {
+    color: var(--nt-text-2);
+  }
+  .text-dim {
+    color: var(--nt-text-3);
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* 画布点阵 */
+.canvas-dots {
+  background-image: radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.07) 1px, transparent 0);
+}
+
+/* Agent 面板：400×640 / 圆角 29 / 31,31,31 95% + blur10 */
+.agent-panel {
+  width: 400px;
+  height: 640px;
+  max-height: calc(100% - 40px);
+  border-radius: 29px;
+  background: rgba(31, 31, 31, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.1);
+  backdrop-filter: blur(10px);
+}
+
+/* 空状态卡片：160×108 / 12 圆角 / 内阴影 */
+.empty-card {
+  width: 160px;
+  height: 108px;
+  border-radius: 12px;
+  background: rgba(39, 39, 39, 0.75);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 -4px 16px rgba(255, 255, 255, 0.05);
+  transition: background-color 0.15s ease;
+}
+.empty-card:hover {
+  background: rgba(52, 52, 52, 0.9);
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+.pulse-dot {
+  animation: pulse-dot 1.8s ease-in-out infinite;
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.fade-up {
+  animation: fade-up 0.18s ease-out both;
+}
+
+/* 节点设置卡片入场：只做透明度，位置由代码逐帧直写，避免位移叠加造成"错位感" */
+@keyframes panel-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+[data-panel='node'] {
+  animation: panel-in 0.16s ease-out both;
+}
+
+/* 选中节点的连线流光 */
+@keyframes edge-flow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.edge-flow {
+  animation: edge-flow 0.85s linear infinite;
+}
+
+/* ============================================================
+   TWY 灰度渐变 + 丝滑动效层
+   ============================================================ */
+
+/* 页面背景：纵向灰度渐变（顶部略亮 → 底部沉） */
+body {
+  background: linear-gradient(180deg, #161616 0%, #131313 42%, #101010 100%);
+}
+/* 侧栏渐变 */
+aside, .rail-aside {
+  background: linear-gradient(180deg, #131316 0%, #0e0e11 100%);
+}
+/* 顶栏渐变 + 底部阴影过渡 */
+.drag-region {
+  background: linear-gradient(180deg, #17171a 0%, #121214 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04), 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+/* 画布区：径向灰度晕染（中心微亮） */
+.canvas-dots {
+  background-color: #151517;
+  background-image:
+    radial-gradient(1100px 620px at 50% 38%, rgba(255, 255, 255, 0.045), transparent 68%),
+    radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.065) 1px, transparent 0);
+}
+/* 面板/节点浮层渐变 + 软阴影 */
+.agent-panel,
+[data-panel="node"],
+[data-panel="logs"] {
+  background: linear-gradient(180deg, rgba(30, 30, 33, 0.97) 0%, rgba(22, 22, 24, 0.97) 100%);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    0 10px 34px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+/* 设置页内容卡渐变 */
+.card {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.03) 100%);
+}
+
+/* ---------- 丝滑动效 ---------- */
+
+/* 视图切换：home/canvas/settings 淡入上浮 */
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.995);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+.view-anim {
+  animation: view-in 0.26s cubic-bezier(0.22, 0.8, 0.3, 1) both;
+}
+
+/* 内容 tab 切换（设置页右侧内容） */
+@keyframes tab-in {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.tab-anim {
+  animation: tab-in 0.22s cubic-bezier(0.22, 0.8, 0.3, 1) both;
+}
+
+/* 展开收缩容器：grid rows 过渡（1fr↔0fr），内容 min-h-0 + overflow hidden */
+.collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.3s cubic-bezier(0.22, 0.8, 0.3, 1), opacity 0.24s ease;
+  opacity: 0;
+}
+.collapse.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.collapse > * {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 通用交互过渡：按钮/行卡片 hover 更丝滑 */
+button,
+.nav-row,
+.chip,
+.tag {
+  transition:
+    background-color 0.18s cubic-bezier(0.22, 0.8, 0.3, 1),
+    color 0.18s ease,
+    transform 0.18s cubic-bezier(0.22, 0.8, 0.3, 1),
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+.nav-row:active,
+.chip:active {
+  transform: scale(0.98);
+}
+.btn-primary:active {
+  transform: scale(0.97);
+}
+
+/* 弹出菜单更顺（AddNodeMenu/Popover 已有 fade-up，这里延长缓动） */
+.fade-up {
+  animation-duration: 0.22s;
+  animation-timing-function: cubic-bezier(0.22, 0.8, 0.3, 1);
+}
+
+/* 日志抽屉动画对齐统一缓动 */
+[data-panel="logs"] {
+  transition:
+    grid-template-rows 0.3s cubic-bezier(0.22, 0.8, 0.3, 1),
+    height 0.3s cubic-bezier(0.22, 0.8, 0.3, 1),
+    transform 0.3s cubic-bezier(0.22, 0.8, 0.3, 1),
+    opacity 0.26s ease;
+}
+
+/* 右下角呼吸智能球（画布 Agent 入口） */
+.s-orb {
+  background: transparent;
+  cursor: pointer;
+}
+.s-orb-halo {
+  position: absolute;
+  inset: -12px;
+  border-radius: 9999px;
+  background: radial-gradient(circle, rgba(124, 92, 255, 0.5) 0%, rgba(77, 242, 200, 0.18) 45%, transparent 72%);
+  animation: orb-halo 3.8s ease-in-out infinite;
+  pointer-events: none;
+}
+.s-orb-core {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 9999px;
+  color: #0b0b10;
+  background: linear-gradient(135deg, #7c5cff, #4df2c8);
+  box-shadow:
+    0 6px 24px rgba(124, 92, 255, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  animation: orb-core 3.8s ease-in-out infinite;
+  transition: transform 0.2s ease;
+}
+.s-orb:hover .s-orb-core {
+  transform: scale(1.08);
+}
+@keyframes orb-halo {
+  0%,
+  100% {
+    transform: scale(0.88);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.14);
+    opacity: 0.95;
+  }
+}
+@keyframes orb-core {
+  0%,
+  100% {
+    box-shadow:
+      0 6px 20px rgba(124, 92, 255, 0.35),
+      inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  }
+  50% {
+    box-shadow:
+      0 8px 32px rgba(77, 242, 200, 0.42),
+      inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  }
+}
+/* Agent 思考中的呼吸点 */
+.s-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #7c5cff;
+  animation: orb-halo 1.4s ease-in-out infinite;
+}
+
+/* 尊重系统减少动效 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

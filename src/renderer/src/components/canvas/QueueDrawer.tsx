@@ -1,0 +1,144 @@
+import React, { useCallback, useEffect, useState } from 'react'
+import { Icon } from '../Icon'
+import type { TelaQueueSnapshot } from '@shared/tela'
+
+/**
+ * Tela 队列抽屉：看正在跑的任务、排队中的任务，支持暂停 / 上移下移 / 清空。
+ * 这些都由 Tela 的 /api/queue 系列接口提供，画布只做展示和转发。
+ */
+export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => void }): JSX.Element | null {
+  const [snap, setSnap] = useState<TelaQueueSnapshot | null>(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const refresh = useCallback(async (): Promise<void> => {
+    try {
+      const s = await window.api.tela.queue()
+      setSnap(s)
+      setErr('')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    void refresh()
+    const t = setInterval(() => void refresh(), 3000)
+    return () => clearInterval(t)
+  }, [open, refresh])
+
+  const act = async (fn: () => Promise<unknown>): Promise<void> => {
+    setBusy(true)
+    try {
+      await fn()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+      void refresh()
+    }
+  }
+
+  if (!open) return null
+
+  const active = snap?.active ?? null
+  const pending = snap?.pending ?? []
+
+  return (
+    <div className="absolute bottom-0 right-0 top-12 z-[70] flex w-[330px] flex-col border-l border-white/10 bg-[#171717]">
+      <div className="flex h-11 shrink-0 items-center gap-2 px-3">
+        <Icon name="list" size={13} className="text-white/45" />
+        <span className="text-[13px] text-white/85">Tela 队列</span>
+        <span className="rounded bg-white/8 px-1.5 py-[1px] text-[10px] text-white/50">
+          {pending.length} 排队
+        </span>
+        <button
+          className="ml-auto flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white"
+          onClick={onClose}
+          title="收起"
+        >
+          <Icon name="chevron" size={13} />
+        </button>
+      </div>
+
+      {err && (
+        <div className="mx-2 mb-1 rounded-lg bg-rose-500/10 px-2 py-1.5 text-[11px] leading-relaxed text-rose-300/85">
+          {err}
+        </div>
+      )}
+
+      <div className="scroll-area min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-2">
+        {/* 正在跑 */}
+        <div className="rounded-lg bg-white/[0.04] p-2">
+          <div className="mb-1 flex items-center gap-1.5 text-[10.5px] text-white/40">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#4df2c8]" />
+            正在渲染
+          </div>
+          {active ? (
+            <div className="space-y-1">
+              <div className="truncate text-[12px] text-white/80">{active.title || active.id}</div>
+              <div className="truncate text-[10.5px] tabular-nums text-[#13d5ff]">
+                {active.progress_text || '渲染中…'}
+              </div>
+            </div>
+          ) : (
+            <div className="text-[11.5px] text-white/30">空闲</div>
+          )}
+        </div>
+
+        {/* 排队中 */}
+        <div className="rounded-lg bg-white/[0.02] p-2">
+          <div className="mb-1 flex items-center gap-1.5 text-[10.5px] text-white/40">
+            <span className="h-1.5 w-1.5 rounded-full bg-white/30" />
+            排队中
+          </div>
+          {pending.length === 0 && <div className="text-[11.5px] text-white/30">没有排队任务</div>}
+          <div className="space-y-1">
+            {pending.map((t, i) => (
+              <div key={t.id} className="group flex items-center gap-1.5 rounded-md px-1 py-1 hover:bg-white/[0.05]">
+                <span className="w-4 shrink-0 text-[10px] tabular-nums text-white/25">{i + 1}</span>
+                <span className="min-w-0 flex-1 truncate text-[11.5px] text-white/70" title={t.title || t.id}>
+                  {t.title || t.id}
+                </span>
+                <button
+                  className="shrink-0 rounded px-1 text-white/30 opacity-0 hover:bg-white/10 hover:text-white group-hover:opacity-100 disabled:opacity-0"
+                  disabled={busy || i === 0}
+                  onClick={() => void act(() => window.api.tela.queueReorder(t.id, 'up'))}
+                  title="上移"
+                >
+                  ↑
+                </button>
+                <button
+                  className="shrink-0 rounded px-1 text-white/30 opacity-0 hover:bg-white/10 hover:text-white group-hover:opacity-100 disabled:opacity-0"
+                  disabled={busy || i === pending.length - 1}
+                  onClick={() => void act(() => window.api.tela.queueReorder(t.id, 'down'))}
+                  title="下移"
+                >
+                  ↓
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5 border-t border-white/8 p-2">
+        <button
+          className="flex h-7 flex-1 items-center justify-center gap-1 rounded-lg bg-white/8 text-[11.5px] text-white/80 hover:bg-white/12 disabled:opacity-40"
+          disabled={busy}
+          onClick={() => void act(() => window.api.tela.queuePause(!snap?.paused))}
+        >
+          {snap?.paused ? '恢复队列' : '暂停队列'}
+        </button>
+        <button
+          className="flex h-7 items-center justify-center gap-1 rounded-lg bg-rose-500/15 px-2.5 text-[11.5px] text-rose-300/90 hover:bg-rose-500/25 disabled:opacity-40"
+          disabled={busy || pending.length === 0}
+          onClick={() => void act(() => window.api.tela.queueClear())}
+        >
+          清空
+        </button>
+      </div>
+    </div>
+  )
+}

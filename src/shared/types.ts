@@ -1,0 +1,333 @@
+import type { CustomWorkflow } from './workflow'
+
+export type ProviderKind = 'openai-compatible'
+export interface Provider {
+  id: string
+  name: string
+  kind: ProviderKind
+  baseUrl: string
+  apiKey: string
+  /** 额外请求头，例如某些网关需要的鉴权头 */
+  headers?: Record<string, string>
+  /** 手工补录的模型（拉取失败时兜底） */
+  manualModels?: string[]
+  /** 最近一次拉取到的模型列表（缓存） */
+  models?: string[]
+  modelsFetchedAt?: number
+  /** 该提供商默认聊天模型 */
+  chatModel?: string
+  /** 该提供商默认图像模型 */
+  imageModel?: string
+  createdAt: number
+}
+
+/** 画布自带的大模型通道（OpenAI 兼容）：提示词优化 / Agent 操控 / 导演台规划共用 */
+export interface LlmConfig {
+  baseUrl: string
+  apiKey: string
+  /** 文本模型 */
+  model: string
+  /** 视觉模型（带参考图优化时用；空 = 回落 model） */
+  visionModel: string
+  temperature: number
+  timeoutMs: number
+}
+
+/** 一次 LLM 调用：system + user，可选本地图片（走视觉模型） */
+export interface LlmCompleteArgs {
+  system: string
+  user: string
+  /** 本地绝对路径，按顺序作为 <Picture 1..N> */
+  images?: string[]
+  /** 要求返回 JSON（部分网关不支持时自动降级） */
+  json?: boolean
+  temperature?: number
+  maxTokens?: number
+  model?: string
+}
+
+export interface LlmResult {
+  text: string
+  model: string
+  elapsedMs: number
+}
+
+export interface ComfyConfig {
+  baseUrl: string
+  clientId: string
+  /** 选中的 H3 主模型 */
+  videoUnet: string
+  videoLora: string
+  videoClip?: string
+  videoWidth: number
+  videoHeight: number
+  videoSeconds: number
+  videoFps: number
+  /** MOSS 文生图默认值 */
+  imageUnet: string
+  imageLora: string
+  imageClip: string
+  imageVae: string
+  imageSteps: number
+  imageCfg: number
+  imageSampler: string
+  imageScheduler: string
+  imageUpscale: boolean
+  imageAspect: string
+  imageMegapixels: number
+  timeoutMs: number
+}
+
+export interface UiPrefs {
+  theme: 'dark' | 'darker'
+  accent: string
+  reduceMotion: boolean
+  language: 'zh-CN' | 'en-US'
+}
+
+/** 生成后端：tela = 本地 Tela 引擎（默认）；comfy = ComfyUI（预留通道） */
+export type BackendId = 'tela' | 'comfy'
+
+export interface TelaConfig {
+  /** Tela Studio 本地服务地址（run_tela.py 默认 17860，自动顺延端口） */
+  baseUrl: string
+  enabled: boolean
+  /** 任务轮询间隔（毫秒） */
+  pollMs: number
+  /** 单任务等待上限（毫秒） */
+  timeoutMs: number
+  /** 参考素材先走 /api/upload 换成绝对路径再提交 */
+  autoUploadRefs: boolean
+  /** 上次在画布里选的模型目录（空 = 用 Tela 自己的 models_dir） */
+  modelsDir?: string
+  /** 启动画布时自动拉起内置 Tela 服务 */
+  launchOnStart?: boolean
+}
+
+export type TelaVideoSubmode = 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots'
+export type TelaImageSubmode = 'standard' | 'inpaint'
+export type SeedMode = 'random' | 'increment' | 'same'
+
+/** 节点级生成参数（缺省值从设置里的生成默认值继承） */
+export interface NodeGen {
+  backend?: BackendId
+  /** 视频子模式 / 图片子模式 / 换人引擎，按节点类型解释 */
+  submode?: string
+  aspect?: string
+  mp?: string
+  seconds?: number
+  sampler?: string
+  steps?: number
+  cfg?: number
+  denoise?: number
+  lora?: string
+  loraStrength?: number
+  seed?: number
+  batchCount?: number
+  batchSeedMode?: SeedMode
+  recipeId?: string
+  /** 采样配方原始参数（knots / spark_* / step_cache / window_* 等）原样透传给 Tela */
+  recipeParams?: Record<string, unknown>
+  negative?: string
+  /** 超分节点专用（Tela --upscaler） */
+  upscaler?: string
+  upscalerScale?: number
+  upscalerQuant?: string
+  upscalerDetail?: number
+  upscalerInterval?: number
+  upscalerColorFix?: string
+  upscalerTile?: number
+  /** 局部重绘遮罩微调（像素） */
+  maskGrow?: number
+  maskFeather?: number
+  maskInvert?: boolean
+  /** 局部重绘的遮罩 PNG 绝对路径（节点上一次涂抹保存的结果） */
+  maskPath?: string
+}
+
+/** 设置页「生成默认值」 */
+export interface GenDefaults
+  extends Required<
+    Omit<
+      NodeGen,
+      | 'backend'
+      | 'submode'
+      | 'recipeParams'
+      // 超分与遮罩参数是节点级选择，不进全局默认值
+      | 'upscaler'
+      | 'upscalerScale'
+      | 'upscalerQuant'
+      | 'upscalerDetail'
+      | 'upscalerInterval'
+      | 'upscalerColorFix'
+      | 'upscalerTile'
+      | 'maskGrow'
+      | 'maskFeather'
+      | 'maskInvert'
+      | 'maskPath'
+    >
+  > {
+  backend: BackendId
+  /** 专家模式：节点上暴露模型与全部采样/窗口/量化参数 */
+  expertMode: boolean
+  videoSubmode: TelaVideoSubmode
+  imageSubmode: TelaImageSubmode
+}
+
+export interface BackendStatus {
+  backend: BackendId
+  online: boolean
+  baseUrl: string
+  version?: string
+  detail?: string
+  error?: string
+  /** Tela 当前生效的模型目录（来自 /api/status config.models_dir） */
+  modelsDir?: string
+  /** 引擎真实能力位（env.doctor.tela_caps）；version 是 Studio 版本，别混用 */
+  caps?: import('./tela').TelaCaps
+  queue?: { pending: number; active: string }
+}
+
+export interface AppConfig {
+  version: number
+  providers: Provider[]
+  /** 画布自带 LLM 通道 */
+  llm: LlmConfig
+  comfy: ComfyConfig
+  tela: TelaConfig
+  gen: GenDefaults
+  ui: UiPrefs
+  /** 视频/图像生成默认落盘目录，空则用项目目录 */
+  outputDir?: string
+  /** ffmpeg 路径（剪辑导出用） */
+  ffmpegPath?: string
+  /** 用户上传的自定义工作流 */
+  customWorkflows?: CustomWorkflow[]
+}
+
+export type AssetKind = 'image' | 'video' | 'audio' | 'text' | 'other'
+
+export interface Asset {
+  id: string
+  projectId: string
+  kind: AssetKind
+  filePath: string
+  fileName: string
+  /** 相对项目目录的路径，便于搬家 */
+  relPath?: string
+  width?: number
+  height?: number
+  duration?: number
+  size?: number
+  prompt?: string
+  negativePrompt?: string
+  model?: string
+  seed?: number
+  source: 'h3' | 'moss' | 'upload' | 'canvas' | 'editor' | 'external' | 'tela'
+  createdAt: number
+  meta?: Record<string, unknown>
+}
+
+export interface Project {
+  id: string
+  name: string
+  coverAssetId?: string
+  createdAt: number
+  updatedAt: number
+  /** 画布状态 */
+  canvas?: unknown
+  /** 时间线状态 */
+  timeline?: unknown
+}
+
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled'
+
+export interface JobProgress {
+  value: number
+  max: number
+  node?: string
+  label?: string
+}
+
+export interface Job {
+  id: string
+  kind: 'h3-ref2va' | 'moss-t2i' | 'tela-video' | 'tela-image' | 'tela-swap' | 'tela-upscale'
+  /** 发起任务的画布节点（Tela 通道回写用） */
+  nodeId?: string
+  backend?: BackendId
+  /** 远端任务 id（Tela task id） */
+  remoteId?: string
+  /** 结果文件路径（Tela 通道） */
+  resultPaths?: string[]
+  projectId: string
+  status: JobStatus
+  prompt: string
+  negative?: string
+  model?: string
+  seed: number
+  params: Record<string, unknown>
+  promptId?: string
+  progress?: JobProgress
+  /** 任务进度说明（Tela 原始 progress_text 等） */
+  message?: string
+  assetIds: string[]
+  error?: string
+  createdAt: number
+  updatedAt: number
+  log: string[]
+  /** 后端本次生成耗时（秒），成功时写入 */
+  elapsedSec?: number
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+  images?: string[]
+}
+
+export interface ChatRequest {
+  providerId: string
+  model: string
+  messages: ChatMessage[]
+  temperature?: number
+  streamId: string
+}
+
+export interface ComboOptions {
+  checkpoints: string[]
+  unets: string[]
+  loras: string[]
+  clips: string[]
+  vaes: string[]
+  samplers: string[]
+  schedulers: string[]
+  /** PDD 8 步节点专属 LoRA（*_comfyui_pdd.safetensors），与普通 loras 不通用 */
+  pddLoras: string[]
+  videoVaes: string[]
+  upscalers: string[]
+  raw?: Record<string, string[]>
+}
+
+export interface ComfyStatus {
+  online: boolean
+  baseUrl: string
+  version?: string
+  devices?: string[]
+  error?: string
+}
+
+export interface ModelInfo {
+  id: string
+  owned_by?: string
+  created?: number
+}
+
+export interface GenerationImageRequest {
+  providerId: string
+  model: string
+  prompt: string
+  negative?: string
+  size?: string
+  n?: number
+  projectId: string
+}

@@ -1,0 +1,733 @@
+import path from 'node:path'
+import fs from 'node:fs'
+import crypto from 'node:crypto'
+import { Readable } from 'node:stream'
+import { spawn } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  net,
+  nativeImage,
+  protocol,
+  shell
+} from 'electron'
+import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs } from '@shared/ipc'
+import type { Asset, AppConfig, ChatRequest, GenerationImageRequest, LlmCompleteArgs, Provider } from '@shared/types'
+import { Store } from './store'
+import { Repo } from './repo'
+import { ComfyClient } from './comfy/client'
+import { ComfyService } from './comfy/service'
+import { TelaClient } from './tela/client'
+import { TelaService } from './tela/service'
+import { TelaLauncher, patchTelaUpdater } from './tela/launcher'
+import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
+import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
+import { llmComplete, llmModels, llmTest } from './llm/complete'
+import { request } from './http'
+import { createDirectorDeskHost } from './directorDesk'
+
+app.setName('H3-Canvas')
+// 旧版把 userData 放在 %APPDATA%\TWY画布 下（中文目录，顺带让引擎读不了素材路径）。
+// 首次以新名字启动时整目录搬过去；搬不动就退回旧目录，宁可名字旧也不能丢项目。
+{
+  const oldDir = path.join(app.getPath('appData'), 'TWY画布')
+  const newDir = path.join(app.getPath('appData'), 'H3-Canvas')
+  try {
+    if (!fs.existsSync(newDir) && fs.existsSync(oldDir)) {
+      fs.renameSync(oldDir, newDir)
+      console.log('[app] userData 迁移完成:', oldDir, '->', newDir)
+    }
+  } catch (e) {
+    console.error('[app] userData 迁移失败，继续使用旧目录:', e)
+    if (fs.existsSync(oldDir)) app.setPath('userData', oldDir)
+  }
+}
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'twyasset', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
+])
+
+const isDev = !app.isPackaged
+let win: BrowserWindow | null = null
+let store: Store
+let repo: Repo
+let comfyService: ComfyService
+let comfyClient: ComfyClient
+let telaClient: TelaClient
+let telaService: TelaService
+let telaLauncher: TelaLauncher
+let directorDesk: ReturnType<typeof createDirectorDeskHost>
+const streams = new Map<string, StreamHandle>()
+
+function emitComfy(e: ComfyEvent): void {
+  win?.webContents.send(IPC.comfyEvent, e)
+}
+
+function emitTela(e: TelaEvent): void {
+  win?.webContents.send(IPC.telaEvent, e)
+}
+
+/**
+ * 找可用的 FFmpeg：优先设置页里填的，其次用 Tela 自带的（/api/status env.ffmpeg_path），
+ * 最后退回 PATH 里的 ffmpeg。
+ */
+/** 已解析到的 ffmpeg 路径（进程内缓存，避免每条视频封面都去问 Tela） */
+let ffmpegResolved: string | null = null
+
+async function resolveFfmpeg(): Promise<string> {
+  const configured = String(store?.all()?.ffmpegPath ?? '').trim()
+  if (configured && fs.existsSync(configured)) return configured
+  // 解析一次就记住：视频封面的缩略图会批量调用，每次都去问 Tela 会拖到一两秒
+  if (ffmpegResolved) return ffmpegResolved
+  try {
+    const st = await telaClient.status()
+    const p = String(st.env?.ffmpeg_path ?? '').trim()
+    if (p && fs.existsSync(p)) {
+      ffmpegResolved = p
+      return p
+    }
+  } catch {
+    /* Tela 不在线就用 PATH */
+  }
+  ffmpegResolved = 'ffmpeg'
+  return 'ffmpeg'
+}
+
+/** Tela 引擎自更新进度（下载 / 校验 / 解压 / 替换） */
+function emitEngine(p: EngineProgress): void {
+  win?.webContents.send(IPC.telaEngineEvent, p)
+}
+
+const MIME_MAP: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.ogg': 'audio/ogg'
+}
+
+/**
+ * 本地文件 → Response，支持 HTTP Range（206）。
+ * 视频要能拖动进度条/被 <video> 正常解码，必须回 Accept-Ranges 与 Content-Range；
+ * 原来用 net.fetch(file://) 只会回 200 全量，seek 失败、部分编码器直接不播。
+ */
+/**
+ * 内置静态资源根目录（effects 缩略图 / motions 预览视频 / icon）。
+ * 打包后资源随 asar 一起走（app.asar/resources/*），app.getAppPath() 指向 app.asar 本身，
+ * Electron 的 asar 层会把它当普通目录读；开发态 app.getAppPath() 就是工程根。
+ * 保留 <安装目录>/resources/* 作为回退，兼容把资源外置的打包方式。
+ */
+function builtinResourceDir(): string {
+  const packed = path.join(app.getAppPath(), 'resources')
+  if (fs.existsSync(packed)) return packed
+  return process.resourcesPath
+}
+
+async function fileResponse(filePath: string, req: Request): Promise<Response> {
+  const stat = await fs.promises.stat(filePath)
+  if (!stat.isFile()) return new Response('Not Found', { status: 404 })
+  const headers: Record<string, string> = {
+    'Content-Type': MIME_MAP[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-cache'
+  }
+  const range = req.headers.get('range')
+  if (!range) {
+    headers['Content-Length'] = String(stat.size)
+    return new Response(Readable.toWeb(fs.createReadStream(filePath)) as ReadableStream, { status: 200, headers })
+  }
+  const m = /bytes=(\d*)-(\d*)/.exec(range)
+  const start = m && m[1] ? Number(m[1]) : 0
+  const rawEnd = m && m[2] ? Number(m[2]) : stat.size - 1
+  const end = Math.min(Math.max(rawEnd, start), stat.size - 1)
+  if (start >= stat.size) {
+    return new Response('Range Not Satisfiable', {
+      status: 416,
+      headers: { 'Content-Range': `bytes */${stat.size}` }
+    })
+  }
+  headers['Content-Length'] = String(end - start + 1)
+  headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`
+  return new Response(Readable.toWeb(fs.createReadStream(filePath, { start, end })) as ReadableStream, {
+    status: 206,
+    headers
+  })
+}
+
+function createWindow(): void {
+  win = new BrowserWindow({
+    width: 1560,
+    height: 980,
+    minWidth: 1180,
+    minHeight: 720,
+    show: false,
+    backgroundColor: '#08080c',
+    frame: false,
+    titleBarStyle: 'hidden',
+    trafficLightPosition: { x: 12, y: 12 },
+    icon: path.join(__dirname, '../../resources/icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      webSecurity: true
+    }
+  })
+
+  Menu.setApplicationMenu(null)
+
+  win.once('ready-to-show', () => {
+    win?.maximize()
+    win?.show()
+  })
+
+  if (isDev && process.env['ELECTRON_RENDERER_URL']) {
+    void win.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  } else {
+    void win.loadFile(path.join(__dirname, '../renderer/index.html'))
+  }
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+}
+
+function registerIpc(): void {
+  // ---------- 配置 ----------
+  ipcMain.handle(IPC.configGet, () => store.all())
+  ipcMain.handle(IPC.configPatch, (_e, patch: Partial<AppConfig>) => {
+    const before = store.all().comfy?.baseUrl
+    const saved = store.patch(patch)
+    // P0-3：ComfyUI 地址改动即时生效（之前只有 setProvider 才会切 baseUrl）
+    if (patch.comfy?.baseUrl && patch.comfy.baseUrl !== before) comfyClient.setBaseUrl(patch.comfy.baseUrl)
+    if (patch.tela?.baseUrl) telaClient.setBaseUrl(patch.tela.baseUrl)
+    return saved
+  })
+  ipcMain.handle(IPC.configSetProvider, (_e, p: Provider) => {
+    const saved = store.upsertProvider(p)
+    if (p.baseUrl) comfyClient.setBaseUrl(store.all().comfy.baseUrl)
+    return saved
+  })
+  ipcMain.handle(IPC.configRemoveProvider, (_e, id: string) => {
+    store.removeProvider(id)
+    return store.all()
+  })
+
+  // ---------- 提供商 ----------
+  ipcMain.handle(IPC.providerTest, async (_e, p: Provider) => {
+    try {
+      const models = await listModels(p)
+      return { ok: true, count: models.length, sample: models.slice(0, 8).map((m) => m.id) }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+
+  ipcMain.handle(IPC.providerModels, async (_e, p: Provider) => {
+    const models = await listModels(p)
+    const list = models.map((m) => m.id)
+    const existing = store.all().providers.find((x) => x.id === p.id)
+    if (existing) {
+      store.upsertProvider({ ...existing, models: list, modelsFetchedAt: Date.now() })
+    }
+    return list
+  })
+
+  ipcMain.handle(IPC.chatStart, async (_e, req: ChatRequest) => {
+    const provider = store.all().providers.find((p) => p.id === req.providerId)
+    if (!provider) throw new Error('未找到 API 提供商，请先在设置中添加')
+    const handle: StreamHandle = chatStream(
+      provider,
+      req.model,
+      req.messages,
+      (text) => win?.webContents.send(IPC.chatEvent, { streamId: req.streamId, type: 'delta', text } as ChatEvent),
+      () => {
+        win?.webContents.send(IPC.chatEvent, { streamId: req.streamId, type: 'done' } as ChatEvent)
+        streams.delete(req.streamId)
+      },
+      (error) => {
+        win?.webContents.send(IPC.chatEvent, { streamId: req.streamId, type: 'error', error } as ChatEvent)
+        streams.delete(req.streamId)
+      },
+      req.temperature != null ? { temperature: req.temperature } : {}
+    )
+    streams.set(req.streamId, handle)
+    return true
+  })
+
+  ipcMain.handle(IPC.chatAbort, (_e, streamId: string) => {
+    streams.get(streamId)?.abort()
+    streams.delete(streamId)
+    return true
+  })
+
+  // ---------- 画布自带 LLM ----------
+  ipcMain.handle(IPC.llmComplete, (_e, args: LlmCompleteArgs) => llmComplete(store.all().llm, args))
+  ipcMain.handle(IPC.llmModels, () => llmModels(store.all().llm))
+  ipcMain.handle(IPC.llmTest, (_e, model?: string) => llmTest(store.all().llm, model))
+
+  ipcMain.handle(IPC.imageGenerate, async (_e, req: GenerationImageRequest) => {
+    const provider = store.all().providers.find((p) => p.id === req.providerId)
+    if (!provider) throw new Error('未找到 API 提供商')
+    const results = await generateImages(provider, {
+      model: req.model,
+      prompt: req.prompt,
+      size: req.size,
+      n: req.n ?? 1
+    })
+    const assets: Asset[] = []
+    for (const r of results) {
+      if (r.b64) {
+        assets.push(
+          repo.saveBuffer(req.projectId, Buffer.from(r.b64, 'base64'), '.png', {
+            source: 'external',
+            prompt: req.prompt,
+            model: req.model,
+            meta: { revisedPrompt: r.revisedPrompt }
+          })
+        )
+      } else if (r.url) {
+        const res = await request(r.url, { timeoutMs: 180_000 })
+        const ext = path.extname(new URL(r.url).pathname) || '.png'
+        assets.push(
+          repo.saveBuffer(req.projectId, res.body, ext, {
+            source: 'external',
+            prompt: req.prompt,
+            model: req.model,
+            meta: { url: r.url, revisedPrompt: r.revisedPrompt }
+          })
+        )
+      }
+    }
+    return assets
+  })
+
+  // ---------- ComfyUI ----------
+  ipcMain.handle(IPC.comfyStatus, async () => comfyClient.status())
+  ipcMain.handle(IPC.comfyOptions, async (_e, force?: boolean) => comfyClient.options(force))
+  ipcMain.handle(IPC.comfyFiles, async (_e, node: string, key: string, force?: boolean) =>
+    comfyClient.modelsForNode(node, key, force)
+  )
+  ipcMain.handle(IPC.comfyQueue, async (_e, args: { kind: 'h3' | 'moss' | 'custom'; projectId: string; params: never }) => {
+    if (args.kind === 'h3') return comfyService.runH3({ projectId: args.projectId, params: args.params })
+    if (args.kind === 'moss') return comfyService.runMoss({ projectId: args.projectId, params: args.params })
+    return comfyService.runCustom(args.params)
+  })
+  ipcMain.handle(IPC.comfyCancel, async (_e, jobId: string) => {
+    const job = repo.listJobs().find((j) => j.id === jobId)
+    if (job?.promptId) await comfyClient.cancelPrompt(job.promptId)
+    repo.updateJob(jobId, { status: 'canceled' })
+    return true
+  })
+  ipcMain.handle(IPC.comfyInterrupt, async () => {
+    await comfyClient.interrupt()
+    return true
+  })
+  ipcMain.handle(IPC.comfyUpload, async (_e, filePath: string) => comfyClient.uploadImage(filePath))
+
+  // ---------- Tela 后端（生成模型 / 工作流接口）----------
+  ipcMain.handle(IPC.telaStatus, async () => telaService.status())
+  ipcMain.handle(IPC.telaRecipes, async () => telaService.recipes())
+  ipcMain.handle(IPC.telaRecipeSave, async (_e, body: { name: string; params: Record<string, unknown>; desc?: string; id?: string }) =>
+    telaClient.saveRecipe(body)
+  )
+  ipcMain.handle(IPC.telaQueue, async () => telaClient.queue())
+  ipcMain.handle(IPC.telaGenerate, async (_e, args: TelaGenerateArgs) => telaService.submit(args))
+  ipcMain.handle(IPC.telaCancel, async (_e, jobId: string) => telaService.cancel(jobId))
+  ipcMain.handle(IPC.telaUpload, async (_e, filePath: string) => telaClient.upload(filePath))
+  ipcMain.handle(IPC.telaSettings, async (_e, body: { models_dir?: string; gpu_device?: number; vram_budget_mode?: string }) => {
+    await telaClient.saveSettings(body)
+    if (typeof body.models_dir === 'string') store.patch({ tela: { ...store.all().tela, modelsDir: body.models_dir } })
+    return telaService.status()
+  })
+  ipcMain.handle(IPC.telaLaunch, async () => {
+    const r = await telaLauncher.start()
+    return { ...r, lifecycle: telaLauncher.statusText() }
+  })
+  ipcMain.handle(IPC.telaLifecycle, async () => ({ ...telaLauncher.statusText(), baseUrl: store.all().tela.baseUrl }))
+  ipcMain.handle(IPC.telaWorkbench, async () => {
+    // Tela 工作台不作为独立前端暴露：只作为画布生成方案（引擎由服务方式内嵌运行）
+    return false
+  })
+  ipcMain.handle(IPC.telaModels, async () => telaClient.models())
+  ipcMain.handle(IPC.telaDownloadModels, async (_e, ids: string[]) => telaClient.downloadModels(ids))
+  ipcMain.handle(
+    IPC.telaDownloadBundle,
+    async (_e, body: { path?: string; precision?: 'auto' | 'nvfp4' | 'int4' | 'int8'; playstyles?: Array<'swap' | 'image' | 'video'> }) =>
+      telaClient.downloadBundle(body)
+  )
+  ipcMain.handle(IPC.telaTask, async () => telaClient.taskState())
+  // 队列控制：画布这边排的队，用户要能暂停 / 调序 / 清空
+  ipcMain.handle(IPC.telaQueuePause, async (_e, paused: boolean) => telaClient.queuePause(!!paused))
+  ipcMain.handle(IPC.telaQueueReorder, async (_e, taskId: string, direction: 'up' | 'down' | 'top') =>
+    telaClient.queueReorder(taskId, direction)
+  )
+  ipcMain.handle(IPC.telaQueueClear, async () => telaClient.queueClear())
+  // 抽尾帧：Tela 的 /api/extract-last-frame 只认它自己 outputs 里的文件，画布产物在项目目录，
+  // 所以这里直接用 FFmpeg 抽，落成项目资产再回给节点
+  // 局部重绘遮罩：渲染层把涂抹结果导成 PNG dataURL，这里落成项目内文件，
+  // 生成时由主进程作为 mask_path 上传给 Tela
+  // ── 缩略图 ──
+  // 素材广场、节点缩略图这类网格一律走这里：原图动辄几十 MB，直接丢给渲染层解码会把主线程压死。
+  // 结果按「路径 + 修改时间 + 目标尺寸」缓存到临时目录，同一张图只解码一次。
+  const thumbDir = path.join(app.getPath('temp'), 'twy_thumbs')
+  // 解码并发上限 2：网格一次挂几十张大图时，同时解码会把 CPU 打满、界面发卡；
+  // 同一张图并发请求也合并成一次（inflight 去重）。
+  const THUMB_CONCURRENCY = 2
+  let thumbActive = 0
+  const thumbWaiters: (() => void)[] = []
+  const thumbLock = async (): Promise<void> => {
+    if (thumbActive < THUMB_CONCURRENCY) {
+      thumbActive++
+      return
+    }
+    await new Promise<void>((resolve) => thumbWaiters.push(resolve))
+    thumbActive++
+  }
+  const thumbUnlock = (): void => {
+    thumbActive--
+    const next = thumbWaiters.shift()
+    if (next) next()
+  }
+  const thumbInflight = new Map<string, Promise<string>>()
+
+  const buildThumb = async (file: string, size: number, out: string): Promise<string> => {
+    await thumbLock()
+    try {
+      if (fs.existsSync(out)) return out
+      // 视频：抽首帧当封面。绝不能让网格里挂几十个 <video>，每个都要建解码器，滚动必卡。
+      if (/\.(mp4|mov|webm|mkv|avi)$/i.test(file)) return await videoPoster(file, size, out)
+      // 优先用系统级缩略图（异步、不占主线程解码），失败再退回 nativeImage
+      let img: Electron.NativeImage | null = await nativeImage
+        .createThumbnailFromPath(file, { width: size, height: size })
+        .catch(() => null)
+      if (!img || img.isEmpty()) {
+        const src = nativeImage.createFromPath(file)
+        img = src.isEmpty() ? null : src.resize({ width: size, quality: 'good' })
+      }
+      if (!img || img.isEmpty()) return file
+      fs.mkdirSync(thumbDir, { recursive: true })
+      fs.writeFileSync(out, img.toJPEG(82))
+      return out
+    } finally {
+      thumbUnlock()
+    }
+  }
+
+  /** 视频首帧封面：失败就返回空串，调用方回退到占位 */
+  async function videoPoster(file: string, size: number, out: string): Promise<string> {
+    try {
+      const ff = await resolveFfmpeg()
+      fs.mkdirSync(thumbDir, { recursive: true })
+      await new Promise<void>((resolve) => {
+        const p = spawn(
+          ff,
+          ['-ss', '0', '-i', file, '-frames:v', '1', '-vf', `scale=${size}:-2`, '-q:v', '4', '-y', out],
+          { windowsHide: true }
+        )
+        let done = false
+        const end = (): void => {
+          if (done) return
+          done = true
+          resolve()
+        }
+        p.on('error', end)
+        p.on('exit', end)
+        setTimeout(end, 15000)
+      })
+      return fs.existsSync(out) ? out : ''
+    } catch {
+      return ''
+    }
+  }
+
+  ipcMain.handle(IPC.thumbGet, async (_e, args: { path: string; size?: number }) => {
+    const file = String(args?.path ?? '')
+    const size = Math.max(64, Math.min(1024, Number(args?.size) || 256))
+    try {
+      if (!file || !fs.existsSync(file)) return { ok: false, path: '' }
+      const st = fs.statSync(file)
+      const key = crypto.createHash('sha1').update(`${file}|${st.mtimeMs}|${size}`).digest('hex').slice(0, 16)
+      const out = path.join(thumbDir, `${key}.jpg`)
+      if (fs.existsSync(out)) return { ok: true, path: out }
+      let task = thumbInflight.get(key)
+      if (!task) {
+        task = buildThumb(file, size, out).finally(() => thumbInflight.delete(key))
+        thumbInflight.set(key, task)
+      }
+      return { ok: true, path: await task }
+    } catch {
+      return { ok: true, path: file }
+    }
+  })
+
+  ipcMain.handle(IPC.telaSaveMask, async (_e, args: { projectId: string; dataUrl: string }) => {
+    const m = /^data:image\/(png|jpeg);base64,(.+)$/i.exec(args.dataUrl || '')
+    if (!m) throw new Error('遮罩数据无效')
+    const buf = Buffer.from(m[2], 'base64')
+    const asset = repo.saveBuffer(args.projectId, buf, '.png', { source: 'canvas', fileNameHint: 'mask.png' })
+    return { ok: true, path: asset.filePath }
+  })
+
+  ipcMain.handle(IPC.telaLastFrame, async (_e, args: { projectId: string; videoPath: string }) => {
+    const ff = await resolveFfmpeg()
+    const tmpDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'twy_lf_'))
+    const out = path.join(tmpDir, 'last.png')
+    const run = (argv: string[]): Promise<number> =>
+      new Promise<number>((resolve) => {
+        const p = spawn(ff, argv, { windowsHide: true })
+        let err = ''
+        p.stderr.on('data', (d) => (err += String(d)))
+        p.on('error', () => resolve(-1))
+        p.on('close', (code) => resolve(code ?? -1))
+      })
+    const base = ['-y', '-hide_banner', '-loglevel', 'error']
+    try {
+      let code = await run([...base, '-sseof', '-1.0', '-i', args.videoPath, '-vf', 'reverse', '-frames:v', '1', out])
+      if (code !== 0 || !fs.existsSync(out)) {
+        // 短片或 seek 失败时退回全片反转抽帧
+        code = await run([...base, '-i', args.videoPath, '-vf', 'reverse', '-frames:v', '1', out])
+      }
+      if (code !== 0 || !fs.existsSync(out)) throw new Error('抽帧失败：FFmpeg 不可用或该文件不含视频轨')
+      const buf = fs.readFileSync(out)
+      const asset = repo.saveBuffer(args.projectId, buf, '.png', {
+        source: 'canvas',
+        fileNameHint: 'lastframe.png'
+      })
+      return { ok: true, path: asset.filePath, assetId: asset.id, width: asset.width, height: asset.height }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+  ipcMain.handle(IPC.telaLogsFull, async () => telaClient.logsFull())
+  ipcMain.handle(IPC.telaLogsStart, async () => {
+    telaService.startLogs()
+    return true
+  })
+  ipcMain.handle(IPC.telaLogsStop, async () => {
+    telaService.stopLogs()
+    return true
+  })
+  ipcMain.handle(IPC.telaUpdateStatus, async () => telaClient.updateStatus())
+  ipcMain.handle(IPC.telaUpdateCheck, async (_e, force?: boolean) => telaClient.updateCheck(!!force))
+  ipcMain.handle(IPC.telaUpdatePrepare, async (_e, mirror?: string) => telaClient.updatePrepare(mirror))
+  ipcMain.handle(IPC.telaUpdateRestart, async () => telaClient.updateRestart())
+  ipcMain.handle(IPC.telaUpdateRollback, async (_e, backupName?: string) => telaClient.updateRollback(backupName))
+  ipcMain.handle(IPC.telaUpdateSkip, async (_e, version: string) => telaClient.updateSkip(version))
+
+  // Tela 引擎（后端 tela.exe + dll）自更新：Tela 自己的 /api/update 只管 studio，管不了引擎
+  ipcMain.handle(IPC.telaEngineCheck, async () => {
+    const root = telaLauncher.resolveRoot()
+    if (!root) {
+      return {
+        ok: false,
+        current: '',
+        latest: '',
+        updateAvailable: false,
+        assetName: '',
+        assetSize: 0,
+        sha256: '',
+        binDir: '',
+        error: '找不到 Tela 运行时目录（tela\\run_tela.py）'
+      }
+    }
+    return checkEngine(root)
+  })
+  ipcMain.handle(IPC.telaEngineUpdate, async () => {
+    const root = telaLauncher.resolveRoot()
+    if (!root) throw new Error('找不到 Tela 运行时目录（tela\\run_tela.py）')
+    const r = await updateEngine(root, store.all().tela.baseUrl, emitEngine)
+    // 引擎换了，状态里的能力位要重新取
+    return { ...r, status: await telaService.status() }
+  })
+
+  // ---------- 项目 / 资产 ----------
+  ipcMain.handle(IPC.projectList, () => {
+    const list = repo.listProjects()
+    return list.map((p) => ({ ...p, canvas: undefined, timeline: undefined }))
+  })
+  ipcMain.handle(IPC.projectCreate, (_e, name: string) => repo.createProject(name))
+  ipcMain.handle(IPC.projectUpdate, (_e, id: string, patch: Record<string, unknown>) => repo.updateProject(id, patch))
+  ipcMain.handle(IPC.projectDelete, (_e, id: string) => {
+    repo.deleteProject(id)
+    return true
+  })
+  ipcMain.handle(IPC.projectSaveCanvas, (_e, id: string, canvas: unknown) => {
+    repo.saveCanvas(id, canvas)
+    return true
+  })
+  ipcMain.handle(IPC.projectLoadCanvas, (_e, id: string) => repo.loadCanvas(id))
+  ipcMain.handle(IPC.projectLoadTimeline, (_e, id: string) => repo.loadTimeline(id))
+  ipcMain.handle(IPC.projectSaveTimeline, (_e, id: string, timeline: unknown) => {
+    repo.saveTimeline(id, timeline)
+    return true
+  })
+  ipcMain.handle(IPC.assetList, (_e, projectId: string) => repo.listAssets(projectId))
+  ipcMain.handle(IPC.assetImport, async (_e, projectId: string, filePath: string) => repo.importFile(projectId, filePath))
+  ipcMain.handle(IPC.assetDelete, (_e, projectId: string, assetId: string) => {
+    repo.deleteAsset(projectId, assetId)
+    return true
+  })
+  ipcMain.handle(IPC.jobList, (_e, projectId?: string) => repo.listJobs(projectId))
+
+  // ---------- 系统 ----------
+  ipcMain.handle(IPC.shellOpen, async (_e, target: string) => {
+    await shell.openPath(target)
+    return true
+  })
+  ipcMain.handle(IPC.shellShowItem, (_e, target: string) => {
+    shell.showItemInFolder(target)
+    return true
+  })
+  ipcMain.handle(IPC.dialogOpenFile, async (_e, opts: { filters?: Electron.FileFilter[]; multi?: boolean }) => {
+    const res = await dialog.showOpenDialog(win!, {
+      properties: opts?.multi ? ['openFile', 'multiSelections'] : ['openFile'],
+      filters: opts?.filters
+    })
+    return res.canceled ? [] : res.filePaths
+  })
+  ipcMain.handle(IPC.dialogSaveFile, async (_e, opts: { defaultPath?: string; filters?: Electron.FileFilter[] }) => {
+    const res = await dialog.showSaveDialog(win!, { defaultPath: opts?.defaultPath, filters: opts?.filters })
+    return res.canceled ? null : res.filePath
+  })
+  ipcMain.handle(IPC.dialogDirectory, async () => {
+    const res = await dialog.showOpenDialog(win!, { properties: ['openDirectory', 'createDirectory'] })
+    return res.canceled ? null : res.filePaths[0]
+  })
+  ipcMain.handle(IPC.appInfo, () => ({
+    name: 'H3-Canvas',
+    version: app.getVersion(),
+    userData: app.getPath('userData'),
+    dataRoot: repo.root,
+    tela: store.all().tela.baseUrl,
+    isDev,
+    electron: process.versions.electron,
+    node: process.versions.node
+  }))
+  ipcMain.handle(IPC.windowControl, (_e, action: 'minimize' | 'maximize' | 'close') => {
+    if (!win) return
+    if (action === 'minimize') win.minimize()
+    else if (action === 'maximize') win.isMaximized() ? win.unmaximize() : win.maximize()
+    else win.close()
+  })
+
+  ipcMain.handle(IPC.fileReadText, async (_e, filePath: string) => {
+    return fs.promises.readFile(filePath, 'utf8')
+  })
+
+  ipcMain.handle(IPC.fileProbe, async (_e, filePath: string) => {
+    const stat = await fs.promises.stat(filePath)
+    if (/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(filePath)) {
+      const img = nativeImage.createFromPath(filePath)
+      const size = img.getSize()
+      return { kind: 'image', width: size.width, height: size.height, size: stat.size }
+    }
+    return { kind: 'other', size: stat.size }
+  })
+
+  ipcMain.handle(
+    IPC.editorExport,
+    async (_e, args: { ffmpeg: string; args: string[]; output: string }) => {
+      await fs.promises.mkdir(path.dirname(args.output), { recursive: true })
+      return new Promise<{ ok: boolean; log: string }>((resolve) => {
+        const p = spawn(args.ffmpeg, args.args, { windowsHide: true })
+        let log = ''
+        p.stdout.on('data', (d) => (log += d.toString()))
+        p.stderr.on('data', (d) => (log += d.toString()))
+        p.on('close', (code) => resolve({ ok: code === 0, log: log.slice(-4000) }))
+        p.on('error', (err) => resolve({ ok: false, log: err.message }))
+      })
+    }
+  )
+}
+
+app.whenReady().then(() => {
+  store = new Store()
+  repo = new Repo()
+  comfyClient = new ComfyClient(store.all().comfy.baseUrl)
+  comfyService = new ComfyService(comfyClient, repo, emitComfy, () => store.all().comfy.timeoutMs)
+  telaClient = new TelaClient(store.all().tela.baseUrl)
+  telaLauncher = new TelaLauncher(
+    () => store.all().tela.baseUrl,
+    () => store.all().tela.modelsDir
+  )
+  // 不管有没有勾自启，先把 Tela 的更新器补好：官方包会夹带配置文件导致更新永远失败
+  {
+    const telaRoot = telaLauncher.resolveRoot()
+    // 真改动了才需要让正在运行的 Tela 重新加载（否则内存里还是旧的 bug 版）
+    if (telaRoot && patchTelaUpdater(telaRoot)) void telaLauncher.restartAfterPatch()
+  }
+  telaService = new TelaService(telaClient, repo, emitTela, () => ({
+    autoUploadRefs: store.all().tela.autoUploadRefs,
+    pollMs: store.all().tela.pollMs,
+    timeoutMs: store.all().tela.timeoutMs
+  }))
+  // 3D 导演台独立窗口宿主（移植自术术画布，存储落到 TWY 项目目录）
+  directorDesk = createDirectorDeskHost({
+    getRepo: () => repo,
+    getMainWindow: () => win
+  })
+
+  // 启动对账：应用意外退出后，把 repo 残留的 queued/running 任务和后端真实状态对齐。
+  // 延迟 3.5s：给后端拉起/探活留时间；失败静默（下次启动再对账）。
+  setTimeout(() => {
+    void telaService.reconcileRunning().catch(() => undefined)
+  }, 3500)
+  if (store.all().tela.launchOnStart) {
+    void telaLauncher.start().then((r) => {
+      if (!r.ok) emitTela({ jobId: '', nodeId: '', type: 'log', message: r.message })
+    })
+  }
+
+  protocol.handle('twyasset', async (req) => {
+    try {
+      // twyasset://fx/<id>.jpg → 内置 resources/effects/<id>.jpg（素材广场缩略图）
+      if (/^twyasset:\/\/fx\//i.test(req.url)) {
+        const name = decodeURIComponent(req.url.replace(/^twyasset:\/\/fx\//i, '').split('?')[0])
+        return await fileResponse(path.join(builtinResourceDir(), 'effects', name), req)
+      }
+      // twyasset://motion/<file>.mp4 → 内置 resources/motions/<file>.mp4（运镜预设预览）
+      if (/^twyasset:\/\/motion\//i.test(req.url)) {
+        const name = decodeURIComponent(req.url.replace(/^twyasset:\/\/motion\//i, '').split('?')[0])
+        return await fileResponse(path.join(builtinResourceDir(), 'motions', name), req)
+      }
+      const raw = req.url.replace(/^twyasset:\/\/(local\/)?/i, '')
+      const filePath = decodeURIComponent(raw.split('?')[0])
+      if (!path.isAbsolute(filePath)) return new Response('Bad path', { status: 400 })
+      return await fileResponse(filePath, req)
+    } catch (e) {
+      return new Response(e instanceof Error ? e.message : 'Not Found', { status: 404 })
+    }
+  })
+
+  registerIpc()
+  directorDesk.registerIpc()
+  createWindow()
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('window-all-closed', () => {
+  comfyService?.dispose()
+  telaService?.dispose()
+  telaLauncher?.dispose()
+  if (process.platform !== 'darwin') app.quit()
+})

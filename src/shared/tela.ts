@@ -1,0 +1,351 @@
+/**
+ * Tela Studio 后端接口契约（本地 FastAPI，默认 http://127.0.0.1:17860）。
+ * 来源：E:\tela\studio\app.py（v0.4.5 系列）。字段名与后端 Pydantic 模型逐字对齐。
+ */
+
+export interface TelaVideoRequest {
+  prompt?: string
+  prompt_neg?: string
+  video_submode?: 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots'
+  aspect?: string
+  mp?: string
+  seconds?: number
+  sampler?: string
+  steps?: number
+  cfg?: number
+  shift?: string
+  knots?: string
+  lora?: string
+  lora_strength?: number
+  lora2?: string
+  lora2_strength?: number
+  dwd_adapter?: string
+  checkpoint?: string
+  text_encoder?: string
+  ref_image?: string
+  ref_items?: string[]
+  first_frame?: string
+  last_frame?: string
+  audio_file?: string
+  audio_mode?: 'generate' | 'forced' | 'custom_file' | 'none'
+  /** 分镜多段（shots）：每镜独立提示词与时长，Tela 按顺序接龙 */
+  shots?: Array<{ prompt: string; seconds?: number; frames?: number; seed?: number; cfg?: number; chain?: boolean }>
+  shots_follow_first?: boolean
+  /** 局部重绘（inpaint）：原图 + 遮罩 */
+  canvas_path?: string
+  mask_path?: string
+  mask_invert?: boolean
+  mask_grow?: number
+  mask_feather?: number
+  refmods?: unknown[]
+  seed?: number
+  batch_count?: number
+  batch_seed_mode?: 'random' | 'increment' | 'same'
+  out_name?: string
+  denoise?: number
+  crf?: number
+  gpu_limit?: number
+}
+
+export interface TelaImageRequest {
+  prompt?: string
+  prompt_neg?: string
+  image_submode?: 'standard' | 'inpaint'
+  aspect?: string
+  megapixels?: string
+  sampler?: string
+  steps?: number
+  cfg?: number
+  lora?: string
+  lora_strength?: number
+  lora_mode?: string
+  lora2?: string
+  lora2_strength?: number
+  checkpoint?: string
+  text_encoder?: string
+  image_vae?: string
+  dit_quant?: string
+  attn_quant?: string
+  cuda_graph?: string
+  shift?: string
+  knots?: string
+  keep_raw_prompt?: boolean
+  diff_diffusion?: string
+  facefix?: boolean
+  ref_image?: string
+  ref_images?: string[]
+  canvas_path?: string
+  mask_path?: string
+  mask_invert?: boolean
+  mask_grow?: number
+  mask_feather?: number
+  denoise?: number
+  seed?: number
+  batch_count?: number
+  batch_seed_mode?: 'random' | 'increment' | 'same'
+  upscaler?: string
+  upscaler_scale?: number
+  upscaler_quant?: string
+  upscaler_detail?: number
+  upscaler_interval?: number
+  upscaler_color_fix?: string
+  upscaler_tile?: number
+  extra_args?: string
+  expert_override?: boolean
+  out_name?: string
+  gpu_limit?: number
+}
+
+export interface TelaSwapRequest {
+  guide_video: string
+  role_image?: string
+  swap_engine?: 'ref2va' | 'viggle_swap' | 'viggle_edit'
+  role_desc?: string
+  target_desc?: string
+  custom_prompt?: string
+  prompt_neg?: string
+  duration_mode?: 'preview_5s' | 'full'
+  aspect?: string
+  mp?: string
+  sampler?: string
+  steps?: number
+  cfg?: number
+  seed?: number
+  batch_count?: number
+  out_name?: string
+}
+
+/** 独立超分（POST /api/generate/upscale）：对已有图片/视频放大，不注入 checkpoint/prompt */
+export interface TelaUpscaleRequest {
+  input_path: string
+  /** relayvsr | relayvsr-x2 | seedvr2-3b | seedvr2-7b | <模型文件名> */
+  upscaler?: string
+  scale?: number
+  quant?: 'int8' | 'bf16'
+  detail?: number
+  interval?: number
+  color_fix?: 'lab' | 'wavelet' | 'adain' | 'off'
+  batch_size?: number
+  overlap?: number
+  tile?: number
+  tile_overlap?: number
+  noise?: number
+  crf?: number
+  pix_fmt?: string
+  seed?: number
+  out_name?: string
+  batch_count?: number
+  batch_seed_mode?: 'random' | 'increment' | 'same'
+  gpu_limit?: number | null
+  extra_args?: string
+}
+
+export interface TelaTask {
+  id: string
+  kind: 'image' | 'video' | 'swap' | 'upscale'
+  title: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'canceled'
+  source?: string
+  prompt?: string
+  seed?: number
+  params?: Record<string, unknown>
+  created_at?: string
+  started_at?: string
+  finished_at?: string
+  elapsed_sec?: number
+  elapsed_text?: string
+  progress_text?: string
+  error?: string
+  result?: {
+    kind?: string
+    path?: string
+    url?: string
+    name?: string
+    rel?: string
+    output_rel?: string
+    size?: string
+    seconds?: number
+  } | null
+  result_url?: string
+  output_name?: string
+  output_rel?: string
+}
+
+export interface TelaQueueSnapshot {
+  paused: boolean
+  system_busy?: boolean
+  system_title?: string
+  active: TelaTask | null
+  pending: TelaTask[]
+  pending_count: number
+  total_queued: number
+  history_count?: number
+}
+
+export interface TelaGenerateResponse {
+  ok: boolean
+  queued: number
+  tasks: TelaTask[]
+  queue: TelaQueueSnapshot
+}
+
+export interface TelaRecipe {
+  id: string
+  name: string
+  builtin?: boolean
+  badge?: string
+  source?: string
+  desc?: string
+  saved_at?: string
+  params: Record<string, unknown>
+}
+
+export interface TelaRecipesResponse {
+  recipes: TelaRecipe[]
+}
+
+/**
+ * /api/status → env.doctor.tela_caps：由 tela.exe doctor 探测出的**引擎真实能力位**。
+ * 注意：/api/status 的 version 是 Studio（FastAPI 服务）的版本，不等于引擎版本，
+ * 判断采样器/超分是否可用只能看这里的布尔位，不能拿版本号比。
+ */
+export interface TelaCaps {
+  res_multistep?: boolean
+  res_2s?: boolean
+  multistep_samplers?: boolean
+  upscaler?: boolean
+  window_warmup?: boolean
+  gpu_limit?: boolean
+  text_4bit?: boolean
+  doctor_abi_v5?: boolean
+  best_version?: string
+  recommended_version?: string
+  needs_upgrade?: boolean
+  [k: string]: unknown
+}
+
+export interface TelaStatusResponse {
+  version: string
+  config?: Record<string, unknown>
+  llm_enabled?: boolean
+  env?: {
+    root_dir?: string
+    tela_exe_ok?: boolean
+    ffmpeg_ok?: boolean
+    ffmpeg_path?: string
+    gpus?: Array<{ index: number; name: string; vram_total_gb?: number }>
+    active_gpu_device?: number
+    doctor?: { tela_caps?: TelaCaps } & Record<string, unknown>
+  }
+  models?: unknown
+  queue?: TelaQueueSnapshot
+  task?: Record<string, unknown>
+}
+
+export interface TelaUploadResponse {
+  ok: boolean
+  path: string
+  url: string
+  filename: string
+  orig_name?: string
+  media_type?: 'image' | 'video' | 'audio'
+  meta?: Record<string, unknown>
+}
+
+// ---------- 模型管家 / 更新 / 任务 ----------
+
+/** Tela 引擎（tela.exe / dll）最新版检查结果：来源 sfumato-ai/tela 的正式 Release */
+export interface EngineCheckResult {
+  ok: boolean
+  current: string
+  latest: string
+  updateAvailable: boolean
+  assetName: string
+  assetUrl: string
+  assetSize: number
+  sha256: string
+  publishedAt?: string
+  notes?: string
+  binDir: string
+  error?: string
+}
+
+export interface EngineProgress {
+  phase: 'check' | 'download' | 'verify' | 'extract' | 'selfcheck' | 'swap' | 'done' | 'error'
+  pct: number
+  text: string
+}
+
+export interface EngineUpdateResult {
+  ok: boolean
+  from: string
+  to: string
+  backups: string[]
+  alreadyLatest?: boolean
+  message: string
+}
+
+export interface TelaModelEntry {
+  id: string
+  name: string
+  category: 'diffusion_models' | 'text_encoders' | 'vae' | 'loras' | 'refmods' | string
+  filename: string
+  alt_filenames?: string[]
+  size_gb?: number
+  group?: string
+  precision?: string
+  badge?: string
+  desc?: string
+  installed?: boolean
+  matched_file?: string
+  from_fallback?: boolean
+}
+
+export interface TelaScan {
+  models_dir: string
+  exists: boolean
+  catalog: TelaModelEntry[]
+  available_dit: string[]
+  available_loras: string[]
+  available_dwd_adapters: string[]
+  available_text_encoders: string[]
+  available_image_vaes: string[]
+  available_refmods?: string[]
+  core_ready?: boolean
+  ready_for_video?: boolean
+  ready_for_image?: boolean
+  ready_for_swap?: boolean
+}
+
+export interface TelaTaskState {
+  running: boolean
+  task_type?: string
+  title?: string
+  progress_text?: string
+  elapsed_sec?: number
+  elapsed_text?: string
+  last_error?: string
+  last_result?: unknown
+}
+
+export interface TelaUpdateStatus {
+  current_version: string
+  git_managed: boolean
+  supervised: boolean
+  pending_apply: boolean
+  auto_check_update?: boolean
+  update_mirror?: string
+  skipped_update_version?: string
+  backups?: string[]
+  releases_url?: string
+  tela_releases_url?: string
+  tela_compat?: Record<string, unknown>
+  last_check?: (Record<string, unknown> & {
+    latest_version?: string
+    update_available?: boolean
+    can_self_update?: boolean
+    block_reason?: string
+    asset_name?: string
+    notes?: string
+  }) | null
+}

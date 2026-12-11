@@ -1,0 +1,494 @@
+import React, { useEffect, useState } from 'react'
+import { Icon } from '../Icon'
+import type { NodeGen } from '@shared/types'
+import type { TelaScan } from '@shared/tela'
+
+const SEL =
+  'h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
+const NUM = SEL + ' tabular-nums'
+const BOX = 'h-3.5 w-3.5 rounded border border-white/20 bg-white/[0.06] accent-[#7c5cff]'
+
+const QUANT = ['auto', 'int4', 'int8', 'nvfp4', 'bf16']
+const SPARK = ['auto', 'on', 'off']
+const CACHE = ['off', 'tea', 'taylor', 'reuse', 'reuse+tea']
+const WINDOW_MODE = ['auto', 'off', 'manual']
+const WINDOW_BLEND = ['auto', 'pin', 'pin:carry', 'average', 'warmup']
+const ROPE = ['local', 'global']
+const ATTN = ['auto', 'int8', 'fp8', 'fp4']
+const LORA_MODE = ['auto', 'fold', 'branch', 'ref']
+const DIFF = ['auto', 'on', 'off']
+const SEED_MODE = ['random', 'increment', 'same']
+
+/**
+ * 专家模式参数（写到 node.tela.recipeParams，原样透传给 Tela）。
+ * 字段集与 Tela 工作台一致：图片节点对齐 /api/generate/image 的 ImageGenReq，视频节点对齐 VideoGenReq。
+ * 之前图片节点共用视频那套，导致出现 Window / CRF / Spark 等只对视频生效的项，而图片真正的
+ * image_vae / attn_quant / upscaler / keep_raw_prompt 等反而没入口。
+ */
+export function TelaExpert({
+  gen,
+  kind,
+  onChange
+}: {
+  gen: NodeGen
+  kind: 'image' | 'video'
+  onChange: (patch: NodeGen) => void
+}): JSX.Element {
+  const [scan, setScan] = useState<TelaScan | null>(null)
+  const [open, setOpen] = useState(false)
+  const rp = gen.recipeParams ?? {}
+  const isImage = kind === 'image'
+
+  // 默认收缩：展开时才拉一次模型清单
+  useEffect(() => {
+    if (!open || scan) return
+    void window.api.tela
+      .models()
+      .then(setScan)
+      .catch(() => setScan(null))
+  }, [open, scan])
+
+  const set = (key: string, value: unknown): void => {
+    onChange({ recipeParams: { ...rp, [key]: value } })
+  }
+  const str = (key: string): string => (typeof rp[key] === 'string' ? (rp[key] as string) : '')
+  const num = (key: string): string => (typeof rp[key] === 'number' ? String(rp[key]) : '')
+  const bool = (key: string): boolean => rp[key] === true
+
+  const label = 'space-y-0.5 text-[10px] text-white/40'
+  const checkbox = (key: string, text: string, title?: string): JSX.Element => (
+    <label className="flex items-center gap-1.5 pt-3 text-[10px] text-white/45" title={title}>
+      <input type="checkbox" className={BOX} checked={bool(key)} onChange={(e) => set(key, e.target.checked)} />
+      {text}
+    </label>
+  )
+
+  return (
+    <div className="rounded-lg border border-white/8 bg-black/25 p-2">
+      <button
+        data-nodrag
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation()
+          setOpen((v) => !v)
+        }}
+        className="flex w-full items-center gap-2 text-left text-[10.5px] font-medium text-white/55 hover:text-white/80"
+      >
+        <Icon name="chevron" size={11} className={`transition-transform ${open ? '' : '-rotate-90'}`} />
+        专家参数
+        <span className="font-normal text-white/30">
+          {isImage
+            ? '模型 / VAE / 量化 / LoRA / 采样 / 超分，与 Tela 工作台图片专家一致'
+            : '模型 / 量化 / Sigma / Spark / Cache / 长视频窗口，原样交给 Tela'}
+        </span>
+      </button>
+
+      {open && (
+        <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+          <label className={label}>
+            主模型
+            <select className={SEL} value={str('checkpoint')} onChange={(e) => set('checkpoint', e.target.value)}>
+              <option value="">auto</option>
+              {(scan?.available_dit ?? []).map((v, i) => (
+                <option key={i} value={v}>
+                  {String(v)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className={label}>
+            LoRA
+            <select className={SEL} value={gen.lora ?? ''} onChange={(e) => onChange({ lora: e.target.value })}>
+              <option value="">不套 LoRA</option>
+              {(scan?.available_loras ?? []).map((v, i) => (
+                <option key={i} value={v}>
+                  {String(v)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className={label}>
+            LoRA 强度
+            <input
+              className={NUM}
+              type="number"
+              step={0.05}
+              value={gen.loraStrength ?? 1}
+              onChange={(e) => onChange({ loraStrength: Number(e.target.value) })}
+            />
+          </label>
+          <label className={label}>
+            文本编码器
+            <select className={SEL} value={str('text_encoder')} onChange={(e) => set('text_encoder', e.target.value)}>
+              <option value="">auto</option>
+              {(scan?.available_text_encoders ?? []).map((v, i) => (
+                <option key={i} value={v}>
+                  {String(v)}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {isImage ? (
+            <>
+              <label className={label}>
+                图片 VAE
+                <select className={SEL} value={str('image_vae') || 'auto'} onChange={(e) => set('image_vae', e.target.value)}>
+                  <option value="auto">auto</option>
+                  <option value="off">off（不重编码）</option>
+                  {(scan?.available_image_vaes ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                LoRA 模式
+                <select className={SEL} value={str('lora_mode') || 'auto'} onChange={(e) => set('lora_mode', e.target.value)}>
+                  {LORA_MODE.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                第二个 LoRA
+                <select className={SEL} value={str('lora2')} onChange={(e) => set('lora2', e.target.value)}>
+                  <option value="">无</option>
+                  {(scan?.available_loras ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                LoRA2 强度
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={num('lora2_strength') || '1'}
+                  onChange={(e) => set('lora2_strength', Number(e.target.value))}
+                />
+              </label>
+
+              <label className={label}>
+                DiT 量化
+                <select className={SEL} value={str('dit_quant') || 'auto'} onChange={(e) => set('dit_quant', e.target.value)}>
+                  {QUANT.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                注意力量化
+                <select className={SEL} value={str('attn_quant') || 'auto'} onChange={(e) => set('attn_quant', e.target.value)}>
+                  {ATTN.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                CUDA Graph
+                <select className={SEL} value={str('cuda_graph') || 'auto'} onChange={(e) => set('cuda_graph', e.target.value)}>
+                  {['auto', 'on', 'off'].map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                批种子模式
+                <select
+                  className={SEL}
+                  value={gen.batchSeedMode ?? 'random'}
+                  onChange={(e) => onChange({ batchSeedMode: e.target.value as NodeGen['batchSeedMode'] })}
+                >
+                  {SEED_MODE.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className={label}>
+                Shift
+                <input className={NUM} value={str('shift')} placeholder="如 6/3" onChange={(e) => set('shift', e.target.value)} />
+              </label>
+              <label className={label}>
+                Sigma knots
+                <input
+                  className={NUM}
+                  value={str('knots')}
+                  placeholder="1,0.97,0.92,0.8,0.57,0.33,0"
+                  onChange={(e) => set('knots', e.target.value)}
+                />
+              </label>
+              <label className={label}>
+                重绘强度 denoise
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={gen.denoise ?? 0.75}
+                  onChange={(e) => onChange({ denoise: Number(e.target.value) })}
+                />
+              </label>
+              <label className={label} title="0 或留空 = 不限；10~100 = 限制显卡功耗百分比">
+                GPU 限流 %
+                <input className={NUM} type="number" value={num('gpu_limit')} placeholder="0" onChange={(e) => set('gpu_limit', Number(e.target.value))} />
+              </label>
+
+              <label className="col-span-2 space-y-0.5 text-[10px] text-white/40">
+                负面提示词
+                <input
+                  className={NUM}
+                  value={gen.negative ?? ''}
+                  placeholder="worst quality, bad anatomy..."
+                  onChange={(e) => onChange({ negative: e.target.value })}
+                />
+              </label>
+              <label className="col-span-2 space-y-0.5 text-[10px] text-white/40">
+                额外 CLI 参数
+                <input
+                  className={NUM}
+                  value={str('extra_args')}
+                  placeholder="原样追加，如 --preview-scale 2"
+                  onChange={(e) => set('extra_args', e.target.value)}
+                />
+              </label>
+
+              <div className="col-span-1">{checkbox('keep_raw_prompt', '保留原始提示词', '开启后 Tela 不再自动加 Portrait of the character from <Picture 1> 之类的前缀')}</div>
+              <label className={label + ' pt-2.5'}>
+                差分扩散
+                <select className={SEL} value={str('diff_diffusion') || 'auto'} onChange={(e) => set('diff_diffusion', e.target.value)}>
+                  {DIFF.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="col-span-2">{checkbox('facefix', '人脸精修 facefix', '需要局部重绘遮罩，静帧局部重绘模式下才生效')}</div>
+
+              <label className={label + ' pt-2.5'} title="需 tela v0.5.19+ 且本地有超分权重（RelayVSR / SeedVR2）">
+                超分引擎
+                <input
+                  className={NUM}
+                  value={str('upscaler') === '' || str('upscaler') === 'off' ? '' : str('upscaler')}
+                  placeholder="off（留空即关闭）"
+                  onChange={(e) => set('upscaler', e.target.value.trim() || 'off')}
+                />
+              </label>
+              <label className={label + ' pt-2.5'}>
+                超分倍数
+                <input className={NUM} type="number" step={0.5} value={num('upscaler_scale') || '2'} onChange={(e) => set('upscaler_scale', Number(e.target.value))} />
+              </label>
+              <label className={label + ' pt-2.5'}>
+                超分量化
+                <select className={SEL} value={str('upscaler_quant') || 'int8'} onChange={(e) => set('upscaler_quant', e.target.value)}>
+                  {['int8', 'bf16', 'fp16'].map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label + ' pt-2.5'}>
+                细节强度
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.1}
+                  value={num('upscaler_detail') || '1'}
+                  onChange={(e) => set('upscaler_detail', Number(e.target.value))}
+                />
+              </label>
+              <div className="col-span-4 text-[9.5px] leading-relaxed text-white/25">
+                超分是 Tela 引擎 v0.5.19+ 的能力；当前若版本更低会直接报参数冲突，留空即关闭。想先解决大画幅发脏，更稳的做法是降 mp 出图再单独放大。
+              </div>
+            </>
+          ) : (
+            <>
+              <label className={label}>
+                DiT 量化
+                <select className={SEL} value={str('dit_quant') || 'auto'} onChange={(e) => set('dit_quant', e.target.value)}>
+                  {QUANT.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                VAE 编码
+                <select className={SEL} value={str('vae_enc_quant') || 'auto'} onChange={(e) => set('vae_enc_quant', e.target.value)}>
+                  {['auto', 'fp16', 'bf16', 'int8'].map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                VAE 解码
+                <select className={SEL} value={str('vae_dec_quant') || 'auto'} onChange={(e) => set('vae_dec_quant', e.target.value)}>
+                  {['auto', 'fp16', 'bf16', 'int8'].map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                CUDA Graph
+                <select className={SEL} value={str('cuda_graph') || 'auto'} onChange={(e) => set('cuda_graph', e.target.value)}>
+                  {['auto', 'on', 'off'].map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className={label}>
+                Shift
+                <input className={NUM} value={str('shift')} placeholder="如 6/3" onChange={(e) => set('shift', e.target.value)} />
+              </label>
+              <label className={label}>
+                Sigma knots
+                <input
+                  className={NUM}
+                  value={str('knots')}
+                  placeholder="1,0.97,0.92,0.8,0.57,0.33,0"
+                  onChange={(e) => set('knots', e.target.value)}
+                />
+              </label>
+              <label className={label}>
+                Spark
+                <select className={SEL} value={str('spark_mode') || 'auto'} onChange={(e) => set('spark_mode', e.target.value)}>
+                  {SPARK.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                Spark tau
+                <input className={NUM} type="number" step={0.1} value={num('spark_tau')} onChange={(e) => set('spark_tau', Number(e.target.value))} />
+              </label>
+
+              <label className={label}>
+                Step Cache
+                <select className={SEL} value={str('step_cache') || 'off'} onChange={(e) => set('step_cache', e.target.value)}>
+                  {CACHE.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                Cache 阈值
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.01}
+                  value={num('step_cache_thresh')}
+                  onChange={(e) => set('step_cache_thresh', Number(e.target.value))}
+                />
+              </label>
+              <label className={label}>
+                Window 模式
+                <select className={SEL} value={str('window_mode') || 'auto'} onChange={(e) => set('window_mode', e.target.value)}>
+                  {WINDOW_MODE.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                窗口帧 / 重叠
+                <span className="flex gap-1">
+                  <input
+                    className={NUM}
+                    type="number"
+                    step={17}
+                    value={num('window_frames')}
+                    placeholder="141"
+                    onChange={(e) => set('window_frames', Number(e.target.value))}
+                  />
+                  <input
+                    className={NUM}
+                    type="number"
+                    step={17}
+                    value={num('window_overlap')}
+                    placeholder="39"
+                    onChange={(e) => set('window_overlap', Number(e.target.value))}
+                  />
+                </span>
+              </label>
+
+              <label className={label}>
+                Window 融合
+                <select className={SEL} value={str('window_blend') || 'auto'} onChange={(e) => set('window_blend', e.target.value)}>
+                  {WINDOW_BLEND.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                RoPE
+                <select className={SEL} value={str('window_rope') || 'local'} onChange={(e) => set('window_rope', e.target.value)}>
+                  {ROPE.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                CRF / 像素格式
+                <span className="flex gap-1">
+                  <input className={NUM} type="number" value={num('crf')} placeholder="16" onChange={(e) => set('crf', Number(e.target.value))} />
+                  <select className={SEL} value={str('pix_fmt') || 'yuv420p'} onChange={(e) => set('pix_fmt', e.target.value)}>
+                    {['yuv420p', 'yuv444p', 'yuv420p10le'].map((v) => (
+                      <option key={String(v)} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </span>
+              </label>
+              <label className={label}>
+                重绘强度 denoise
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={gen.denoise ?? 0.75}
+                  onChange={(e) => onChange({ denoise: Number(e.target.value) })}
+                />
+              </label>
+            </>
+          )}
+
+          {!scan && <div className="col-span-4 mt-1 text-[10px] text-white/30">读不到模型清单（Tela 未连接），下拉只有 auto。</div>}
+        </div>
+      )}
+    </div>
+  )
+}

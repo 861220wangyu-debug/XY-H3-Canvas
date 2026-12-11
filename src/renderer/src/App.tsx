@@ -1,0 +1,129 @@
+import React, { useEffect, useState } from 'react'
+import { Icon, Logo } from './components/Icon'
+import { Toaster } from './components/ui'
+import { useApp } from './lib/store'
+import Home from './pages/Home'
+import Workspace from './pages/Workspace'
+import Settings from './pages/Settings'
+
+export type View = 'home' | 'canvas' | 'settings'
+
+function TitleBar({ onHome }: { onHome: () => void }): JSX.Element {
+  const tela = useApp((s) => s.tela)
+  const config = useApp((s) => s.config)
+
+  return (
+    <div className="drag-region relative flex h-12 shrink-0 items-center justify-between bg-[#121212] px-3">
+      <button className="no-drag flex items-center gap-2" onClick={onHome} title="返回首页">
+        <Logo size={20} />
+        <span className="text-[14px] font-semibold tracking-wide text-white">TWY画布</span>
+      </button>
+
+      <div className="no-drag flex items-center gap-1.5">
+        <div className="flex h-7 items-center gap-1.5 rounded-lg bg-white/5 px-2.5" title={tela?.baseUrl}>
+          <span className={`h-1.5 w-1.5 rounded-full ${tela?.online ? 'bg-[#4df2c8]' : 'bg-rose-500'}`} />
+          <span className="text-[11.5px] text-white/55">
+            Tela {tela?.online ? tela.version ?? '在线' : '离线'}
+          </span>
+        </div>
+        {tela?.modelsDir && (
+          <div className="flex h-7 max-w-[280px] items-center gap-1.5 rounded-lg bg-white/5 px-2.5" title={tela.modelsDir}>
+            <Icon name="folder" size={11} className="shrink-0 text-white/40" />
+            <span className="truncate text-[11px] text-white/45">{tela.modelsDir}</span>
+          </div>
+        )}
+        {config?.tela.launchOnStart && (
+          <div className="flex h-7 items-center rounded-lg bg-white/5 px-2.5 text-[11px] text-white/40">自启</div>
+        )}
+        <div className="mx-1 h-4 w-px bg-white/10" />
+        <button
+          className="flex h-7 w-8 items-center justify-center rounded-lg text-white/45 hover:bg-white/8 hover:text-white"
+          onClick={() => void window.api.system.window('minimize')}
+        >
+          <Icon name="minimize" size={13} />
+        </button>
+        <button
+          className="flex h-7 w-8 items-center justify-center rounded-lg text-white/45 hover:bg-white/8 hover:text-white"
+          onClick={() => void window.api.system.window('maximize')}
+        >
+          <Icon name="maximize" size={12} />
+        </button>
+        <button
+          className="flex h-7 w-8 items-center justify-center rounded-lg text-white/45 hover:bg-rose-500 hover:text-white"
+          onClick={() => void window.api.system.window('close')}
+        >
+          <Icon name="x" size={13} />
+        </button>
+      </div>
+    </div>
+  )
+}
+
+export default function App(): JSX.Element {
+  const [view, setView] = useState<View>('home')
+  const [ready, setReady] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const init = useApp((s) => s.init)
+  const patchJob = useApp((s) => s.patchJob)
+  const refreshAssets = useApp((s) => s.refreshAssets)
+
+  useEffect(() => {
+    init()
+      .then(() => setReady(true))
+      .catch((e) => {
+        setError(e instanceof Error ? e.message : String(e))
+        setReady(true)
+      })
+  }, [init])
+
+  useEffect(() => {
+    const setTelaStatus = useApp.getState().setTelaStatus
+    const tick = async (): Promise<void> => setTelaStatus(await window.api.tela.status())
+    void tick()
+    const t = setInterval(() => void tick(), 15000)
+    return () => clearInterval(t)
+  }, [])
+
+  useEffect(() => {
+    const off = window.api.tela.on((e) => {
+      if (e.type === 'progress' || e.type === 'queued') {
+        patchJob(e.jobId, { status: 'running', progress: { value: e.progress ?? 0.1, max: 1 } })
+      } else if (e.type === 'succeeded') {
+        patchJob(e.jobId, { status: 'succeeded', progress: { value: 1, max: 1 } })
+        void refreshAssets()
+      } else if (e.type === 'failed' || e.type === 'canceled') {
+        patchJob(e.jobId, { status: e.type === 'failed' ? 'failed' : 'canceled', error: e.error })
+      }
+    })
+    return off
+  }, [patchJob, refreshAssets])
+
+  return (
+    <div className="flex h-full flex-col bg-[#141414] text-white">
+      <TitleBar onHome={() => setView('home')} />
+      <div className="min-h-0 flex-1">
+        {!ready ? (
+          <div className="flex h-full items-center justify-center text-[13px] text-dim">正在启动 TWY画布…</div>
+        ) : error ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-rose-300">
+            <Icon name="alert" size={20} />
+            <div className="text-[13px]">启动失败：{error}</div>
+          </div>
+        ) : view === 'home' ? (
+          <div key="home" className="view-anim h-full">
+            <Home onOpenCanvas={() => setView('canvas')} onOpenSettings={() => setView('settings')} />
+          </div>
+        ) : view === 'canvas' ? (
+          <div key="canvas" className="view-anim h-full">
+            <Workspace onExit={() => setView('home')} onSettings={() => setView('settings')} />
+          </div>
+        ) : (
+          <div key="settings" className="view-anim h-full">
+            <Settings onBack={() => setView('home')} />
+          </div>
+        )}
+      </div>
+      <Toaster />
+    </div>
+  )
+}

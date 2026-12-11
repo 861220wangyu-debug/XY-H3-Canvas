@@ -1,0 +1,312 @@
+import React, { useEffect, useMemo, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { Icon } from '../Icon'
+import type { Asset } from '@shared/types'
+import { EFFECT_GROUPS, type EffectGroup, type EffectItem } from './effects'
+import { EffectCard } from './EffectThumb'
+import { Thumb } from '../Thumb'
+
+/** 素材广场：风格/配色/构图/节奏/特效/提示词 + 我的素材 */
+/**
+ * 运镜缩略图：有真实 mp4 时悬停播放；没有 mp4 也没有专属封面时，回退到渐变 + 网格纹理。
+ * 不再读 mo-<id>.jpg —— 那批文件是 cam-*.jpg 的字节复制品，8 张图冒充 20 个运镜，
+ * 会让人误以为每个运镜都有专属预览。真图补齐后自动改用 cover 字段。
+ */
+function MotionThumb({
+  id,
+  colors,
+  texture
+}: {
+  id: string
+  colors: [string, string, string]
+  texture?: EffectItem['texture']
+}): JSX.Element {
+  const [coverOk, setCoverOk] = useState(true)
+  const [c1, c2, c3] = colors
+  return (
+    <div
+      className="relative h-full w-full overflow-hidden"
+      style={{ background: `linear-gradient(150deg, ${c1} 0%, ${c2} 55%, ${c3} 100%)` }}
+    >
+      {coverOk && (
+        <img
+          src={`twyasset://fx/mo-${id}.jpg`}
+          alt=""
+          loading="lazy"
+          className="absolute inset-0 h-full w-full object-cover"
+          onError={() => setCoverOk(false)}
+        />
+      )}
+      <div
+        className="absolute inset-0 opacity-30"
+        style={{
+          backgroundImage: `linear-gradient(to right, ${c3} 1px, transparent 1px), linear-gradient(to bottom, ${c3} 1px, transparent 1px)`,
+          backgroundSize: '14px 14px'
+        }}
+      />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-white/10" />
+    </div>
+  )
+}
+
+export function EffectsPanel({
+  assets,
+  kind,
+  activeIds,
+  onPickEffect,
+  onPickAsset,
+  onClose
+}: {
+  assets: Asset[]
+  /** 当前节点类型，用于素材过滤 */
+  kind?: 'image' | 'video' | 'text' | 'director' | 'asset' | null
+  activeIds?: string[]
+  onPickEffect: (item: EffectItem, group: EffectGroup) => void
+  onPickAsset: (asset: Asset) => void
+  onClose: () => void
+}): JSX.Element {
+  const [tab, setTab] = useState<string>('style')
+  const [q, setQ] = useState('')
+  const [expanded, setExpanded] = useState(true)
+  // 素材多时一次性挂满 DOM 会卡（每个格子都要解码 + 布局），滚到底再追加一页
+  const [shown, setShown] = useState(24)
+  useEffect(() => {
+    setShown(24)
+  }, [tab, q])
+
+  const group = EFFECT_GROUPS.find((g) => g.key === tab)
+  const items = useMemo(() => {
+    if (!group) return []
+    return q ? group.items.filter((i) => i.name.includes(q)) : group.items
+  }, [group, q])
+
+  const assetList = useMemo(() => {
+    const allow = kind === 'image' ? 'image' : kind === 'video' ? 'video' : null
+    const list = allow ? assets.filter((a) => a.kind === allow) : assets
+    return q ? list.filter((a) => (a.prompt ?? '').includes(q) || a.fileName.includes(q)) : list
+  }, [assets, kind, q])
+
+  const tabs = [
+    ...EFFECT_GROUPS.map((g) => ({ key: g.key, label: g.label })).filter(
+      (t) => t.key !== 'motion' || kind === 'video'
+    ),
+    { key: 'assets', label: '我的素材' }
+  ]
+
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between px-3 pb-1.5 pt-2.5">
+        <span className="text-[12.5px] font-medium text-white/85">素材广场</span>
+        <div className="flex items-center gap-1">
+          <div className="flex h-6 w-[92px] items-center gap-1 rounded-md bg-white/[0.05] px-1.5">
+            <Icon name="list" size={10} className="text-white/25" />
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="搜索"
+              className="w-full bg-transparent text-[11px] outline-none placeholder:text-white/20"
+            />
+          </div>
+          <button className="text-white/30 hover:text-white" onClick={onClose}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-x-0.5 border-b border-white/6 px-2 pb-1.5">
+        {tabs.map((t) => (
+          <button
+            key={t.key}
+            onClick={() => setTab(t.key)}
+            className={`relative px-2 py-1 text-[12px] transition-colors ${
+              tab === t.key ? 'text-white' : 'text-white/45 hover:text-white/75'
+            }`}
+          >
+            {t.label}
+            {tab === t.key && <span className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-white" />}
+          </button>
+        ))}
+      </div>
+
+      {tab !== 'assets' && group && (
+        <div className="flex items-center justify-between px-3 pb-1.5 pt-2">
+          <span className="text-[11.5px] text-white/45">我的</span>
+          <button
+            onClick={() => setExpanded((v) => !v)}
+            className="flex items-center gap-1 text-[11px] text-white/35 hover:text-white/70"
+          >
+            <Icon name={expanded ? 'minimize' : 'maximize'} size={10} />
+            {expanded ? '收起' : '展开'}
+          </button>
+        </div>
+      )}
+
+      <div
+        className="scroll-area min-h-0 flex-1 px-2 pb-3"
+        onScroll={(e) => {
+          if (tab !== 'assets') return
+          const el = e.currentTarget
+          if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
+            setShown((s) => (s >= assetList.length ? s : s + 24))
+          }
+        }}
+      >
+        {tab === 'assets' ? (
+          assetList.length ? (
+            <div className="grid grid-cols-2 gap-2">
+              {assetList.slice(0, shown).map((a) => (
+                <button
+                  key={a.id}
+                  onClick={() => onPickAsset(a)}
+                  className="group overflow-hidden rounded-xl border border-white/8 text-left transition-colors hover:border-white/30"
+                >
+                  <div className="aspect-square bg-black/40">
+                    <Thumb path={a.filePath} size={256} className="h-full w-full object-cover" />
+                  </div>
+                  <div className="truncate px-1.5 py-1 text-[10.5px] text-white/55">{a.fileName}</div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="py-10 text-center text-[11.5px] text-white/30">
+              {kind === 'image' ? '项目里还没有图片素材' : kind === 'video' ? '项目里还没有视频素材' : '项目里还没有素材'}
+            </div>
+          )
+        ) : items.length ? (
+          group?.key === 'motion' ? (
+            <div className="grid grid-cols-2 gap-2">
+              {items.map((it) => {
+                return (
+                  <button
+                    key={it.id}
+                    onClick={() => group && onPickEffect(it, group)}
+                    className={`group relative overflow-hidden rounded-xl text-left transition-colors ${
+                      activeIds?.includes(it.name) ? 'ring-2 ring-[#13d5ff]' : 'hover:ring-1 hover:ring-white/25'
+                    }`}
+                  >
+                    <div className="aspect-video w-full bg-black/50">
+                      <MotionThumb id={it.id} colors={it.colors} texture={it.texture} />
+                    </div>
+                    <span className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-white/70">
+                      <Icon name={activeIds?.includes(it.name) ? 'check' : 'plus'} size={11} />
+                    </span>
+                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-4">
+                      <div className="truncate text-[12px] font-medium text-white drop-shadow">{it.name}</div>
+                      <div className="mt-0.5 line-clamp-2 text-[10px] leading-[1.4] text-white/55">{it.prompt}</div>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          ) : (
+            <div className={`grid gap-2 ${expanded ? 'grid-cols-2' : 'grid-cols-2'}`}>
+              {items.map((it) => (
+                <EffectCard
+                  key={it.id}
+                  item={it}
+                  active={activeIds?.includes(it.name)}
+                  showAuthor
+                  onClick={() => group && onPickEffect(it, group)}
+                />
+              ))}
+            </div>
+          )
+        ) : (
+          <div className="py-10 text-center text-[11.5px] text-white/30">没有匹配的效果</div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** 上传/引用选择器：只列当前节点类型对应的项目资产 + 本地文件 */
+export function AssetPicker({
+  open,
+  kind,
+  assets,
+  onPick,
+  onLocalFile,
+  onClose
+}: {
+  open: boolean
+  kind: 'image' | 'video'
+  assets: Asset[]
+  onPick: (asset: Asset) => void
+  onLocalFile: () => void
+  onClose: () => void
+}): JSX.Element | null {
+  const [q, setQ] = useState('')
+  useEffect(() => {
+    if (!open) setQ('')
+  }, [open])
+
+  const list = useMemo(() => {
+    const filtered = assets.filter((a) => a.kind === kind)
+    return q ? filtered.filter((a) => a.fileName.includes(q) || (a.prompt ?? '').includes(q)) : filtered
+  }, [assets, kind, q])
+
+  if (!open) return null
+
+  return createPortal(
+    <div className="fixed inset-0 z-[75] flex items-center justify-center">
+      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <div className="relative flex h-[560px] w-[720px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#1c1c1c] shadow-2xl">
+        <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
+          <div className="flex items-center gap-2">
+            <Icon name={kind === 'image' ? 'image' : 'video'} size={14} className="text-white/60" />
+            <span className="text-[14px] font-medium">
+              导入{kind === 'image' ? '图片' : '视频'}
+              <span className="ml-1.5 text-[11.5px] text-white/35">（从素材库挑，或选本地{kind === 'image' ? '图片' : '视频'}）</span>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-[180px] items-center gap-1.5 rounded-lg bg-white/[0.05] px-2">
+              <Icon name="list" size={11} className="text-white/25" />
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="搜索素材"
+                className="w-full bg-transparent text-[12px] outline-none placeholder:text-white/20"
+              />
+            </div>
+            <button onClick={onLocalFile} className="flex h-7 items-center gap-1 rounded-lg bg-white px-2.5 text-[12px] font-medium text-black hover:bg-white/90">
+              <Icon name="upload" size={11} />
+              本地文件
+            </button>
+            <button className="flex h-7 w-7 items-center justify-center rounded-lg text-white/40 hover:bg-white/8 hover:text-white" onClick={onClose}>
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        </div>
+
+        <div className="scroll-area flex-1 p-4">
+          {list.length ? (
+            <div className="grid grid-cols-4 gap-3">
+              {list.map((a) => (
+                <button
+                  key={a.id}
+                  onClick={() => onPick(a)}
+                  className="group overflow-hidden rounded-xl border border-white/8 transition-all hover:border-[#13d5ff]/60"
+                >
+                  <div className="aspect-square bg-black/40">
+                    <Thumb path={a.filePath} size={256} className="h-full w-full object-cover" />
+                  </div>
+                  <div className="truncate px-1.5 py-1 text-[10px] text-white/50">{a.fileName}</div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-2 text-white/35">
+              <Icon name={kind === 'image' ? 'image' : 'video'} size={26} className="text-white/15" />
+              <div className="text-[12.5px]">项目里没有{kind === 'image' ? '图片' : '视频'}资产</div>
+              <button onClick={onLocalFile} className="mt-1 rounded-lg bg-white/[0.08] px-3 py-1.5 text-[12px] text-white/70 hover:bg-white/15 hover:text-white">
+                从本地选择
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body
+  )
+}

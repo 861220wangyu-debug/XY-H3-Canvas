@@ -1,0 +1,693 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Field, Input, Tag } from '../components/ui'
+import { Icon } from '../components/Icon'
+import { useApp } from '../lib/store'
+import type { EngineCheckResult, EngineProgress, TelaModelEntry, TelaScan, TelaTaskState, TelaUpdateStatus } from '@shared/tela'
+
+const CATEGORY_LABEL: Record<string, string> = {
+  diffusion_models: '主模型（DiT）',
+  text_encoders: '文本编码器',
+  vae: 'VAE',
+  loras: 'LoRA',
+  refmods: '参考模块'
+}
+
+/** 设置页 · 模型管家：Tela 官方模型清单 + 下载 + 一键配齐 */
+export function ModelsTab(): JSX.Element {
+  const toast = useApp((s) => s.toast)
+  const [scan, setScan] = useState<TelaScan | null>(null)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [precision, setPrecision] = useState<'auto' | 'int4' | 'nvfp4' | 'int8'>('auto')
+  const [playstyles, setPlaystyles] = useState<string[]>(['video', 'swap'])
+  const [task, setTask] = useState<TelaTaskState | null>(null)
+  const [loading, setLoading] = useState(false)
+
+  const load = async (): Promise<void> => {
+    setLoading(true)
+    try {
+      setScan(await window.api.tela.models())
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void load()
+    const t = setInterval(() => {
+      void window.api.tela.task().then(setTask).catch(() => undefined)
+    }, 3000)
+    return () => clearInterval(t)
+  }, [])
+
+  const groups = useMemo(() => {
+    const map = new Map<string, TelaModelEntry[]>()
+    for (const item of scan?.catalog ?? []) {
+      const arr = map.get(item.category) ?? []
+      arr.push(item)
+      map.set(item.category, arr)
+    }
+    return [...map.entries()]
+  }, [scan])
+
+  const toggle = (id: string): void =>
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+
+  const download = async (): Promise<void> => {
+    if (!selected.size) return toast('先勾选要下载的模型', 'warn')
+    try {
+      await window.api.tela.downloadModels([...selected])
+      toast(`已提交 ${selected.size} 个模型下载任务（Tela 队列）`, 'ok')
+      setSelected(new Set())
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
+  const bundle = async (): Promise<void> => {
+    try {
+      const r = (await window.api.tela.downloadBundle({
+        path: scan?.models_dir ?? '',
+        precision,
+        playstyles: playstyles as Array<'swap' | 'image' | 'video'>
+      })) as { queued_models?: number; precision?: string }
+      toast(`一键配齐：${r.precision ?? precision} · ${r.queued_models ?? 0} 项待下载`, 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
+  return (
+    <div className="max-w-[900px] space-y-4">
+      <div className="flex items-start justify-between">
+        <div>
+          <div className="text-[14px] font-semibold">模型管家</div>
+          <div className="mt-0.5 text-[11.5px] text-muted">
+            清单来自 Tela `GET /api/status` 的模型扫描；下载走 `POST /api/download-models` 与 `/api/download-bundle`，文件直接落到当前模型目录。
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <Button icon="refresh" loading={loading} onClick={() => void load()}>
+            刷新清单
+          </Button>
+          <Button variant="primary" onClick={() => void download()}>
+            下载所选
+          </Button>
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="flex flex-wrap items-end gap-3">
+          <Field label="模型目录" className="min-w-[320px] flex-1">
+            <Input value={scan?.models_dir ?? ''} readOnly className="mono !text-[11px]" />
+          </Field>
+          <Field label="精度方案">
+            <select
+              className="h-8 rounded-lg border border-white/8 bg-[#16161b] px-2 text-[12px] text-white/85 outline-none"
+              value={precision}
+              onChange={(e) => setPrecision(e.target.value as typeof precision)}
+            >
+              <option value="auto">auto（按显卡推荐）</option>
+              <option value="int4">int4</option>
+              <option value="nvfp4">nvfp4</option>
+              <option value="int8">int8</option>
+            </select>
+          </Field>
+          <div className="flex items-center gap-2 pb-1 text-[11.5px] text-white/55">
+            {['video', 'image', 'swap'].map((p) => (
+              <label key={p} className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={playstyles.includes(p)}
+                  onChange={(e) =>
+                    setPlaystyles((prev) => (e.target.checked ? [...prev, p] : prev.filter((x) => x !== p)))
+                  }
+                />
+                {p}
+              </label>
+            ))}
+          </div>
+          <Button icon="bolt" onClick={() => void bundle()}>
+            一键配齐
+          </Button>
+        </div>
+        <div className="mt-2 flex flex-wrap gap-2 text-[10.5px] text-white/40">
+          <Tag tone={scan?.exists ? 'ok' : 'err'}>{scan?.exists ? '目录可写' : '目录不存在'}</Tag>
+          <Tag tone={scan?.core_ready ? 'ok' : 'default'}>{scan?.core_ready ? '核心依赖齐全' : '核心依赖缺失'}</Tag>
+          <Tag>视频 {scan?.ready_for_video ? '可跑' : '缺模型'}</Tag>
+          <Tag>生图 {scan?.ready_for_image ? '可跑' : '缺模型'}</Tag>
+          <Tag>换人 {scan?.ready_for_swap ? '可跑' : '缺模型'}</Tag>
+        </div>
+        {task?.running && (
+          <div className="mt-3 rounded-lg bg-[#7c5cff]/10 px-3 py-2 text-[11.5px] text-white/70">
+            正在执行：{task.title} · {task.progress_text}
+            {task.last_error ? <span className="text-rose-300"> · {task.last_error}</span> : null}
+          </div>
+        )}
+      </div>
+
+      {groups.map(([cat, items]) => (
+        <div key={cat} className="card p-4">
+          <div className="mb-2 flex items-center justify-between">
+            <div className="text-[12.5px] font-medium">{CATEGORY_LABEL[cat] ?? cat}</div>
+            <span className="text-[10.5px] text-white/35">
+              {items.filter((i) => i.installed).length}/{items.length} 已安装
+            </span>
+          </div>
+          <div className="space-y-1">
+            {items.map((item) => (
+              <label
+                key={item.id}
+                className="flex items-center gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-[11.5px]"
+              >
+                <input
+                  type="checkbox"
+                  disabled={item.installed}
+                  checked={item.installed || selected.has(item.id)}
+                  onChange={() => toggle(item.id)}
+                />
+                <span className="min-w-0 flex-1 truncate text-white/80">{String(item.name || item.filename || item.id)}</span>
+                {item.badge ? <Tag tone="info">{String(item.badge)}</Tag> : null}
+                <span className="w-[62px] shrink-0 text-right tabular-nums text-white/35">
+                  {item.size_gb ? `${item.size_gb.toFixed(1)} GB` : '—'}
+                </span>
+                <span className="w-[54px] shrink-0 text-right">
+                  {item.installed ? <span className="text-[#4df2c8]">已安装</span> : <span className="text-white/25">未下载</span>}
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+      ))}
+
+      {!scan && (
+        <div className="rounded-xl border border-dashed border-white/8 px-4 py-10 text-center text-[12px] text-white/30">
+          读取不到模型清单：确认 Tela 服务在线（设置 → Tela 后端 → 连接并保存）
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Tela 日志流订阅（画布悬浮窗与设置页共用）：历史 + 实时，自动滚底 */
+export function useTelaLogStream(active: boolean): {
+  lines: string[]
+  full: { lines: string[]; log_file?: string } | null
+  clear: () => void
+  boxRef: React.RefObject<HTMLDivElement>
+} {
+  const [lines, setLines] = useState<string[]>([])
+  const [full, setFull] = useState<{ lines: string[]; log_file?: string } | null>(null)
+  const boxRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!active) return
+    let off: (() => void) | null = null
+    void (async () => {
+      try {
+        const f = (await window.api.tela.logsFull()) as { lines: string[]; log_file?: string }
+        setFull(f)
+        setLines((f.lines ?? []).slice(-600))
+      } catch {
+        /* 服务未起就只显示实时流 */
+      }
+      await window.api.tela.logsStart()
+      off = window.api.tela.onLog((line) => {
+        setLines((prev) => [...prev.slice(-900), line])
+      })
+    })()
+    return () => {
+      off?.()
+      void window.api.tela.logsStop()
+    }
+  }, [active])
+
+  useEffect(() => {
+    const el = boxRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [lines])
+
+  return { lines, full, clear: () => setLines([]), boxRef }
+}
+
+/** 画布左下角 · 日志悬浮面板（展开动画由父级容器 transition 控制） */
+export function CanvasLogsPanel({ onClose }: { onClose: () => void }): JSX.Element {
+  const { lines, full, clear, boxRef } = useTelaLogStream(true)
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/8 px-3">
+        <span className="flex items-center gap-1.5 text-[12px] font-medium text-white/80">
+          <Icon name="clock" size={12} className="text-[#13d5ff]" />
+          生成日志
+          <span className="rounded bg-white/8 px-1 text-[10px] text-white/45">{lines.length}</span>
+        </span>
+        <div className="flex items-center gap-1">
+          <button className="rounded px-1.5 py-0.5 text-[11px] text-white/45 hover:bg-white/8 hover:text-white" onClick={clear} title="清屏">
+            清屏
+          </button>
+          {full?.log_file && (
+            <button
+              className="rounded px-1.5 py-0.5 text-[11px] text-white/45 hover:bg-white/8 hover:text-white"
+              onClick={() => void window.api.system.showItem(full.log_file!)}
+              title="打开日志文件"
+            >
+              文件
+            </button>
+          )}
+          <button className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white" onClick={onClose}>
+            <Icon name="chevron" size={12} />
+          </button>
+        </div>
+      </div>
+      <div
+        ref={boxRef}
+        className="scroll-area min-h-0 flex-1 overflow-auto bg-black/45 px-3 py-2 font-mono text-[10.5px] leading-[1.55] text-white/65"
+      >
+        {lines.length === 0 ? (
+          <div className="text-white/30">暂无日志：提交一次生成后这里会实时滚动。</div>
+        ) : (
+          lines.map((line, i) => (
+            <div key={i} className={line.includes('✗') || line.includes('失败') ? 'text-rose-300' : ''}>
+              {line}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** 设置页 · 日志：Tela 生成日志（历史 + 实时；与画布悬浮窗共用 useTelaLogStream） */
+export function LogsTab(): JSX.Element {
+  const { lines, full, clear, boxRef } = useTelaLogStream(true)
+  return (
+    <div className="flex h-full max-w-[1000px] flex-col gap-3">
+      <div className="flex items-start justify-between">
+        <div>
+          <div className="text-[14px] font-semibold">生成日志</div>
+          <div className="mt-0.5 text-[11.5px] text-muted">
+            实时流来自 `GET /api/logs/stream`，历史来自 `/api/logs/full`（Tela 写入 tela 目录下的调试日志）。画布左下角的日志按钮展开同一份数据。
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="ghost" onClick={clear}>
+            清屏
+          </Button>
+          <Button
+            icon="folder"
+            onClick={() => {
+              if (full?.log_file) void window.api.system.showItem(full.log_file)
+            }}
+          >
+            打开日志文件
+          </Button>
+        </div>
+      </div>
+
+      <div
+        ref={boxRef}
+        className="scroll-area min-h-0 flex-1 overflow-auto rounded-xl border border-white/8 bg-black/45 p-3 font-mono text-[11px] leading-[1.55] text-white/70"
+      >
+        {lines.length === 0 ? (
+          <div className="text-white/30">暂无日志：提交一次生成后这里会实时滚动。</div>
+        ) : (
+          lines.map((line, i) => (
+            <div key={i} className={line.includes('✗') || line.includes('失败') ? 'text-rose-300' : ''}>
+              {line}
+            </div>
+          ))
+        )}
+      </div>
+      <div className="text-[10.5px] text-white/30">{full?.log_file ? `日志文件：${full.log_file}` : '日志文件路径由 Tela 返回'}</div>
+    </div>
+  )
+}
+
+/** 设置页 · 更新：Tela Studio（前端）+ Tela 引擎（后端） */
+export function UpdateTab(): JSX.Element {
+  const toast = useApp((s) => s.toast)
+  const [status, setStatus] = useState<TelaUpdateStatus | null>(null)
+  const [check, setCheck] = useState<Record<string, unknown> | null>(null)
+  const [task, setTask] = useState<TelaTaskState | null>(null)
+  const [busy, setBusy] = useState('')
+  const [eng, setEng] = useState<EngineCheckResult | null>(null)
+  const [engProg, setEngProg] = useState<EngineProgress | null>(null)
+
+  const load = async (): Promise<void> => {
+    try {
+      const s = await window.api.tela.updateStatus()
+      setStatus(s)
+      setCheck((s.last_check as Record<string, unknown> | null) ?? null)
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
+  useEffect(() => {
+    void load()
+    void window.api.tela
+      .engineCheck()
+      .then(setEng)
+      .catch(() => undefined)
+    const off = window.api.tela.onEngine(setEngProg)
+    const t = setInterval(() => {
+      void window.api.tela.task().then(setTask).catch(() => undefined)
+    }, 3000)
+    return () => {
+      off()
+      clearInterval(t)
+    }
+  }, [])
+
+  const run = async (key: string, fn: () => Promise<unknown>): Promise<void> => {
+    setBusy(key)
+    try {
+      const r = await fn()
+      toast(typeof r === 'object' && r && 'message' in r ? String((r as { message: string }).message) : '完成', 'ok')
+      await load()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  // 下载并暂存：/api/update/prepare 只是「把任务丢进队列就返回 ok」，真正的下载校验在后台跑。
+  // 以前这里等返回就报成功，任务其实还在跑，pending_apply 一直 false，看起来就是「点了没反应」。
+  const doPrepare = (): Promise<void> =>
+    run('prepare', async () => {
+      const r = (await window.api.tela.updatePrepare(status?.update_mirror || '')) as Record<string, unknown>
+      if (r && r['ok'] === false) {
+        throw new Error(String(r['error'] || r['message'] || '下载失败，看看 tela 服务日志'))
+      }
+      const deadline = Date.now() + 6 * 60 * 1000
+      let last = await window.api.tela.task()
+      while (last.running && Date.now() < deadline) {
+        setTask(last)
+        await new Promise((res) => setTimeout(res, 700))
+        last = await window.api.tela.task()
+      }
+      setTask(last)
+      const st = await window.api.tela.updateStatus()
+      setStatus(st)
+      setCheck((st.last_check as Record<string, unknown> | null) ?? null)
+      if (last.last_error) throw new Error(last.last_error)
+      if (last.running) throw new Error('下载还在跑（超过 6 分钟），稍后回来看这个页面')
+      if (!st.pending_apply) {
+        throw new Error('后台任务结束了，但没有生成待应用的更新包，请查看 Tela 日志里的 update 记录')
+      }
+      // 下好就直接应用：Tela 是 supervisor 模式，restart 会让它以 42 退出、被拉起后就是新版
+      let restarted = false
+      try {
+        const rr = (await window.api.tela.updateRestart()) as Record<string, unknown>
+        restarted = Boolean(rr && (rr['restarting'] || rr['ok']))
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        // 服务在写回响应前就退出时，HTTP 会直接断连，这种情况其实已经重启了
+        if (/ECONNRESET|socket hang up|aborted|ECONNREFUSED|fetch failed|terminated/i.test(msg)) {
+          restarted = true
+        } else {
+          throw new Error(`触发重启失败：${msg}`)
+        }
+      }
+      if (!restarted) throw new Error('触发重启失败，手动点「重启并应用」再试')
+      const ver = await waitTelaRestart(latest)
+      if (!ver) {
+        throw new Error('更新已暂存并触发重启，但 2 分钟内没等到新版起来，稍后刷新这个页面看看')
+      }
+      try {
+        // 重启后 last_check 还是旧缓存，不刷新的话按钮会一直显示「有更新」
+        const c = await window.api.tela.updateCheck(true)
+        setCheck(c)
+      } catch {
+        /* 刷新失败不影响更新结果 */
+      }
+      return { message: `已更新到 v${ver}，Tela 已自动重启` }
+    })
+
+  // 重启期间 HTTP 会连续失败，这里一路重试，直到版本号对上新版
+  const waitTelaRestart = async (want: string): Promise<string> => {
+    for (let i = 0; i < 150; i += 1) {
+      await new Promise((res) => setTimeout(res, 800))
+      try {
+        const s = await window.api.tela.updateStatus()
+        setStatus(s)
+        if (s.current_version && (!want || s.current_version === want)) return s.current_version
+      } catch {
+        /* Tela 还没起来 */
+      }
+    }
+    return ''
+  }
+  const latest = String(check?.['latest_version'] ?? '')
+  const available = Boolean(check?.['update_available'])
+  const pending = Boolean(status?.pending_apply)
+
+  return (
+    <div className="max-w-[860px] space-y-4">
+      <div>
+        <div className="text-[14px] font-semibold">版本与更新</div>
+        <div className="mt-0.5 text-[11.5px] text-muted">
+          “前端”是 Tela Studio 的工作台代码，“后端”是 tela 引擎可执行文件。更新走 Tela 自己的 `/api/update/*`（只有 Tela 以 supervisor 模式启动时才能自动重启应用）。
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="grid grid-cols-3 gap-3 text-[12px]">
+          <div>
+            <div className="text-[10.5px] text-white/40">TWY画布（本应用）</div>
+            <div className="mono mt-1 text-white/80">0.1.0</div>
+          </div>
+          <div>
+            <div className="text-[10.5px] text-white/40">Tela Studio（前端）</div>
+            <div className="mono mt-1 text-white/80">{status?.current_version ?? '—'}</div>
+          </div>
+          <div>
+            <div className="text-[10.5px] text-white/40">Tela 引擎（后端 tela.exe）</div>
+            <div className="mono mt-1 text-white/80">{eng?.current ? `v${eng.current}` : '—'}</div>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Tag tone={status?.supervised ? 'ok' : 'default'}>{status?.supervised ? 'supervisor 模式' : '非 supervisor（不能自动重启）'}</Tag>
+          <Tag tone={status?.git_managed ? 'warn' : 'default'}>{status?.git_managed ? 'Git 仓库（只能 git pull）' : '分发版'}</Tag>
+          <Tag tone={pending ? 'warn' : 'default'}>{pending ? '有待应用的更新' : '无待应用更新'}</Tag>
+          <Tag>{status?.backups?.length ?? 0} 个备份</Tag>
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <div className="text-[12.5px] font-medium">检查更新</div>
+          <Button
+            icon="refresh"
+            loading={busy === 'check'}
+            onClick={() => void run('check', async () => {
+              const r = await window.api.tela.updateCheck(true)
+              setCheck(r)
+              return r
+            })}
+          >
+            检查最新版
+          </Button>
+        </div>
+        {check ? (
+          <div className="space-y-1 text-[11.5px] text-white/60">
+            <div>
+              最新版本：<span className="mono text-white/85">{latest || '未知'}</span>
+              {available ? <Tag tone="warn">有更新</Tag> : <Tag tone="ok">已是最新</Tag>}
+            </div>
+            {Boolean(check['block_reason']) && <div className="text-amber-300/80">{String(check['block_reason'])}</div>}
+            <div className="text-white/35">更新源：{status?.releases_url ?? 'GitHub Releases'}</div>
+            <div className="text-white/35">引擎发布页：{status?.tela_releases_url ?? '—'}</div>
+          </div>
+        ) : (
+          <div className="text-[11.5px] text-white/35">还没检查过；点「检查最新版」。</div>
+        )}
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-2 text-[12.5px] font-medium">更新操作</div>
+        <div className="flex flex-wrap gap-2">
+          {pending ? (
+            <>
+              <Button
+                variant="primary"
+                loading={busy === 'restart'}
+                onClick={() =>
+                  void run('restart', async () => {
+                    const r = await window.api.tela.updateRestart()
+                    await load()
+                    return { message: `已应用 ${latest || '新版'}，Tela 正在重启` }
+                  })
+                }
+              >
+                重启并应用{latest ? ` v${latest}` : ''}
+              </Button>
+              <Button loading={busy === 'prepare'} onClick={() => void doPrepare()}>
+                重新下载
+              </Button>
+            </>
+          ) : available ? (
+            <Button variant="primary" loading={busy === 'prepare'} onClick={() => void doPrepare()}>
+              下载并暂存{latest ? ` v${latest}` : '更新'}
+            </Button>
+          ) : (
+            <Button variant="primary" disabled title="当前已是最新版本，无需更新">
+              已是最新{latest ? ` v${latest}` : ''}
+            </Button>
+          )}
+          <Button
+            loading={busy === 'rollback'}
+            disabled={!status?.backups?.length}
+            title={status?.backups?.length ? '把上一版的程序文件换回来（配置与作品不动）' : '还没有可回滚的备份'}
+            onClick={() => void run('rollback', async () => {
+            const r = await window.api.tela.updateRollback()
+            await load()
+            return { message: '已回滚上一版，Tela 正在重启' }
+          })}>
+            回滚上一版
+          </Button>
+          <Button
+            variant="ghost"
+            loading={busy === 'skip'}
+            disabled={!available}
+            onClick={() => void run('skip', async () => {
+              await window.api.tela.updateSkip(latest)
+              await load()
+              return { message: `已跳过 v${latest || ''}` }
+            })}
+          >
+            跳过此版本
+          </Button>
+        </div>
+        {pending && !task?.running && (
+          <div className="mt-3 rounded-lg bg-emerald-400/10 px-3 py-2 text-[11.5px] text-emerald-200/85">
+            更新包已下载并校验通过，暂存在 tela\updates。点「重启并应用」即可生效。
+          </div>
+        )}
+        {task?.running && (
+          <div className="mt-3 rounded-lg bg-[#7c5cff]/10 px-3 py-2 text-[11.5px] text-white/70">
+            正在执行：{task.title} · {task.progress_text}
+            {task.last_error ? <span className="text-rose-300"> · {task.last_error}</span> : null}
+          </div>
+        )}
+        {!task?.running && task?.last_error && (
+          // 任务失败后 running 变 false，以前这块直接消失，错误只剩一闪而过的 toast
+          <div className="mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-rose-200/90">
+            上次更新失败：{task.last_error}
+            <div className="mt-1 text-rose-200/60">
+              这是 Tela 上游发布包的问题（包里带了 studio_config.json、__pycache__ 这类白名单外的文件），不是你机器的问题。
+              可以先「跳过此版本」，等开发者重发。
+            </div>
+          </div>
+        )}
+        <div className="mt-3 text-[10.5px] leading-relaxed text-white/35">
+          更新会先校验官方 SHA-256，再备份当前版本到 tela\backups；配置、模型、输出不受影响。非 supervisor 模式（例如自己用 bat 启动）需要手动关掉服务再启动。
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-2 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-[12.5px] font-medium">Tela 引擎（后端）</div>
+            <div className="mt-0.5 text-[10.5px] leading-relaxed text-white/40">
+              引擎在 sfumato-ai/tela 单独发布（一个包约 600MB），不随 Studio 更新包走。这里只替换 bin / assets / presets，
+              旧版改名为 <span className="mono">bin.old-xxx</span> 保留，不动 studio 代码、配置、模型与作品。
+            </div>
+          </div>
+          <Button
+            icon="refresh"
+            loading={busy === 'engineCheck'}
+            onClick={() =>
+              void run('engineCheck', async () => {
+                const r = await window.api.tela.engineCheck()
+                setEng(r)
+                return r.ok
+                  ? { message: r.updateAvailable ? `引擎有新版 v${r.latest}` : `引擎已是最新 v${r.current}` }
+                  : { message: r.error || '检查失败' }
+              })
+            }
+          >
+            检查引擎版本
+          </Button>
+        </div>
+
+        <div className="space-y-1 text-[11.5px] text-white/60">
+          <div>
+            当前引擎：<span className="mono text-white/85">{eng?.current ? `v${eng.current}` : '未知'}</span>
+            {'　'}最新：<span className="mono text-white/85">{eng?.latest ? `v${eng.latest}` : '—'}</span>
+            {eng?.ok && (eng.updateAvailable ? <Tag tone="warn">有更新</Tag> : <Tag tone="ok">已是最新</Tag>)}
+          </div>
+          {eng && !eng.ok && <div className="text-rose-300/85">检查失败：{eng.error}</div>}
+          {eng?.assetName && (
+            <div className="text-white/35">
+              资产：<span className="mono">{eng.assetName}</span>（{Math.round((eng.assetSize || 0) / 1048576)}MB）
+              {eng.sha256 ? ` · sha256 ${eng.sha256.slice(0, 12)}…` : ' · 无校验值（会拒绝自动替换）'}
+            </div>
+          )}
+          {eng?.publishedAt && <div className="text-white/35">发布：{eng.publishedAt}</div>}
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {!eng || !eng.ok ? (
+            // 没查到就点不了主按钮，以前这种情况下按钮是一片沉默的灰，看起来像坏了
+            <Button
+              loading={busy === 'engineCheck'}
+              onClick={() =>
+                void run('engineCheck', async () => {
+                  const r = await window.api.tela.engineCheck()
+                  setEng(r)
+                  return { message: r.ok ? (r.updateAvailable ? `引擎有新版 v${r.latest}` : `引擎已是最新 v${r.current}`) : r.error || '检查失败' }
+                })
+              }
+            >
+              {!eng ? '正在检查引擎版本…' : '检查失败，重新检查'}
+            </Button>
+          ) : eng.updateAvailable ? (
+            <Button
+              variant="primary"
+              loading={busy === 'engineUpdate'}
+              onClick={() =>
+                void run('engineUpdate', async () => {
+                  const r = await window.api.tela.engineUpdate()
+                  if (r.status) useApp.getState().setTelaStatus(r.status)
+                  const c = await window.api.tela.engineCheck()
+                  setEng(c)
+                  setEngProg(null)
+                  return { message: r.message }
+                })
+              }
+            >
+              下载并更新到 v{eng.latest}
+            </Button>
+          ) : (
+            <Button disabled>已是最新 v{eng.current || eng.latest}</Button>
+          )}
+          <span className="text-[10.5px] text-white/35">
+            下载 → 校验 → 解压 → 新 exe 自检 → 替换；任一步失败都会保留线上文件不动。
+          </span>
+        </div>
+
+        {engProg && (
+          <div className="mt-3">
+            <div className="h-1.5 w-full overflow-hidden rounded bg-white/8">
+              <div
+                className={`h-full rounded transition-all ${engProg.phase === 'error' ? 'bg-rose-400' : 'bg-[#4df2c8]'}`}
+                style={{ width: `${Math.max(2, Math.min(100, engProg.pct))}%` }}
+              />
+            </div>
+            <div className="mt-1 text-[10.5px] text-white/45">
+              [{engProg.phase}] {engProg.text}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
