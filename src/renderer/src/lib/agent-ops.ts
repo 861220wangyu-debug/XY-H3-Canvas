@@ -5,6 +5,8 @@
  * 结构类操作（删节点 / 跑生成）不直接执行，先回到面板等用户点确认。
  */
 
+import { CONFIG_NODE_ENABLED } from './features'
+
 export type AgentOp =
   | { op: 'set_prompt'; nodeId: string; text: string }
   | { op: 'set_tela'; nodeId: string; patch: Record<string, string | number> }
@@ -37,6 +39,9 @@ export const ALLOWED_VISION_KEYS = ['style', 'color', 'composition', 'rhythm', '
 
 export const DANGEROUS_OPS = new Set(['delete_node', 'run_node'])
 
+/** Agent 能新建的节点类型（枢纽节点停用时不出现，避免 AI 产出必被拒绝的 op） */
+const CREATABLE_KINDS = ['image', 'video', 'text', 'script', ...(CONFIG_NODE_ENABLED ? ['config'] : []), 'upscale']
+
 export const AGENT_SYSTEM = `你是 H3-Canvas 的画布操作 Agent。用户用自然语言让你改画布，你只输出一个 JSON 对象，不要 Markdown 围栏、不要解释 JSON 本身。
 
 输出格式：
@@ -46,7 +51,7 @@ op 只能是以下 7 种：
 1. {"op":"set_prompt","nodeId":"节点id","text":"完整提示词"}
 2. {"op":"set_tela","nodeId":"节点id","patch":{"seconds":5,"aspect":"16:9"}}  // 允许键：submode/aspect/mp/sampler/recipeId/seconds/steps/cfg/denoise/seed/batchCount/lora/loraStrength/batchSeedMode/negative
 3. {"op":"set_vision","nodeId":"节点id","key":"style|color|composition|rhythm|camera|fx","value":"档位名"}
-4. {"op":"create_node","kind":"image|video|text|script|config|upscale","prompt":"初始提示词","near":"参考节点id"}
+4. {"op":"create_node","kind":"${CREATABLE_KINDS.join('|')}","prompt":"初始提示词","near":"参考节点id"}
 5. {"op":"connect","from":"上游节点id","to":"下游节点id"}
 6. {"op":"delete_node","nodeId":"节点id"}
 7. {"op":"run_node","nodeId":"节点id"}
@@ -96,7 +101,7 @@ export function parseAgentReply(raw: unknown): AgentReply {
       ops.push({ op: 'set_vision', nodeId, key: o.key, value: String(o.value).slice(0, 40) })
       continue
     }
-    if (name === 'create_node' && ['image', 'video', 'text', 'script', 'config', 'upscale'].includes(String(o.kind))) {
+    if (name === 'create_node' && CREATABLE_KINDS.includes(String(o.kind))) {
       ops.push({
         op: 'create_node',
         kind: o.kind as 'image' | 'video' | 'text' | 'script' | 'config' | 'upscale',

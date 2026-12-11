@@ -15,7 +15,7 @@ import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
 import { MediaLightbox } from '../components/canvas/MediaLightbox'
-import { DIRECTOR_ENABLED } from '../lib/features'
+import { CONFIG_NODE_ENABLED, DIRECTOR_ENABLED } from '../lib/features'
 
 // 3D 导演台整包带 three（约 1.3MB），只在真正打开时才加载，避免拖慢画布首屏
 const DirectorStage = React.lazy(() =>
@@ -1171,6 +1171,10 @@ export default function Workspace({
           continue
         }
         if (op.op === 'create_node') {
+          if (op.kind === 'config' && !CONFIG_NODE_ENABLED) {
+            errors.push('生成配置（枢纽）节点已停用')
+            continue
+          }
           const near = op.near ? cur.find((n) => n.id === op.near) : undefined
           const rect = areaRef.current?.getBoundingClientRect()
           const pos =
@@ -2314,6 +2318,10 @@ export default function Workspace({
             x={addMenu.x}
             y={addMenu.y}
             onPick={(kind: AddableKind) => {
+              if (kind === 'config' && !CONFIG_NODE_ENABLED) {
+                setAddMenu(null)
+                return
+              }
               const link = addMenu?.link
               spawn(kind as NodeKind, pendingPoint ?? undefined, link)
             }}

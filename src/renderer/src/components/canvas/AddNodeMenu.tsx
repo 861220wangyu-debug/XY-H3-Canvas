@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from '../Icon'
-import { DIRECTOR_ENABLED } from '../../lib/features'
+import { CONFIG_NODE_ENABLED, DIRECTOR_ENABLED } from '../../lib/features'
 
 export type AddableKind =
   | 'text'
@@ -25,7 +25,10 @@ const ITEMS: Array<{ kind: AddableKind; icon: string; label: string; badge?: str
     : []),
   { kind: 'editor', icon: 'scissors', label: '剪辑器' },
   { kind: 'audio', icon: 'audio', label: '音频' },
-  { kind: 'config', icon: 'grid', label: '生成配置（枢纽）', badge: '内核', badgeTone: 'new' }
+  // 生成配置（枢纽）受 CONFIG_NODE_ENABLED 控制，停用时不进列表
+  ...(CONFIG_NODE_ENABLED
+    ? [{ kind: 'config' as AddableKind, icon: 'grid', label: '生成配置（枢纽）', badge: '内核', badgeTone: 'new' as const }]
+    : [])
 ]
 
 /** 跟随鼠标位置弹出的「添加节点」面板（clamp 到视口内） */

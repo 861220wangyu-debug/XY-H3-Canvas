@@ -9,3 +9,11 @@
  * 需要恢复时把这里改成 true 即可，其余代码不用动。
  */
 export const DIRECTOR_ENABLED = false
+
+/**
+ * 生成配置（枢纽）节点：暂不对外开放。
+ * 关掉后：添加节点菜单里不再出现，画布 Agent 也不能再新建该节点。
+ * 画布里已经存在的枢纽节点保持原样可用（不破坏老项目）。
+ * 需要恢复时把这里改成 true 即可。
+ */
+export const CONFIG_NODE_ENABLED = false
