@@ -42,22 +42,27 @@ const fmtEta = (sec: number): string => {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
 }
 
+/** 上一次扫描结果：切回这个页面时先显示旧数据，避免空白等 3 秒磁盘扫描 */
+let cachedScan: TelaScan | null = null
+
 /** 设置页 · 模型管家：Tela 官方模型清单 + 下载 + 一键配齐 */
 export function ModelsTab(): JSX.Element {
   const toast = useApp((s) => s.toast)
-  const [scan, setScan] = useState<TelaScan | null>(null)
+  const [scan, setScan] = useState<TelaScan | null>(cachedScan)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [precision, setPrecision] = useState<'auto' | 'int4' | 'nvfp4' | 'int8'>('auto')
   const [playstyles, setPlaystyles] = useState<string[]>(['video', 'swap'])
-  const [task, setTask] = useState<TelaTaskState | null>(null)
-  const [dl, setDl] = useState<TelaDownloadProgress | null>(null)
-  const [fast, setFast] = useState<TelaFastDownloadState | null>(null)
+  /** 当前在下载的项名：只在切换项时更新一次，避免进度刷新带着整张清单重渲染 */
+  const [dlItem, setDlItem] = useState('')
+  const [dlReady, setDlReady] = useState(true)
   const [loading, setLoading] = useState(false)
 
   const load = async (): Promise<void> => {
     setLoading(true)
     try {
-      setScan(await window.api.tela.models())
+      const s = await window.api.tela.models()
+      cachedScan = s
+      setScan(s)
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     } finally {
@@ -67,14 +72,6 @@ export function ModelsTab(): JSX.Element {
 
   useEffect(() => {
     void load()
-    // 下载看的是磁盘字节的实时增长，1.5 秒一轮比 3 秒更能体现"是不是在动"
-    const tick = (): void => {
-      void window.api.tela.task().then(setTask).catch(() => undefined)
-      void window.api.tela.downloadProgress().then(setDl).catch(() => undefined)
-      void window.api.tela.fastDownloadState().then(setFast).catch(() => undefined)
-    }
-    const t = setInterval(tick, 1500)
-    return () => clearInterval(t)
   }, [])
 
   const groups = useMemo(() => {
@@ -117,16 +114,6 @@ export function ModelsTab(): JSX.Element {
     }
   }
 
-  /** 中止 Tela 侧当前任务（全局取消，不带 task_id） */
-  const cancelTask = async (): Promise<void> => {
-    const r = await window.api.tela
-      .taskCancel()
-      .catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }))
-    toast(r.ok ? '已中止当前任务' : `取消失败：${r.message ?? '未知原因'}`, r.ok ? 'ok' : 'error')
-    void window.api.tela.downloadProgress().then(setDl).catch(() => undefined)
-    void window.api.tela.task().then(setTask).catch(() => undefined)
-  }
-
   const bundle = async (): Promise<void> => {
     try {
       const r = (await window.api.tela.downloadBundle({
@@ -160,8 +147,8 @@ export function ModelsTab(): JSX.Element {
             variant="primary"
             icon="bolt"
             onClick={() => void fastDownload()}
-            disabled={fast?.aria2 === false}
-            title={fast?.aria2 === false ? '没找到 tools/downloader/downloader.exe' : '16 线程分段下载'}
+            disabled={!dlReady}
+            title={dlReady ? '16 线程分段下载' : '没找到 tools/downloader/downloader.exe'}
           >
             极速下载
           </Button>
@@ -210,126 +197,7 @@ export function ModelsTab(): JSX.Element {
           <Tag>生图 {scan?.ready_for_image ? '可跑' : '缺模型'}</Tag>
           <Tag>换人 {scan?.ready_for_swap ? '可跑' : '缺模型'}</Tag>
         </div>
-        {fast?.active ? (
-          <div className="mt-3 rounded-xl bg-[#4df2c8]/10 px-3 py-2.5">
-            <div className="flex items-center gap-2 text-[11.5px] text-white/75">
-              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#4df2c8]" />
-              <span className="min-w-0 flex-1 truncate">
-                极速下载 · {fast.itemName || '准备中'}
-              </span>
-              <span className="shrink-0 tabular-nums text-white/60">
-                {fast.index}/{fast.total} · {fast.percent.toFixed(1)}%
-              </span>
-            </div>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-[#4df2c8] to-[#7c5cff] transition-[width] duration-500"
-                style={{ width: `${Math.max(0.6, fast.percent)}%` }}
-              />
-            </div>
-            <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-white/45">
-              <span className="tabular-nums">
-                {fmtBytes(fast.bytesDone)} / {fmtBytes(fast.bytesTotal)}
-              </span>
-              <span className="tabular-nums">
-                {fmtSpeed(fast.speedBps)} · 剩余 {fmtEta(fast.etaSec)}
-              </span>
-            </div>
-            <div className="mt-1 flex items-center justify-between text-[10.5px] text-white/35">
-              <span>{fast.message}</span>
-              <button
-                className="text-rose-300 hover:text-rose-200"
-                onClick={() => void window.api.tela.fastDownloadCancel().then(() => void load())}
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        ) : fast && fast.status !== 'idle' ? (
-          <div
-            className={
-              fast.status === 'done'
-                ? 'mt-3 rounded-lg bg-[#4df2c8]/10 px-3 py-2 text-[11px] text-[#4df2c8]'
-                : 'mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300'
-            }
-          >
-            {fast.message}（记得点一次「刷新清单」让 Tela 重新扫描）
-          </div>
-        ) : null}
-        {task?.running && (
-          <div className="mt-3 rounded-xl bg-[#7c5cff]/10 px-3 py-2.5">
-            <div className="flex items-center gap-2 text-[11.5px] text-white/75">
-              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#7c5cff]" />
-              <span className="min-w-0 flex-1 truncate">{task.title}</span>
-              {dl?.active ? (
-                <span className="shrink-0 tabular-nums text-white/60">
-                  {dl.itemTotal > 0 ? `${dl.itemIndex}/${dl.itemTotal} · ` : ''}
-                  {dl.overallPercent.toFixed(1)}%
-                </span>
-              ) : null}
-            </div>
-
-            {dl?.active ? (
-              <>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                  <div
-                    className={
-                      dl.stalled
-                        ? 'h-full rounded-full bg-rose-400/80 transition-[width] duration-700'
-                        : 'h-full rounded-full bg-gradient-to-r from-[#7c5cff] to-[#4df2c8] transition-[width] duration-700'
-                    }
-                    style={{ width: `${Math.max(0.6, dl.overallPercent)}%` }}
-                  />
-                </div>
-                <div className="mt-1.5 flex items-center justify-between gap-3 text-[10.5px] text-white/45">
-                  <span className="min-w-0 flex-1 truncate">{dl.itemName ?? '准备中…'}</span>
-                  <span className="shrink-0 tabular-nums">
-                    {fmtBytes(dl.bytesDone)} / {fmtBytes(dl.bytesTotal)} · {fmtSpeed(dl.speedBps)} · 剩余{' '}
-                    {fmtEta(dl.etaSec)}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center justify-between gap-3 text-[10.5px] text-white/35">
-                  <span className={`min-w-0 flex-1 truncate ${dl.stalled ? 'text-rose-300' : ''}`}>
-                    {dl.message || '正在下载'}
-                  </span>
-                  <button
-                    className="shrink-0 text-rose-300 hover:text-rose-200"
-                    title="会中止 Tela 当前整个任务（下载期间生成任务本来就在排队）"
-                    onClick={() => void cancelTask()}
-                  >
-                    取消下载
-                  </button>
-                </div>
-              </>
-            ) : (
-              <div className="mt-1 flex items-center justify-between gap-3 text-[10.5px] text-white/45">
-                <span className="min-w-0 flex-1 truncate">{task.progress_text || '正在准备…'}</span>
-                <button
-                  className="shrink-0 text-rose-300 hover:text-rose-200"
-                  title="Tela 只提供全局取消，会中止当前这个任务"
-                  onClick={() => void cancelTask()}
-                >
-                  中止任务
-                </button>
-              </div>
-            )}
-
-            {task.last_error ? (
-              <div className="mt-1 text-[10.5px] text-rose-300">{task.last_error}</div>
-            ) : null}
-          </div>
-        )}
-        {!task?.running && dl?.lastResult ? (
-          <div
-            className={
-              dl.lastResult.ok
-                ? 'mt-3 rounded-lg bg-[#4df2c8]/10 px-3 py-2 text-[11px] text-[#4df2c8]'
-                : 'mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300'
-            }
-          >
-            {dl.lastResult.ok ? '✓ 上次下载完成' : '✕ 上次下载没有完成'} · {dl.lastResult.message}
-          </div>
-        ) : null}
+        <DownloadStatusCard reload={load} onItem={setDlItem} onReady={setDlReady} />
       </div>
 
       {groups.map(([cat, items]) => (
@@ -358,8 +226,8 @@ export function ModelsTab(): JSX.Element {
                   {item.size_gb ? `${item.size_gb.toFixed(1)} GB` : '—'}
                 </span>
                 <span className="w-[82px] shrink-0 text-right">
-                  {dl?.active && dl.itemName === String(item.name || '') ? (
-                    <span className="text-[#7c5cff]">下载中 {dl.percent.toFixed(0)}%</span>
+                  {dlItem && dlItem === String(item.name || '') ? (
+                    <span className="text-[#7c5cff]">下载中</span>
                   ) : item.installed ? (
                     <span className="text-[#4df2c8]">已安装</span>
                   ) : (
@@ -374,14 +242,196 @@ export function ModelsTab(): JSX.Element {
 
       {!scan && (
         <div className="rounded-xl border border-dashed border-white/8 px-4 py-10 text-center text-[12px] text-white/30">
-          读取不到模型清单：确认 Tela 服务在线（设置 → Tela 后端 → 连接并保存）
+          {loading ? '正在读取模型清单…' : '读取不到模型清单：确认 Tela 服务在线（设置 → Tela 后端 → 连接并保存）'}
         </div>
       )}
     </div>
   )
 }
 
+/** 模型下载进度区：自己轮询、自己重渲染，不再带着整张模型清单每 1.5 秒重排一次 */
+function DownloadStatusCard({
+  reload,
+  onItem,
+  onReady
+}: {
+  reload: () => Promise<void>
+  onItem: (name: string) => void
+  onReady: (ok: boolean) => void
+}): JSX.Element {
+  const toast = useApp((s) => s.toast)
+  const [task, setTask] = useState<TelaTaskState | null>(null)
+  const [dl, setDl] = useState<TelaDownloadProgress | null>(null)
+  const [fast, setFast] = useState<TelaFastDownloadState | null>(null)
+
+  useEffect(() => {
+    let stop = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    // IPC 每次都是新对象，内容没变直接跳过 setState，省掉无意义的重渲染
+    const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+
+    const tick = async (): Promise<void> => {
+      const [t, d, f] = await Promise.all([
+        window.api.tela.task().catch(() => null),
+        window.api.tela.downloadProgress().catch(() => null),
+        window.api.tela.fastDownloadState().catch(() => null)
+      ])
+      if (stop) return
+      setTask((prev) => (same(prev, t) ? prev : (t as TelaTaskState | null)))
+      setDl((prev) => (same(prev, d) ? prev : (d as TelaDownloadProgress | null)))
+      setFast((prev) => (same(prev, f) ? prev : (f as TelaFastDownloadState | null)))
+      const ff = f as TelaFastDownloadState | null
+      const dd = d as TelaDownloadProgress | null
+      onReady(ff?.aria2 !== false)
+      onItem(dd?.active ? dd.itemName ?? '' : '')
+      const busy = Boolean((t as TelaTaskState | null)?.running) || Boolean(ff?.active)
+      // 空闲时没必要 1.5 秒一轮，降到 5 秒，新任务照样能在一轮内看到
+      timer = setTimeout(() => void tick(), busy ? 1500 : 5000)
+    }
+    void tick()
+    return () => {
+      stop = true
+      if (timer) clearTimeout(timer)
+    }
+  }, [])
+
+  const cancelTask = async (): Promise<void> => {
+    const r = await window.api.tela
+      .taskCancel()
+      .catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }))
+    toast(r.ok ? '已中止当前任务' : `取消失败：${r.message ?? '未知原因'}`, r.ok ? 'ok' : 'error')
+    void reload()
+  }
+
+  if (fast?.active) {
+    return (
+      <div className="mt-3 rounded-xl bg-[#4df2c8]/10 px-3 py-2.5">
+        <div className="flex items-center gap-2 text-[11.5px] text-white/75">
+          <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#4df2c8]" />
+          <span className="min-w-0 flex-1 truncate">极速下载 · {fast.itemName || '准备中'}</span>
+          <span className="shrink-0 tabular-nums text-white/60">
+            {fast.index}/{fast.total} · {fast.percent.toFixed(1)}%
+          </span>
+        </div>
+        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-[#4df2c8] to-[#7c5cff] transition-[width] duration-500"
+            style={{ width: `${Math.max(0.6, fast.percent)}%` }}
+          />
+        </div>
+        <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-white/45">
+          <span className="tabular-nums">
+            {fmtBytes(fast.bytesDone)} / {fmtBytes(fast.bytesTotal)}
+          </span>
+          <span className="tabular-nums">
+            {fmtSpeed(fast.speedBps)} · 剩余 {fmtEta(fast.etaSec)}
+          </span>
+        </div>
+        <div className="mt-1 flex items-center justify-between text-[10.5px] text-white/35">
+          <span>{fast.message}</span>
+          <button
+            className="text-rose-300 hover:text-rose-200"
+            onClick={() => void window.api.tela.fastDownloadCancel().then(() => void reload())}
+          >
+            取消
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <>
+      {fast && fast.status !== 'idle' ? (
+        <div
+          className={
+            fast.status === 'done'
+              ? 'mt-3 rounded-lg bg-[#4df2c8]/10 px-3 py-2 text-[11px] text-[#4df2c8]'
+              : 'mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300'
+          }
+        >
+          {fast.message}（记得点一次「刷新清单」让 Tela 重新扫描）
+        </div>
+      ) : null}
+      {task?.running ? (
+        <div className="mt-3 rounded-xl bg-[#7c5cff]/10 px-3 py-2.5">
+          <div className="flex items-center gap-2 text-[11.5px] text-white/75">
+            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#7c5cff]" />
+            <span className="min-w-0 flex-1 truncate">{task.title}</span>
+            {dl?.active ? (
+              <span className="shrink-0 tabular-nums text-white/60">
+                {dl.itemTotal > 0 ? `${dl.itemIndex}/${dl.itemTotal} · ` : ''}
+                {dl.overallPercent.toFixed(1)}%
+              </span>
+            ) : null}
+          </div>
+
+          {dl?.active ? (
+            <>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className={
+                    dl.stalled
+                      ? 'h-full rounded-full bg-rose-400/80 transition-[width] duration-700'
+                      : 'h-full rounded-full bg-gradient-to-r from-[#7c5cff] to-[#4df2c8] transition-[width] duration-700'
+                  }
+                  style={{ width: `${Math.max(0.6, dl.overallPercent)}%` }}
+                />
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-3 text-[10.5px] text-white/45">
+                <span className="min-w-0 flex-1 truncate">{dl.itemName ?? '准备中…'}</span>
+                <span className="shrink-0 tabular-nums">
+                  {fmtBytes(dl.bytesDone)} / {fmtBytes(dl.bytesTotal)} · {fmtSpeed(dl.speedBps)} · 剩余{' '}
+                  {fmtEta(dl.etaSec)}
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between gap-3 text-[10.5px] text-white/35">
+                <span className={`min-w-0 flex-1 truncate ${dl.stalled ? 'text-rose-300' : ''}`}>
+                  {dl.message || '正在下载'}
+                </span>
+                <button
+                  className="shrink-0 text-rose-300 hover:text-rose-200"
+                  title="会中止 Tela 当前整个任务（下载期间生成任务本来就在排队）"
+                  onClick={() => void cancelTask()}
+                >
+                  取消下载
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="mt-1 flex items-center justify-between gap-3 text-[10.5px] text-white/45">
+              <span className="min-w-0 flex-1 truncate">{task.progress_text || '正在准备…'}</span>
+              <button
+                className="shrink-0 text-rose-300 hover:text-rose-200"
+                title="Tela 只提供全局取消，会中止当前这个任务"
+                onClick={() => void cancelTask()}
+              >
+                中止任务
+              </button>
+            </div>
+          )}
+
+          {task.last_error ? <div className="mt-1 text-[10.5px] text-rose-300">{task.last_error}</div> : null}
+        </div>
+      ) : null}
+      {!task?.running && dl?.lastResult ? (
+        <div
+          className={
+            dl.lastResult.ok
+              ? 'mt-3 rounded-lg bg-[#4df2c8]/10 px-3 py-2 text-[11px] text-[#4df2c8]'
+              : 'mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300'
+          }
+        >
+          {dl.lastResult.ok ? '✓ 上次下载完成' : '✕ 上次下载没有完成'} · {dl.lastResult.message}
+        </div>
+      ) : null}
+    </>
+  )
+}
+
 /** Tela 日志流订阅（画布悬浮窗与设置页共用）：历史 + 实时，自动滚底 */
+const LOG_VIEW = 300
+
 export function useTelaLogStream(active: boolean): {
   lines: string[]
   full: { lines: string[]; log_file?: string } | null
@@ -395,6 +445,15 @@ export function useTelaLogStream(active: boolean): {
   useEffect(() => {
     if (!active) return
     let off: (() => void) | null = null
+    let flushT: ReturnType<typeof setTimeout> | null = null
+    const buf: string[] = []
+    // 引擎日志一秒几十行，逐行 setState 会让 300 行 DOM 一秒重排几十次；攒 200ms 一起刷
+    const flush = (): void => {
+      flushT = null
+      if (!buf.length) return
+      const add = buf.splice(0, buf.length)
+      setLines((prev) => [...prev, ...add].slice(-900))
+    }
     void (async () => {
       try {
         const f = (await window.api.tela.logsFull()) as { lines: string[]; log_file?: string }
@@ -405,11 +464,14 @@ export function useTelaLogStream(active: boolean): {
       }
       await window.api.tela.logsStart()
       off = window.api.tela.onLog((line) => {
-        setLines((prev) => [...prev.slice(-900), line])
+        buf.push(line)
+        if (!flushT) flushT = setTimeout(flush, 200)
       })
     })()
     return () => {
       off?.()
+      if (flushT) clearTimeout(flushT)
+      buf.length = 0
       void window.api.tela.logsStop()
     }
   }, [active])
@@ -458,7 +520,7 @@ export function CanvasLogsPanel({ onClose }: { onClose: () => void }): JSX.Eleme
         {lines.length === 0 ? (
           <div className="text-white/30">暂无日志：提交一次生成后这里会实时滚动。</div>
         ) : (
-          lines.map((line, i) => (
+          lines.slice(-LOG_VIEW).map((line, i) => (
             <div key={i} className={line.includes('✗') || line.includes('失败') ? 'text-rose-300' : ''}>
               {line}
             </div>
@@ -503,7 +565,7 @@ export function LogsTab(): JSX.Element {
         {lines.length === 0 ? (
           <div className="text-white/30">暂无日志：提交一次生成后这里会实时滚动。</div>
         ) : (
-          lines.map((line, i) => (
+          lines.slice(-LOG_VIEW).map((line, i) => (
             <div key={i} className={line.includes('✗') || line.includes('失败') ? 'text-rose-300' : ''}>
               {line}
             </div>
@@ -550,12 +612,23 @@ export function UpdateTab(): JSX.Element {
       .then(setEng)
       .catch(() => undefined)
     const off = window.api.tela.onEngine(setEngProg)
-    const t = setInterval(() => {
-      void window.api.tela.task().then(setTask).catch(() => undefined)
-    }, 3000)
+    // 没有更新任务时没必要 3 秒一轮把整页刷一遍
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let stop = false
+    const tick = async (): Promise<void> => {
+      const t = await window.api.tela.task().catch(() => null)
+      if (stop) return
+      const next = t as TelaTaskState | null
+      setTask((prev) =>
+        JSON.stringify(prev ?? null) === JSON.stringify(next ?? null) ? prev : next
+      )
+      timer = setTimeout(() => void tick(), next?.running ? 1500 : 8000)
+    }
+    void tick()
     return () => {
       off()
-      clearInterval(t)
+      stop = true
+      if (timer) clearTimeout(timer)
     }
   }, [])
 

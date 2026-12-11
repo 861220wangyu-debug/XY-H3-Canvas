@@ -43,8 +43,9 @@ export function TelaTab(): JSX.Element {
     setTelaStatus(s)
     if (s.online) {
       const [r, q] = await Promise.all([window.api.tela.recipes().catch(() => []), window.api.tela.queue().catch(() => null)])
-      setRecipes(r)
-      setQueue(q)
+      // 内容没变就不 setState：否则每 10 秒整页重渲染一次，输入框会顿一下
+      setRecipes((prev) => (JSON.stringify(prev) === JSON.stringify(r) ? prev : r))
+      setQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q))
     }
   }
 

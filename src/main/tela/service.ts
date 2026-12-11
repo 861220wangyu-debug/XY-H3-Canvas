@@ -249,6 +249,8 @@ export class TelaService {
 
   private poll(job: Job, remoteId: string, projectId: string): void {
     const started = Date.now()
+    // 上一次已经通知给界面的进度：进度文本没变就不重复发（每次 progress 都会让整画布重渲染）
+    let lastVal = -1
     const tick = async (): Promise<void> => {
       try {
         if (Date.now() - started > (this.runtime().timeoutMs || 1000 * 60 * 90)) {
@@ -266,8 +268,12 @@ export class TelaService {
             : step
               ? Math.min(0.96, 0.08 + (Number(step[1]) / Math.max(1, Number(step[2]))) * 0.88)
               : 0.35
-          this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 }, log: text ? [text] : job.log })
-          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message: text || '生成中' })
+          // 进度没有实际前进就不写库、不通知，避免无意义的整画布重渲染与写盘
+          if (lastVal < 0 || Math.abs(value - lastVal) >= 0.002) {
+            lastVal = value
+            this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 }, log: text ? [text] : job.log })
+            this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message: text || '生成中' })
+          }
         } else if (q.pending.some((t) => t.id === remoteId)) {
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: 0.06, message: '排队中' })
         } else {

@@ -449,7 +449,12 @@ export default function Workspace({
       if (e.type === 'preview' && e.preview) {
         setPreviews((prev) => ({ ...prev, [nodeId]: e.preview as string }))
       } else if (e.type === 'queued' || e.type === 'progress') {
-        patchNode(nodeId, { status: 'running', progress: e.progress ?? 0.2 })
+        const p = e.progress ?? 0.2
+        const cur = stateRef.current.nodes.find((x) => x.id === nodeId)
+        // 进度没实际变化就不 setNodes：一次 setNodes 会重渲染整张画布
+        if (!cur || cur.status !== 'running' || Math.abs((cur.progress ?? 0) - p) >= 0.01) {
+          patchNode(nodeId, { status: 'running', progress: p })
+        }
       } else if (e.type === 'succeeded') {
         const path = e.assetPaths?.[0]
         patchNode(nodeId, {

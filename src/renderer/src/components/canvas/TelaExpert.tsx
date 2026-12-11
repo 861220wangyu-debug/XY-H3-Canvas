@@ -100,6 +100,11 @@ export function TelaExpert({
             LoRA
             <select className={SEL} value={gen.lora ?? ''} onChange={(e) => onChange({ lora: e.target.value })}>
               <option value="">不套 LoRA</option>
+              {/* 配方下发的是别名（auto_pika / auto_lightx2v …），不在文件列表里，
+                  不补这一项下拉就会显示成「不套 LoRA」，看着像配方没生效 */}
+              {gen.lora && !(scan?.available_loras ?? []).includes(gen.lora) ? (
+                <option value={gen.lora}>{gen.lora}（配方）</option>
+              ) : null}
               {(scan?.available_loras ?? []).map((v, i) => (
                 <option key={i} value={v}>
                   {String(v)}
