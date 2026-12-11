@@ -1029,7 +1029,7 @@ export default function Workspace({
       // 这里把它作为尾部运动指令追加（影视提示词惯例：机位运动放在正文之后）。
       const motionPrompt =
         node.kind === 'video' ? (MOTION_PRESETS.find((m) => m.id === node.video?.motion)?.prompt ?? '') : ''
-      if (motionPrompt) finalPrompt = `${finalPrompt} [运镜] ${motionPrompt}`
+      if (motionPrompt) finalPrompt = `${finalPrompt} Camera move: ${motionPrompt}`
       if (kind === 'video') {
         const sec = Number(node.tela?.seconds ?? 5)
         const beats = suggestBeats(sec)
