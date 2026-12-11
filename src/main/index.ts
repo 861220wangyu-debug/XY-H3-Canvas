@@ -28,6 +28,7 @@ import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
 import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
+import { checkAppUpdate, installAppUpdate } from './appUpdate'
 import { createDirectorDeskHost } from './directorDesk'
 
 app.setName('H3-Canvas')
@@ -620,6 +621,8 @@ function registerIpc(): void {
     electron: process.versions.electron,
     node: process.versions.node
   }))
+  ipcMain.handle(IPC.appUpdateCheck, () => checkAppUpdate())
+  ipcMain.handle(IPC.appUpdateInstall, () => installAppUpdate())
   ipcMain.handle(IPC.windowControl, (_e, action: 'minimize' | 'maximize' | 'close') => {
     if (!win) return
     if (action === 'minimize') win.minimize()

@@ -338,6 +338,14 @@ export function UpdateTab(): JSX.Element {
   const [busy, setBusy] = useState('')
   const [eng, setEng] = useState<EngineCheckResult | null>(null)
   const [engProg, setEngProg] = useState<EngineProgress | null>(null)
+  const [appVer, setAppVer] = useState('')
+
+  useEffect(() => {
+    void window.api.system
+      .info()
+      .then((i) => setAppVer(i.version))
+      .catch(() => undefined)
+  }, [])
 
   const load = async (): Promise<void> => {
     try {
@@ -451,6 +459,7 @@ export function UpdateTab(): JSX.Element {
 
   return (
     <div className="max-w-[860px] space-y-4">
+      <AppUpdateCard />
       <div>
         <div className="text-[14px] font-semibold">版本与更新</div>
         <div className="mt-0.5 text-[11.5px] text-muted">
@@ -461,8 +470,8 @@ export function UpdateTab(): JSX.Element {
       <div className="card p-4">
         <div className="grid grid-cols-3 gap-3 text-[12px]">
           <div>
-            <div className="text-[10.5px] text-white/40">TWY画布（本应用）</div>
-            <div className="mono mt-1 text-white/80">0.1.0</div>
+            <div className="text-[10.5px] text-white/40">H3-Canvas（本应用）</div>
+            <div className="mono mt-1 text-white/80">{appVer ? `v${appVer}` : '—'}</div>
           </div>
           <div>
             <div className="text-[10.5px] text-white/40">Tela Studio（前端）</div>
@@ -688,6 +697,101 @@ export function UpdateTab(): JSX.Element {
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+type AppUpdateInfo = Awaited<ReturnType<typeof window.api.system.updateCheck>>
+
+/** 画布本体更新：直接对着 GitHub 仓库走，源码模式可一键拉取+重建+重启 */
+function AppUpdateCard(): JSX.Element {
+  const toast = useApp((s) => s.toast)
+  const [info, setInfo] = useState<AppUpdateInfo | null>(null)
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+
+  const check = async (): Promise<void> => {
+    setBusy('check')
+    try {
+      const r = await window.api.system.updateCheck()
+      setInfo(r)
+      setMsg(r.reason || '')
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  useEffect(() => {
+    void check()
+  }, [])
+
+  const install = async (): Promise<void> => {
+    setBusy('install')
+    try {
+      const r = await window.api.system.updateInstall()
+      setMsg(r.message)
+      if (r.ok) toast('正在拉取仓库最新代码，完成后自动重启', 'ok')
+      else toast(r.message, 'error')
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const avail = Boolean(info?.updateAvailable)
+
+  return (
+    <div className="card p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-[12.5px] font-medium">H3-Canvas 画布本体</div>
+          <div className="mt-0.5 text-[10.5px] text-white/35">
+            {info?.mode === 'source'
+              ? '源码模式：与 GitHub 仓库 main 分支直接比对，可拉取最新代码并重建'
+              : '安装版：只能检查仓库版本，更新请下载安装包'}
+          </div>
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <Button icon="refresh" loading={busy === 'check'} onClick={() => void check()}>
+            检查仓库
+          </Button>
+          <Button
+            variant="primary"
+            loading={busy === 'install'}
+            disabled={Boolean(busy) || !info?.canAutoUpdate}
+            title={info?.canAutoUpdate ? '拉取 → 重建 → 自动重启' : '当前目录不是源码工作区，无法自动更新'}
+            onClick={() => void install()}
+          >
+            {avail ? '更新并重启' : '已是最新'}
+          </Button>
+        </div>
+      </div>
+
+      <div className="mt-3 grid grid-cols-3 gap-3 text-[11.5px]">
+        <div>
+          <div className="text-[10.5px] text-white/40">本地提交</div>
+          <div className="mono mt-1 text-white/80">{info?.localCommit || '—'}</div>
+        </div>
+        <div>
+          <div className="text-[10.5px] text-white/40">仓库最新</div>
+          <div className="mono mt-1 text-white/80">{info?.remoteCommit || '—'}</div>
+        </div>
+        <div>
+          <div className="text-[10.5px] text-white/40">状态</div>
+          <div className="mt-1">
+            {!info ? <Tag>未检查</Tag> : avail ? <Tag tone="warn">有更新</Tag> : <Tag tone="ok">已是最新</Tag>}
+          </div>
+        </div>
+      </div>
+
+      {info?.remoteMessage && (
+        <div className="mt-2 truncate text-[11px] text-white/45">最新提交：{info.remoteMessage}</div>
+      )}
+      {!!msg && <div className="mt-2 text-[11px] text-amber-300/80">{msg}</div>}
+      <div className="mt-2 text-[10.5px] text-white/25">更新日志：userData\app-update.log</div>
     </div>
   )
 }

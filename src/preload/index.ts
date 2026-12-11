@@ -204,7 +204,23 @@ const api = {
       ipcRenderer.invoke(IPC.fileProbe, filePath),
     readText: (filePath: string): Promise<string> => ipcRenderer.invoke(IPC.fileReadText, filePath),
     exportTimeline: (args: { ffmpeg: string; args: string[]; output: string }): Promise<{ ok: boolean; log: string }> =>
-      ipcRenderer.invoke(IPC.editorExport, args)
+      ipcRenderer.invoke(IPC.editorExport, args),
+    /** 画布本体是否落后于 GitHub 仓库 */
+    updateCheck: (): Promise<{
+      mode: 'source' | 'installed'
+      root: string
+      version: string
+      localCommit: string
+      remoteCommit: string
+      remoteMessage: string
+      remoteDate: string
+      remoteUrl: string
+      updateAvailable: boolean
+      canAutoUpdate: boolean
+      reason: string
+    }> => ipcRenderer.invoke(IPC.appUpdateCheck),
+    /** 拉取仓库最新代码 → 重建 → 自动重启 */
+    updateInstall: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.appUpdateInstall)
   },
   /** 本地资产文件 → 可被 <img>/<video> 读取的 URL */
   assetUrl: (filePath: string): string => `twyasset://local/${encodeURIComponent(filePath).replace(/%5C/g, '/')}`

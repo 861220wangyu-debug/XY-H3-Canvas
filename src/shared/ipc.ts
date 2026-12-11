@@ -119,6 +119,9 @@ export const IPC = {
   /** 缩略图：大图预览一律走它，避免原图解码卡渲染层 */
   thumbGet: 'thumb:get',
   appInfo: 'app:info',
+  /** 画布本体更新：检查 GitHub 仓库 / 拉取并重启 */
+  appUpdateCheck: 'app:updateCheck',
+  appUpdateInstall: 'app:updateInstall',
   windowControl: 'window:control',
   editorExport: 'editor:export',
   fileProbe: 'file:probe',
