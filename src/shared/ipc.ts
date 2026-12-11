@@ -45,6 +45,7 @@ export const IPC = {
   telaModels: 'tela:models',
   telaDownloadModels: 'tela:downloadModels',
   telaDownloadBundle: 'tela:downloadBundle',
+  telaDownloadProgress: 'tela:downloadProgress',
   telaTask: 'tela:task',
   /** 队列控制：暂停 / 排序 / 清空 */
   telaQueuePause: 'tela:queuePause',

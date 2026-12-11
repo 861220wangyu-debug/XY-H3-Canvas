@@ -5,6 +5,7 @@ import https from 'node:https'
 import { request, requestJson } from '../http'
 import type {
   TelaGenerateResponse,
+  TelaDownloadProgress,
   TelaImageRequest,
   TelaQueueSnapshot,
   TelaRecipe,
@@ -353,6 +354,188 @@ export class TelaClient {
 
   taskState(): Promise<TelaTaskState> {
     return requestJson<TelaTaskState>(this.u('/api/task'), { timeoutMs: 10_000 })
+  }
+
+  // ── 模型下载进度 ──
+  // Tela 的下载是一条阻塞的子进程（hf_hub_download），而 tqdm 进度条写 stderr、
+  // 在管道（非 TTY）下会被自动禁用，所以 /api/task 的 progress_text 一直停在前面的 [ENV] 行，
+  // 前端只能看到"任务在跑"却完全看不到进度。
+  // 这里不猜它的文本，直接量磁盘：_studio_dl_tmp 下 .incomplete 的字节 = 已下字节；
+  // 当前项与目标大小从日志那行 `[i/N] ⬇ 准备下载：<名称> (约 X GB)` 取。
+  private dlModelsDir = ''
+  private dlModelsDirTs = 0
+  private dlLogCache: { ts: number; lines: string[] } = { ts: 0, lines: [] }
+  private dlSample: { ts: number; bytes: number; speed: number; grewTs: number } | null = null
+  private dlPrevActive = false
+  private dlLast: { ok: boolean; message: string; at: number } | null = null
+
+  private async resolveModelsDir(): Promise<string> {
+    if (this.dlModelsDir && Date.now() - this.dlModelsDirTs < 60_000) return this.dlModelsDir
+    try {
+      const raw = await requestJson<{ config?: Record<string, unknown> }>(this.u('/api/status'), { timeoutMs: 20_000 })
+      const dir = typeof raw.config?.['models_dir'] === 'string' ? (raw.config['models_dir'] as string) : ''
+      if (dir) {
+        this.dlModelsDir = dir
+        this.dlModelsDirTs = Date.now()
+      }
+    } catch {
+      // 拿不到就沿用上次的
+    }
+    return this.dlModelsDir
+  }
+
+  /** 递归统计下载中/待搬移的文件字节（跳过 .lock，只认数据文件） */
+  private countStagedBytes(root: string): number {
+    if (!root || !fs.existsSync(root)) return 0
+    let total = 0
+    const stack: string[] = [root]
+    while (stack.length) {
+      const cur = stack.pop() as string
+      let ents: fs.Dirent[]
+      try {
+        ents = fs.readdirSync(cur, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const e of ents) {
+        const p = path.join(cur, e.name)
+        if (e.isDirectory()) {
+          stack.push(p)
+          continue
+        }
+        if (!/\.(incomplete|safetensors|ckpt|pt|pth|bin|sft)$/i.test(e.name)) continue
+        try {
+          total += fs.statSync(p).size
+        } catch {
+          // 正被写入时偶发失败，忽略
+        }
+      }
+    }
+    return total
+  }
+
+  private async downloadLogLines(): Promise<string[]> {
+    if (Date.now() - this.dlLogCache.ts < 4000) return this.dlLogCache.lines
+    try {
+      const r = await requestJson<{ lines?: string[] }>(this.u('/api/logs/full'), { timeoutMs: 15_000 })
+      this.dlLogCache = { ts: Date.now(), lines: r.lines ?? [] }
+    } catch {
+      // 保留旧缓存
+    }
+    return this.dlLogCache.lines
+  }
+
+  async downloadProgress(): Promise<TelaDownloadProgress> {
+    const task = await this.taskState()
+    const base: TelaDownloadProgress = {
+      active: false,
+      taskType: task.task_type,
+      title: task.title,
+      stage: 'idle',
+      itemIndex: 0,
+      itemTotal: 0,
+      bytesDone: 0,
+      bytesTotal: 0,
+      percent: 0,
+      overallPercent: 0,
+      speedBps: 0,
+      etaSec: -1,
+      stalled: false,
+      message: '',
+      lastError: task.last_error
+    }
+    if (!task.running || task.task_type !== 'download') {
+      // 任务刚结束：从日志尾部判一次成败并留档，避免进度块一消失就没法复盘
+      if (this.dlPrevActive) {
+        this.dlPrevActive = false
+        const tail = (await this.downloadLogLines()).slice(-8).join('\n')
+        const bad = /Traceback|下载失败|校验未通过|下载任务已取消/.test(tail)
+        const good = /✓ 下载并校验就位|✓ 所选模型已全部齐备/.test(tail)
+        const badLine = tail.split('\n').filter((l) => /Traceback|下载失败|校验未通过|已取消/.test(l)).slice(-1)[0]
+        this.dlLast = {
+          ok: good && !bad,
+          message: bad ? (badLine ?? '下载中断').slice(0, 200) : good ? '全部模型已下载并校验就位' : '任务结束，未捕获到明确结果',
+          at: Date.now()
+        }
+      }
+      this.dlSample = null
+      return { ...base, lastResult: this.dlLast }
+    }
+    this.dlPrevActive = true
+
+    const modelsDir = await this.resolveModelsDir()
+    const lines = await this.downloadLogLines()
+
+    // 日志里最后一个 [i/N] 行决定"当前第几项、在干什么"
+    let itemIndex = 0
+    let itemTotal = 0
+    let line = ''
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = /\[(\d+)\/(\d+)\]/.exec(lines[i])
+      if (m) {
+        itemIndex = Number(m[1])
+        itemTotal = Number(m[2])
+        line = lines[i]
+        break
+      }
+    }
+    const dl = /准备下载[：:]\s*(.+?)\s*\(约\s*([\d.]+)\s*GB\)/.exec(line)
+    const itemName = dl ? dl[1] : undefined
+    const sizeGb = dl ? Number(dl[2]) : 0
+    const bytesTotal = sizeGb > 0 ? Math.round(sizeGb * 1024 ** 3) : 0
+    const alreadyDone = !!line && !dl
+
+    const bytesDone = this.countStagedBytes(path.join(modelsDir, '_studio_dl_tmp'))
+    const now = Date.now()
+    if (!this.dlSample) {
+      this.dlSample = { ts: now, bytes: bytesDone, speed: 0, grewTs: now }
+    } else if (bytesDone > this.dlSample.bytes) {
+      const dt = (now - this.dlSample.ts) / 1000
+      const db = bytesDone - this.dlSample.bytes
+      if (dt > 0.2) this.dlSample.speed = db / dt
+      this.dlSample.ts = now
+      this.dlSample.bytes = bytesDone
+      this.dlSample.grewTs = now
+    } else {
+      this.dlSample.ts = now
+      this.dlSample.bytes = bytesDone
+    }
+
+    const percent = bytesTotal > 0 ? Math.min(100, (bytesDone / bytesTotal) * 100) : 0
+    const seen = Math.max(0, itemIndex - 1)
+    const overallPercent =
+      itemTotal > 0 ? Math.min(100, ((seen + (alreadyDone ? 1 : percent / 100)) / itemTotal) * 100) : 0
+    const stalled = bytesDone > 0 && now - this.dlSample.grewTs > 60_000
+    const etaSec = bytesTotal > 0 && this.dlSample.speed > 50_000 ? (bytesTotal - bytesDone) / this.dlSample.speed : -1
+
+    let stage: TelaDownloadProgress['stage'] = 'prepare'
+    if (alreadyDone) stage = 'verifying'
+    else if (!bytesTotal) stage = 'prepare'
+    else if (bytesDone > 0) stage = 'downloading'
+
+    let message = ''
+    if (stalled) message = '超过 1 分钟没有新数据，可能已卡住（可取消后重下，支持断点续传）'
+    else if (stage === 'downloading') message = '正在下载'
+    else if (itemName) message = '正在与镜像建立连接 / 校验分片'
+
+    return {
+      ...base,
+      active: true,
+      stage,
+      itemIndex,
+      itemTotal,
+      itemName,
+      bytesDone,
+      bytesTotal,
+      percent,
+      overallPercent,
+      speedBps: this.dlSample.speed,
+      etaSec,
+      stalled,
+      modelsDir,
+      message,
+      lastResult: this.dlLast
+    }
   }
 
   logsFull(): Promise<{ lines: string[] }> {

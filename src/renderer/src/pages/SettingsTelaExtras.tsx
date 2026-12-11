@@ -2,7 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Field, Input, Tag } from '../components/ui'
 import { Icon } from '../components/Icon'
 import { useApp } from '../lib/store'
-import type { EngineCheckResult, EngineProgress, TelaModelEntry, TelaScan, TelaTaskState, TelaUpdateStatus } from '@shared/tela'
+import type {
+  EngineCheckResult,
+  EngineProgress,
+  TelaDownloadProgress,
+  TelaModelEntry,
+  TelaScan,
+  TelaTaskState,
+  TelaUpdateStatus
+} from '@shared/tela'
 
 const CATEGORY_LABEL: Record<string, string> = {
   diffusion_models: '主模型（DiT）',
@@ -10,6 +18,27 @@ const CATEGORY_LABEL: Record<string, string> = {
   vae: 'VAE',
   loras: 'LoRA',
   refmods: '参考模块'
+}
+
+const fmtBytes = (n: number): string => {
+  if (!n) return '0 B'
+  const gb = n / 1024 ** 3
+  if (gb >= 1) return `${gb.toFixed(2)} GB`
+  return `${(n / 1024 ** 2).toFixed(1)} MB`
+}
+
+const fmtSpeed = (bps: number): string => {
+  if (bps <= 0) return '—'
+  return bps >= 1024 ** 2 ? `${(bps / 1024 ** 2).toFixed(1)} MB/s` : `${(bps / 1024).toFixed(0)} KB/s`
+}
+
+const fmtEta = (sec: number): string => {
+  if (!Number.isFinite(sec) || sec < 0) return '估算中'
+  const s = Math.round(sec)
+  if (s < 60) return `${s} 秒`
+  const m = Math.round(s / 60)
+  if (m < 60) return `${m} 分钟`
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
 }
 
 /** 设置页 · 模型管家：Tela 官方模型清单 + 下载 + 一键配齐 */
@@ -20,6 +49,7 @@ export function ModelsTab(): JSX.Element {
   const [precision, setPrecision] = useState<'auto' | 'int4' | 'nvfp4' | 'int8'>('auto')
   const [playstyles, setPlaystyles] = useState<string[]>(['video', 'swap'])
   const [task, setTask] = useState<TelaTaskState | null>(null)
+  const [dl, setDl] = useState<TelaDownloadProgress | null>(null)
   const [loading, setLoading] = useState(false)
 
   const load = async (): Promise<void> => {
@@ -35,9 +65,12 @@ export function ModelsTab(): JSX.Element {
 
   useEffect(() => {
     void load()
-    const t = setInterval(() => {
+    // 下载看的是磁盘字节的实时增长，1.5 秒一轮比 3 秒更能体现"是不是在动"
+    const tick = (): void => {
       void window.api.tela.task().then(setTask).catch(() => undefined)
-    }, 3000)
+      void window.api.tela.downloadProgress().then(setDl).catch(() => undefined)
+    }
+    const t = setInterval(tick, 1500)
     return () => clearInterval(t)
   }, [])
 
@@ -145,11 +178,62 @@ export function ModelsTab(): JSX.Element {
           <Tag>换人 {scan?.ready_for_swap ? '可跑' : '缺模型'}</Tag>
         </div>
         {task?.running && (
-          <div className="mt-3 rounded-lg bg-[#7c5cff]/10 px-3 py-2 text-[11.5px] text-white/70">
-            正在执行：{task.title} · {task.progress_text}
-            {task.last_error ? <span className="text-rose-300"> · {task.last_error}</span> : null}
+          <div className="mt-3 rounded-xl bg-[#7c5cff]/10 px-3 py-2.5">
+            <div className="flex items-center gap-2 text-[11.5px] text-white/75">
+              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#7c5cff]" />
+              <span className="min-w-0 flex-1 truncate">{task.title}</span>
+              {dl?.active ? (
+                <span className="shrink-0 tabular-nums text-white/60">
+                  {dl.itemTotal > 0 ? `${dl.itemIndex}/${dl.itemTotal} · ` : ''}
+                  {dl.overallPercent.toFixed(1)}%
+                </span>
+              ) : null}
+            </div>
+
+            {dl?.active ? (
+              <>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className={
+                      dl.stalled
+                        ? 'h-full rounded-full bg-rose-400/80 transition-[width] duration-700'
+                        : 'h-full rounded-full bg-gradient-to-r from-[#7c5cff] to-[#4df2c8] transition-[width] duration-700'
+                    }
+                    style={{ width: `${Math.max(0.6, dl.overallPercent)}%` }}
+                  />
+                </div>
+                <div className="mt-1.5 flex items-center justify-between gap-3 text-[10.5px] text-white/45">
+                  <span className="min-w-0 flex-1 truncate">{dl.itemName ?? '准备中…'}</span>
+                  <span className="shrink-0 tabular-nums">
+                    {fmtBytes(dl.bytesDone)} / {fmtBytes(dl.bytesTotal)} · {fmtSpeed(dl.speedBps)} · 剩余{' '}
+                    {fmtEta(dl.etaSec)}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[10.5px] text-white/35">
+                  <span className={dl.stalled ? 'text-rose-300' : ''}>{dl.message || '正在下载'}</span>
+                  <span>下载期间引擎被占用，生成任务会排队</span>
+                </div>
+              </>
+            ) : (
+              <div className="mt-1 text-[10.5px] text-white/45">{task.progress_text || '正在准备…'}</div>
+            )}
+
+            {task.last_error ? (
+              <div className="mt-1 text-[10.5px] text-rose-300">{task.last_error}</div>
+            ) : null}
           </div>
         )}
+        {!task?.running && dl?.lastResult ? (
+          <div
+            className={
+              dl.lastResult.ok
+                ? 'mt-3 rounded-lg bg-[#4df2c8]/10 px-3 py-2 text-[11px] text-[#4df2c8]'
+                : 'mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300'
+            }
+          >
+            {dl.lastResult.ok ? '✓ 上次下载完成' : '✕ 上次下载没有完成'} · {dl.lastResult.message}
+          </div>
+        ) : null}
       </div>
 
       {groups.map(([cat, items]) => (
@@ -177,8 +261,14 @@ export function ModelsTab(): JSX.Element {
                 <span className="w-[62px] shrink-0 text-right tabular-nums text-white/35">
                   {item.size_gb ? `${item.size_gb.toFixed(1)} GB` : '—'}
                 </span>
-                <span className="w-[54px] shrink-0 text-right">
-                  {item.installed ? <span className="text-[#4df2c8]">已安装</span> : <span className="text-white/25">未下载</span>}
+                <span className="w-[82px] shrink-0 text-right">
+                  {dl?.active && dl.itemName === String(item.name || '') ? (
+                    <span className="text-[#7c5cff]">下载中 {dl.percent.toFixed(0)}%</span>
+                  ) : item.installed ? (
+                    <span className="text-[#4df2c8]">已安装</span>
+                  ) : (
+                    <span className="text-white/25">未下载</span>
+                  )}
                 </span>
               </label>
             ))}

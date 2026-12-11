@@ -328,6 +328,42 @@ export interface TelaTaskState {
   last_result?: unknown
 }
 
+/**
+ * 模型下载实时进度。
+ * Tela 的 tqdm 进度条写 stderr，子进程 stderr 是管道（非 TTY）时被自动禁用，
+ * 所以 /api/task 的 progress_text 会一直停在前面的 [ENV] 行。
+ * 这里不依赖它的文本，直接读磁盘上 .incomplete 的真实字节数，速度/ETA 由两次采样差值算。
+ */
+export interface TelaDownloadProgress {
+  /** 是否有下载任务在跑 */
+  active: boolean
+  taskType?: string
+  title?: string
+  stage: 'idle' | 'prepare' | 'downloading' | 'verifying' | 'paused' | 'done' | 'failed'
+  /** 当前第几项 / 共几项 */
+  itemIndex: number
+  itemTotal: number
+  itemName?: string
+  bytesDone: number
+  bytesTotal: number
+  /** 当前模型进度 0-100 */
+  percent: number
+  /** 整批进度 0-100 */
+  overallPercent: number
+  /** 字节/秒 */
+  speedBps: number
+  /** 预计剩余秒数，-1 表示算不出来 */
+  etaSec: number
+  /** 超过 60 秒没有任何字节增长 */
+  stalled: boolean
+  modelsDir?: string
+  /** 给用户看的一句话状态 */
+  message?: string
+  lastError?: string
+  /** 上一轮下载的结局（任务结束后仍保留，避免"看不出到底成没成"） */
+  lastResult?: { ok: boolean; message: string; at: number } | null
+}
+
 export interface TelaUpdateStatus {
   current_version: string
   git_managed: boolean

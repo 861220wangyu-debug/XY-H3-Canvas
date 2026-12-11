@@ -91,6 +91,8 @@ const api = {
       playstyles?: Array<'swap' | 'image' | 'video'>
     }): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaDownloadBundle, body),
     task: (): Promise<import('@shared/tela').TelaTaskState> => ipcRenderer.invoke(IPC.telaTask),
+    downloadProgress: (): Promise<import('@shared/tela').TelaDownloadProgress> =>
+      ipcRenderer.invoke(IPC.telaDownloadProgress),
     /** 队列控制：暂停 / 调序 / 清空 */
     queuePause: (paused: boolean): Promise<{ ok: boolean; paused: boolean; queue: TelaQueueSnapshot }> =>
       ipcRenderer.invoke(IPC.telaQueuePause, paused),

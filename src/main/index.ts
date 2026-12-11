@@ -372,6 +372,7 @@ function registerIpc(): void {
       telaClient.downloadBundle(body)
   )
   ipcMain.handle(IPC.telaTask, async () => telaClient.taskState())
+  ipcMain.handle(IPC.telaDownloadProgress, async () => telaClient.downloadProgress())
   // 队列控制：画布这边排的队，用户要能暂停 / 调序 / 清空
   ipcMain.handle(IPC.telaQueuePause, async (_e, paused: boolean) => telaClient.queuePause(!!paused))
   ipcMain.handle(IPC.telaQueueReorder, async (_e, taskId: string, direction: 'up' | 'down' | 'top') =>
