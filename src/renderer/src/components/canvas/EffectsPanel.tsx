@@ -153,17 +153,25 @@ export function EffectsPanel({
       >
         {tab === 'assets' ? (
           assetList.length ? (
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-2.5">
               {assetList.slice(0, shown).map((a) => (
                 <button
                   key={a.id}
                   onClick={() => onPickAsset(a)}
-                  className="group overflow-hidden rounded-xl border border-white/8 text-left transition-colors hover:border-white/30"
+                  title={a.fileName}
+                  className="group relative aspect-[4/5] w-full overflow-hidden rounded-lg bg-white/[0.05] ring-1 ring-white/[0.08] transition-colors hover:ring-white/30"
                 >
-                  <div className="aspect-square bg-black/40">
-                    <Thumb path={a.filePath} size={256} className="h-full w-full object-cover" />
+                  <Thumb
+                    path={a.filePath}
+                    size={280}
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                  />
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent px-2 pb-1.5 pt-7">
+                    <div className="truncate text-[11px] text-white/90">{a.fileName}</div>
                   </div>
-                  <div className="truncate px-1.5 py-1 text-[10.5px] text-white/55">{a.fileName}</div>
+                  <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/55 text-white/75 backdrop-blur-sm">
+                    <Icon name="plus" size={10} />
+                  </span>
                 </button>
               ))}
             </div>
@@ -174,38 +182,44 @@ export function EffectsPanel({
           )
         ) : items.length ? (
           group?.key === 'motion' ? (
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-x-2.5 gap-y-3.5">
               {items.map((it) => {
+                const on = activeIds?.includes(it.name)
                 return (
                   <button
                     key={it.id}
                     onClick={() => group && onPickEffect(it, group)}
-                    className={`group relative overflow-hidden rounded-xl text-left transition-colors ${
-                      activeIds?.includes(it.name) ? 'ring-2 ring-[#13d5ff]' : 'hover:ring-1 hover:ring-white/25'
-                    }`}
+                    title={it.prompt}
+                    className="group block w-full text-left"
                   >
-                    <div className="aspect-video w-full bg-black/50">
-                      <MotionThumb id={it.id} colors={it.colors} texture={it.texture} />
+                    <div
+                      className={`relative aspect-[16/9] w-full overflow-hidden rounded-lg bg-white/[0.05] ring-1 transition-colors ${
+                        on ? 'ring-[#13d5ff]' : 'ring-white/[0.08] group-hover:ring-white/30'
+                      }`}
+                    >
+                      <div className="absolute inset-0 transition-transform duration-300 group-hover:scale-[1.04]">
+                        <MotionThumb id={it.id} colors={it.colors} texture={it.texture} />
+                      </div>
+                      {on && <div className="pointer-events-none absolute inset-0 bg-[#13d5ff]/10" />}
                     </div>
-                    <span className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-white/70">
-                      <Icon name={activeIds?.includes(it.name) ? 'check' : 'plus'} size={11} />
-                    </span>
-                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-2 pb-1.5 pt-4">
-                      <div className="truncate text-[12px] font-medium text-white drop-shadow">{it.name}</div>
-                      <div className="mt-0.5 line-clamp-2 text-[10px] leading-[1.4] text-white/55">{it.prompt}</div>
+                    <div
+                      className={`mt-1.5 truncate px-0.5 text-[11.5px] leading-[1.5] transition-colors ${
+                        on ? 'text-[#13d5ff]' : 'text-white/80 group-hover:text-white'
+                      }`}
+                    >
+                      {it.name}
                     </div>
                   </button>
                 )
               })}
             </div>
           ) : (
-            <div className={`grid gap-2 ${expanded ? 'grid-cols-2' : 'grid-cols-2'}`}>
+            <div className="grid grid-cols-2 gap-x-2.5 gap-y-3.5">
               {items.map((it) => (
                 <EffectCard
                   key={it.id}
                   item={it}
                   active={activeIds?.includes(it.name)}
-                  showAuthor
                   onClick={() => group && onPickEffect(it, group)}
                 />
               ))}

@@ -1,5 +1,4 @@
 import React, { useState } from 'react'
-import { Icon } from '../Icon'
 import type { EffectItem } from './effects'
 
 /** 效果缩略图：优先用生成好的实拍图，缺失时回退到渐变 + 纹理 */
@@ -13,6 +12,7 @@ export function EffectThumb({
   size?: 'sm' | 'md'
 }): JSX.Element {
   const [imgOk, setImgOk] = useState(true)
+  const [loaded, setLoaded] = useState(false)
   const [c1, c2, c3] = item.colors
   const texture = item.texture ?? 'none'
   return (
@@ -27,8 +27,12 @@ export function EffectThumb({
           src={`twyasset://fx/${item.id}.jpg`}
           alt={item.name}
           loading="lazy"
+          decoding="async"
+          onLoad={() => setLoaded(true)}
           onError={() => setImgOk(false)}
-          className="absolute inset-0 h-full w-full object-cover"
+          className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${
+            loaded ? 'opacity-100' : 'opacity-0'
+          }`}
         />
       )}
       {!imgOk && texture === 'grain' && (
@@ -78,36 +82,38 @@ export function EffectThumb({
   )
 }
 
+/**
+ * 官方库卡片：对齐 LibTV 素材广场——16:9 横图，圆角 8px，文字在图片下方（不压在图上），
+ * 没有右上角加号；选中时整卡一圈青色描边。
+ */
 export function EffectCard({
   item,
   active,
-  onClick,
-  showAuthor
+  onClick
 }: {
   item: EffectItem
   active?: boolean
   onClick: () => void
-  showAuthor?: boolean
 }): JSX.Element {
   return (
-    <button
-      onClick={onClick}
-      className={`group relative overflow-hidden rounded-xl text-left transition-colors ${
-        active ? 'ring-2 ring-[#13d5ff]' : 'hover:ring-1 hover:ring-white/25'
-      }`}
-    >
-      <EffectThumb item={item} className="aspect-square w-full" />
-      <span className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-white/70">
-        <Icon name={active ? 'check' : 'plus'} size={11} />
-      </span>
-      <div className="absolute inset-x-0 bottom-0 px-2 pb-1.5 pt-4">
-        <div className="truncate text-[12px] font-medium text-white drop-shadow">{item.name}</div>
-        {showAuthor && item.author && (
-          <div className="mt-0.5 flex items-center gap-1 text-[10px] text-white/60">
-            <span className="h-3 w-3 rounded-full bg-gradient-to-br from-[#fbbf24] to-[#f97316]" />
-            {item.author}
-          </div>
-        )}
+    <button onClick={onClick} title={item.prompt} className="group block w-full text-left">
+      <div
+        className={`relative aspect-[16/9] w-full overflow-hidden rounded-lg bg-white/[0.05] ring-1 transition-colors ${
+          active ? 'ring-[#13d5ff]' : 'ring-white/[0.08] group-hover:ring-white/30'
+        }`}
+      >
+        <EffectThumb
+          item={item}
+          className="h-full w-full rounded-lg transition-transform duration-300 group-hover:scale-[1.04]"
+        />
+        {active && <div className="pointer-events-none absolute inset-0 rounded-lg bg-[#13d5ff]/10" />}
+      </div>
+      <div
+        className={`mt-1.5 truncate px-0.5 text-[11.5px] leading-[1.5] transition-colors ${
+          active ? 'text-[#13d5ff]' : 'text-white/80 group-hover:text-white'
+        }`}
+      >
+        {item.name}
       </div>
     </button>
   )
