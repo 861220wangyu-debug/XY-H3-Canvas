@@ -4,7 +4,8 @@ import https from 'node:https'
 import http from 'node:http'
 import crypto from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
-import { proxyAgentFor } from '../net/proxy'
+import { dohAgentFor, proxyAgentFor } from '../net/proxy'
+import { requestJson } from '../http'
 import { patchTelaCodePage } from './launcher'
 import type { EngineCheckResult, EngineProgress, EngineUpdateResult } from '@shared/tela'
 
@@ -63,33 +64,9 @@ function cmpVer(a: string, b: string): number {
 }
 
 function httpGetJson(url: string, timeoutMs = 20_000): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    void (async () => {
-      const agent = await proxyAgentFor(url)
-      const req = https.get(
-        url,
-        { agent: agent ?? undefined, headers: { 'User-Agent': 'TWY-Canvas', Accept: 'application/vnd.github+json' }, timeout: timeoutMs },
-        (res) => {
-          const chunks: Buffer[] = []
-          res.on('data', (c: Buffer) => chunks.push(c))
-          res.on('end', () => {
-            const body = Buffer.concat(chunks).toString('utf8')
-            if (!res.statusCode || res.statusCode >= 400) {
-              reject(new Error(`GitHub API HTTP ${res.statusCode}：${body.slice(0, 200)}`))
-              return
-            }
-            try {
-              resolve(JSON.parse(body) as Record<string, unknown>)
-            } catch {
-              reject(new Error('GitHub API 返回的不是 JSON'))
-            }
-          })
-          res.on('error', reject)
-        }
-      )
-      req.on('timeout', () => req.destroy(new Error('连接 GitHub 超时（可能需要代理）')))
-      req.on('error', reject)
-    })()
+  return requestJson<Record<string, unknown>>(url, {
+    headers: { Accept: 'application/vnd.github+json' },
+    timeoutMs
   })
 }
 
@@ -97,7 +74,8 @@ function downloadFile(url: string, dest: string, onProgress: (received: number, 
   return new Promise((resolve, reject) => {
     let hops = 0
     const go = async (u: string): Promise<void> => {
-      const agent = await proxyAgentFor(u)
+      // 有代理走代理；无代理时优先用 DoH 解析出的真实 IP 直连（系统 DNS 常被污染）
+      const agent = (await proxyAgentFor(u)) ?? (await dohAgentFor(u))
       const req = https.get(
         u,
         { agent: agent ?? undefined, headers: { 'User-Agent': 'TWY-Canvas' }, timeout: 60_000 },

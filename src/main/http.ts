@@ -1,6 +1,6 @@
 import http from 'node:http'
 import https from 'node:https'
-import { explainNetError, proxyAgentFor } from './net/proxy'
+import { dohAgentFor, explainNetError, isLoopbackHost, proxyAgentFor } from './net/proxy'
 
 export interface HttpResponse {
   status: number
@@ -42,33 +42,79 @@ export async function request(
   // 走系统代理（有代理才建隧道，没有就是普通直连）
   const tunnelAgent = isHttps ? await proxyAgentFor(url) : null
 
-  return new Promise<HttpResponse>((resolve, reject) => {
-    const req = lib.request(
-      {
-        protocol: u.protocol,
-        hostname: u.hostname,
-        port: u.port || (isHttps ? 443 : 80),
-        path: u.pathname + u.search,
-        method: options.method ?? 'GET',
-        headers,
-        agent: tunnelAgent ?? (isHttps ? agentKeepAlive.https : agentKeepAlive.http)
-      },
-      (res) => {
-        const chunks: Buffer[] = []
-        res.on('data', (c: Buffer) => chunks.push(c))
-        res.on('end', () =>
-          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) })
-        )
-        res.on('error', reject)
-      }
-    )
-    req.setTimeout(timeout, () => {
-      req.destroy(new Error(`请求超时 (${timeout}ms): ${url}`))
+  /** 直连失败（DNS 被污染 / 黑洞 IP）时的第二跳：用 DoH 拿真实 IP，IP 直连 + SNI */
+  const directOnly = isHttps && !tunnelAgent && !isLoopbackHost(u.hostname)
+  const needsDohRetry = (e: unknown): boolean => {
+    if (!directOnly) return false
+    const code = (e as NodeJS.ErrnoException)?.code
+    if (code === 'ENOTFOUND' || code === 'ETIMEDOUT' || code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EAI_AGAIN') {
+      return true
+    }
+    return /请求超时|timeout|socket hang up/i.test(String((e as Error)?.message ?? ''))
+  }
+
+  const attempt = (agent: http.Agent | https.Agent | undefined, limit: number): Promise<HttpResponse> =>
+    new Promise<HttpResponse>((resolve, reject) => {
+      const req = lib.request(
+        {
+          protocol: u.protocol,
+          hostname: u.hostname,
+          port: u.port || (isHttps ? 443 : 80),
+          path: u.pathname + u.search,
+          method: options.method ?? 'GET',
+          headers,
+          agent
+        },
+        (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (c: Buffer) => chunks.push(c))
+          res.on('end', () =>
+            resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) })
+          )
+          res.on('error', reject)
+        }
+      )
+      req.setTimeout(limit, () => {
+        req.destroy(new Error(`请求超时 (${limit}ms): ${url}`))
+      })
+      req.on('error', (e) => reject(e))
+      if (body) req.write(body)
+      req.end()
     })
-    req.on('error', (e) => reject(explainNetError(e, url)))
-    if (body) req.write(body)
-    req.end()
-  })
+
+  // 无代理的直连首跳：DNS 被污染时黑洞 IP 会一直吊着，先给 8s，失败立刻转 DoH
+  const firstHop = directOnly ? Math.min(timeout, 8000) : timeout
+
+  // GitHub 系域名在国内常年被 DNS 污染：getaddrinfo 会卡到 socket 超时都不触发，
+  // 所以这类域名不等失败，直接用 DoH 解析出的真实 IP + SNI 连。
+  if (directOnly && /(^|\.)(github\.com|githubusercontent\.com|githubassets\.com|ghcr\.io)$/i.test(u.hostname)) {
+    const doh = await dohAgentFor(url)
+    if (doh) {
+      try {
+        return await attempt(doh, timeout)
+      } catch (e) {
+        console.log(`[http] doh-direct fail ${url} ${(e as Error)?.message?.slice(0, 100)}`)
+      }
+    }
+  }
+
+  try {
+    return await attempt(tunnelAgent ?? (isHttps ? agentKeepAlive.https : agentKeepAlive.http), firstHop)
+  } catch (e) {
+    console.log(`[http] fail ${url} code=${(e as NodeJS.ErrnoException)?.code ?? '-'} msg=${(e as Error)?.message?.slice(0, 120)}`)
+    if (needsDohRetry(e)) {
+      const doh = await dohAgentFor(url)
+      console.log(`[http] doh retry ${url} -> ${doh ? 'ok' : 'no-ip'}`)
+      if (doh) {
+        try {
+          return await attempt(doh, timeout)
+        } catch (e2) {
+          throw explainNetError(e2, url)
+        }
+      }
+    }
+    throw explainNetError(e, url)
+  }
 }
 
 export async function requestJson<T>(

@@ -567,7 +567,27 @@ function registerIpc(): void {
         error: '找不到 Tela 运行时目录（tela\\run_tela.py）'
       }
     }
-    return checkEngine(root)
+    return await Promise.race([
+      checkEngine(root),
+      new Promise((resolve) =>
+        setTimeout(
+          () =>
+            resolve({
+              ok: false,
+              current: '',
+              latest: '',
+              updateAvailable: false,
+              assetName: '',
+              assetUrl: '',
+              assetSize: 0,
+              sha256: '',
+              binDir: '',
+              error: '检查超时（30s）：GitHub 没响应。已尝试 DoH 直连，仍失败请检查本机网络。'
+            }),
+          30_000
+        )
+      )
+    ])
   })
   ipcMain.handle(IPC.telaEngineUpdate, async () => {
     const root = telaLauncher.resolveRoot()
