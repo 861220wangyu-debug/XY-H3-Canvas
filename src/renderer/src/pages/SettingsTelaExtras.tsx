@@ -117,6 +117,16 @@ export function ModelsTab(): JSX.Element {
     }
   }
 
+  /** 中止 Tela 侧当前任务（全局取消，不带 task_id） */
+  const cancelTask = async (): Promise<void> => {
+    const r = await window.api.tela
+      .taskCancel()
+      .catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }))
+    toast(r.ok ? '已中止当前任务' : `取消失败：${r.message ?? '未知原因'}`, r.ok ? 'ok' : 'error')
+    void window.api.tela.downloadProgress().then(setDl).catch(() => undefined)
+    void window.api.tela.task().then(setTask).catch(() => undefined)
+  }
+
   const bundle = async (): Promise<void> => {
     try {
       const r = (await window.api.tela.downloadBundle({
@@ -278,13 +288,30 @@ export function ModelsTab(): JSX.Element {
                     {fmtEta(dl.etaSec)}
                   </span>
                 </div>
-                <div className="mt-1 flex items-center justify-between text-[10.5px] text-white/35">
-                  <span className={dl.stalled ? 'text-rose-300' : ''}>{dl.message || '正在下载'}</span>
-                  <span>下载期间引擎被占用，生成任务会排队</span>
+                <div className="mt-1 flex items-center justify-between gap-3 text-[10.5px] text-white/35">
+                  <span className={`min-w-0 flex-1 truncate ${dl.stalled ? 'text-rose-300' : ''}`}>
+                    {dl.message || '正在下载'}
+                  </span>
+                  <button
+                    className="shrink-0 text-rose-300 hover:text-rose-200"
+                    title="会中止 Tela 当前整个任务（下载期间生成任务本来就在排队）"
+                    onClick={() => void cancelTask()}
+                  >
+                    取消下载
+                  </button>
                 </div>
               </>
             ) : (
-              <div className="mt-1 text-[10.5px] text-white/45">{task.progress_text || '正在准备…'}</div>
+              <div className="mt-1 flex items-center justify-between gap-3 text-[10.5px] text-white/45">
+                <span className="min-w-0 flex-1 truncate">{task.progress_text || '正在准备…'}</span>
+                <button
+                  className="shrink-0 text-rose-300 hover:text-rose-200"
+                  title="Tela 只提供全局取消，会中止当前这个任务"
+                  onClick={() => void cancelTask()}
+                >
+                  中止任务
+                </button>
+              </div>
             )}
 
             {task.last_error ? (

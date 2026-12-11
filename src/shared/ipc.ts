@@ -50,6 +50,8 @@ export const IPC = {
   telaFastDownloadState: 'tela:fastDownloadState',
   telaFastDownloadCancel: 'tela:fastDownloadCancel',
   telaTask: 'tela:task',
+  /** 取消当前正在跑的任务（Tela 的 /api/task/cancel 是全局取消，不带 task_id） */
+  telaTaskCancel: 'tela:taskCancel',
   /** 队列控制：暂停 / 排序 / 清空 */
   telaQueuePause: 'tela:queuePause',
   telaQueueReorder: 'tela:queueReorder',

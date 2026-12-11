@@ -208,6 +208,24 @@ export class TelaClient {
     return { ok: false, reason: '任务已不在队列中（可能已完成或已从队列移除）' }
   }
 
+  /**
+   * 中止当前正在跑的任务（下载 / 渲染）。
+   * Tela 的 /api/task/cancel 不带 task_id，是全局取消——只在用户明确点「取消」时调。
+   */
+  async cancelCurrentTask(): Promise<{ ok: boolean; message?: string }> {
+    try {
+      const res = await requestJson<{ ok: boolean; message?: string }>(this.u('/api/task/cancel'), {
+        method: 'POST',
+        headers: JSON_HEADER,
+        body: '{}',
+        timeoutMs: 20_000
+      })
+      return { ok: res.ok !== false, message: res.message }
+    } catch (e) {
+      return { ok: false, message: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
   /** 参考素材上传：返回 /outputs/uploads 下的绝对路径 */
   async upload(filePath: string): Promise<TelaUploadResponse> {
     const buf = await fs.promises.readFile(filePath)

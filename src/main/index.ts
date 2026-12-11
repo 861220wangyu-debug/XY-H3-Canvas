@@ -374,6 +374,7 @@ function registerIpc(): void {
   )
   ipcMain.handle(IPC.telaTask, async () => telaClient.taskState())
   ipcMain.handle(IPC.telaDownloadProgress, async () => telaClient.downloadProgress())
+  ipcMain.handle(IPC.telaTaskCancel, async () => telaClient.cancelCurrentTask())
   // 极速下载：aria2c 多线程，不走 Tela 队列（单连接实测只有 0.85 MB/s）
   ipcMain.handle(IPC.telaFastDownload, async (_e, args: { ids: string[]; modelsDir?: string }) => {
     const aria = resolveAria2(app.getAppPath())

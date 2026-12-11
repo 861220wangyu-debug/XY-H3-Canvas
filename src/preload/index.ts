@@ -98,6 +98,8 @@ const api = {
     fastDownloadState: (): Promise<import('@shared/tela').TelaFastDownloadState> =>
       ipcRenderer.invoke(IPC.telaFastDownloadState),
     fastDownloadCancel: (): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.telaFastDownloadCancel),
+    /** 中止当前正在跑的任务（Tela 全局取消，不带 task_id） */
+    taskCancel: (): Promise<{ ok: boolean; message?: string }> => ipcRenderer.invoke(IPC.telaTaskCancel),
     /** 队列控制：暂停 / 调序 / 清空 */
     queuePause: (paused: boolean): Promise<{ ok: boolean; paused: boolean; queue: TelaQueueSnapshot }> =>
       ipcRenderer.invoke(IPC.telaQueuePause, paused),
