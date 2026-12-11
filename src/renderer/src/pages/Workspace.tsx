@@ -11,6 +11,7 @@ import { NodePanel } from '../components/canvas/NodePanel'
 import { ShortcutsPanel } from '../components/canvas/ShortcutsPanel'
 import { EffectsPanel } from '../components/canvas/EffectsPanel'
 import { QueueDrawer } from '../components/canvas/QueueDrawer'
+import { CanvasMiniMap } from '../components/canvas/CanvasMiniMap'
 import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
@@ -137,6 +138,8 @@ export default function Workspace({
   const [editTextId, setEditTextId] = useState<string | null>(null)
   /** 画布左下角日志面板展开态 */
   const [logsOpen, setLogsOpen] = useState(false)
+  /** 画布左下角画布地图（缩略导航）展开态 */
+  const [mapOpen, setMapOpen] = useState(false)
   /** Tela 队列抽屉 */
   const [queueOpen, setQueueOpen] = useState(false)
   /** 节点全屏查看（生成结果放大看原始画幅） */
@@ -2150,18 +2153,61 @@ export default function Workspace({
           </button>
           <span className="mono text-[12px] text-white/50">{Math.round(view.k * 100)}%</span>
 
+          {/* 画布地图：左下角按钮 + 上滑缩略导航 */}
+          <button
+            data-panel="map-toggle"
+            onClick={() => {
+              setMapOpen((v) => !v)
+              setLogsOpen(false)
+            }}
+            title="画布地图"
+            className={`ml-2 flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+              mapOpen ? 'bg-[#13d5ff]/15 text-[#13d5ff]' : 'text-white/50 hover:bg-white/8'
+            }`}
+          >
+            <Icon name="compass" size={14} />
+          </button>
+
           {/* 日志：左下角按钮 + 上滑展开面板（270ms ease-out） */}
           <button
             data-panel="logs-toggle"
-            onClick={() => setLogsOpen((v) => !v)}
+            onClick={() => {
+              setLogsOpen((v) => !v)
+              setMapOpen(false)
+            }}
             title="生成日志"
-            className={`relative ml-2 flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+            className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
               logsOpen ? 'bg-[#13d5ff]/15 text-[#13d5ff]' : 'text-white/50 hover:bg-white/8'
             }`}
           >
             <Icon name="clock" size={14} />
           </button>
         </div>
+
+        {/* 画布地图面板：锚在左下角工具条上方 */}
+        {mapOpen && (
+          <div className="absolute bottom-14 left-2 z-30">
+            <CanvasMiniMap
+              open={mapOpen}
+              nodes={nodes}
+              view={view}
+              selectedId={selected}
+              areaW={areaRef.current?.clientWidth ?? 1200}
+              areaH={areaRef.current?.clientHeight ?? 800}
+              onJump={(wx, wy) => {
+                const el = areaRef.current
+                const cw = el?.clientWidth ?? 1200
+                const ch = el?.clientHeight ?? 800
+                const k = stateRef.current.view.k
+                const next = { x: cw / 2 - wx * k, y: ch / 2 - wy * k, k }
+                setView(next)
+                stateRef.current = { ...stateRef.current, view: next }
+                persist(nodes, edges, next)
+              }}
+              onClose={() => setMapOpen(false)}
+            />
+          </div>
+        )}
 
         {/* 日志抽屉：锚在左下角工具条上方，展开动画 */}
         <div
