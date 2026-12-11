@@ -1,13 +1,13 @@
 import React, { useState, useMemo, useRef } from 'react'
 import { KIND_META, type CanvasNodeData } from './CanvasNode'
 
-/** 缩略图绘制区尺寸（外框 140×92 + 6px 内边距，对齐 LibTV 小地图比例） */
-const MAP_W = 140
-const MAP_H = 92
+/** 缩略图绘制区尺寸（外框 148×111 含 6px 内边距，对齐 LibTV 小地图） */
+const MAP_W = 136
+const MAP_H = 99
 const TITLE_H = 24
 
 /** LibTV 小地图：节点统一灰块，只有选中的节点高亮 */
-const NODE_FILL = '#5c5c5c'
+const NODE_FILL = '#4a4a4a'
 const NODE_FILL_ACTIVE = '#13d5ff'
 
 /** 节点在世界坐标里的整体高度（含标题栏），与 Workspace 的 nodeWorldH 保持一致 */
@@ -43,7 +43,11 @@ export function CanvasMiniMap({
   const dragging = useRef(false)
   const [hover, setHover] = useState(false)
 
-  /** 世界包围盒：只按节点范围算（不随 view 变），拖动地图时比例稳定不抖 */
+  /**
+   * 世界包围盒 = 所有节点范围 ∪ 当前视口，再留 8% 呼吸边。
+   * LibTV 的行为就是这样自适应的：视口拖到空白处时整体缩得更小、
+   * 节点块被缩到几乎看不见，视口框则随平移在面板里移动。
+   */
   const bounds = useMemo(() => {
     let minX = Infinity
     let minY = Infinity
@@ -55,18 +59,31 @@ export function CanvasMiniMap({
       maxX = Math.max(maxX, n.x + n.w)
       maxY = Math.max(maxY, n.y + nodeH(n))
     }
-    if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
-      return { x: 0, y: 0, w: 1200, h: 800 }
+    const k = Math.max(view.k, 0.01)
+    const vx = -view.x / k
+    const vy = -view.y / k
+    const vw = areaW / k
+    const vh = areaH / k
+    if (Number.isFinite(minX) && Number.isFinite(minY)) {
+      minX = Math.min(minX, vx)
+      minY = Math.min(minY, vy)
+      maxX = Math.max(maxX, vx + vw)
+      maxY = Math.max(maxY, vy + vh)
+    } else {
+      minX = vx
+      minY = vy
+      maxX = vx + vw
+      maxY = vy + vh
     }
-    const padX = Math.max((maxX - minX) * 0.1, 200)
-    const padY = Math.max((maxY - minY) * 0.1, 150)
+    const padX = (maxX - minX) * 0.08
+    const padY = (maxY - minY) * 0.08
     return {
       x: minX - padX,
       y: minY - padY,
       w: Math.max(1, maxX - minX + padX * 2),
       h: Math.max(1, maxY - minY + padY * 2)
     }
-  }, [nodes])
+  }, [nodes, view, areaW, areaH])
 
   const scale = Math.min(MAP_W / bounds.w, MAP_H / bounds.h)
   const offX = (MAP_W - bounds.w * scale) / 2
@@ -75,20 +92,12 @@ export function CanvasMiniMap({
   const sy = (wy: number): number => offY + (wy - bounds.y) * scale
 
   const vk = Math.max(view.k, 0.01)
-  const rawRect = {
+  // 视口框按真实位置画，超出面板的部分交给 overflow 裁掉（LibTV 抬到空白处时框会移出面板）
+  const viewRect = {
     left: sx(-view.x / vk),
     top: sy(-view.y / vk),
     width: (areaW / vk) * scale,
     height: (areaH / vk) * scale
-  }
-  // 视口跑到节点范围外时把框夹在地图内，保证始终能看到自己在哪
-  const vw = Math.min(MAP_W, Math.max(6, rawRect.width))
-  const vh = Math.min(MAP_H, Math.max(6, rawRect.height))
-  const viewRect = {
-    left: Math.min(Math.max(0, rawRect.left), MAP_W - vw),
-    top: Math.min(Math.max(0, rawRect.top), MAP_H - vh),
-    width: vw,
-    height: vh
   }
 
   const jump = (e: React.PointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>): void => {
@@ -104,8 +113,8 @@ export function CanvasMiniMap({
     <div
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
-      className="rounded-md border bg-[#1b1b1b] p-1.5 transition-colors"
-      style={{ borderColor: hover ? 'rgba(255,255,255,0.26)' : 'rgba(255,255,255,0.13)' }}
+      className="rounded-[10px] border bg-[#1f1f1f] p-1.5 transition-colors"
+      style={{ borderColor: hover ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.12)' }}
     >
       <div
         onPointerDown={(e) => {
@@ -128,8 +137,8 @@ export function CanvasMiniMap({
         style={{ width: MAP_W, height: MAP_H }}
       >
         {nodes.map((n) => {
-          const w = Math.max(3, n.w * scale)
-          const h = Math.max(2, nodeH(n) * scale)
+          const w = Math.max(1.5, n.w * scale)
+          const h = Math.max(1.5, nodeH(n) * scale)
           const on = selectedId === n.id
           return (
             <button
@@ -139,7 +148,7 @@ export function CanvasMiniMap({
                 e.stopPropagation()
                 onJump(n.x + n.w / 2, n.y + nodeH(n) / 2)
               }}
-              className="absolute rounded-[1px] transition-colors"
+              className="absolute rounded-[1px]"
               style={{
                 left: sx(n.x),
                 top: sy(n.y),
@@ -150,20 +159,19 @@ export function CanvasMiniMap({
             />
           )
         })}
-        {/* 当前视口：LibTV 式的淡色细框，不抢节点的视觉 */}
+        {/* 当前视口：LibTV 式灰色细描边，随平移在面板内滑动 */}
         <div
-          className="pointer-events-none absolute rounded-[2px] border"
+          className="pointer-events-none absolute"
           style={{
             left: viewRect.left,
             top: viewRect.top,
             width: viewRect.width,
             height: viewRect.height,
-            borderColor: hover ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.22)',
-            background: 'rgba(255,255,255,0.03)'
+            border: `1px solid ${hover ? 'rgba(255,255,255,0.5)' : 'rgba(255,255,255,0.32)'}`
           }}
         />
         {!nodes.length && (
-          <div className="absolute inset-0 flex items-center justify-center text-[10px] text-white/25">
+          <div className="absolute inset-0 flex items-center justify-center text-[10px] text-white/20">
             空画布
           </div>
         )}
