@@ -1,6 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult } from '@shared/ipc'
-import type { DirectorImageEvent, DirectorOpenArgs, DirectorVideoEvent } from '@shared/ipc'
 import type {
   Asset,
   AppConfig,
@@ -134,28 +133,6 @@ const api = {
       const handler = (_: unknown, e: TelaEvent): void => cb(e)
       ipcRenderer.on(IPC.telaEvent, handler)
       return () => ipcRenderer.removeListener(IPC.telaEvent, handler)
-    }
-  },
-  /** 3D 导演台（独立窗口；导演台窗口里暴露的是同一套 director 命名） */
-  director: {
-    isElectron: true,
-    open: (args: DirectorOpenArgs): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.directorOpen, args),
-    queryState: (): Promise<{ nodeId: string | null }> => ipcRenderer.invoke(IPC.directorQueryState),
-    closeByMain: (): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.directorCloseByMain),
-    onState: (cb: (e: { nodeId: string | null }) => void): (() => void) => {
-      const handler = (_: unknown, e: { nodeId: string | null }): void => cb(e)
-      ipcRenderer.on(IPC.directorState, handler)
-      return () => ipcRenderer.removeListener(IPC.directorState, handler)
-    },
-    onImage: (cb: (e: DirectorImageEvent) => void): (() => void) => {
-      const handler = (_: unknown, e: DirectorImageEvent): void => cb(e)
-      ipcRenderer.on(IPC.directorImageExported, handler)
-      return () => ipcRenderer.removeListener(IPC.directorImageExported, handler)
-    },
-    onVideo: (cb: (e: DirectorVideoEvent) => void): (() => void) => {
-      const handler = (_: unknown, e: DirectorVideoEvent): void => cb(e)
-      ipcRenderer.on(IPC.directorVideoExported, handler)
-      return () => ipcRenderer.removeListener(IPC.directorVideoExported, handler)
     }
   },
   project: {

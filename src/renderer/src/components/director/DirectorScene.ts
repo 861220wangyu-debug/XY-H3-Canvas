@@ -49,6 +49,8 @@ export interface DirectorState {
   objects: DirectorObject[]
   activeCameraId: string
   fov: number
+  /** 环境光照：ambient 半球光 / key 主光 / shadow 阴影浓度（0–1，0 = 关阴影） */
+  lighting?: { ambient: number; key: number; shadow: number }
   /** AI 编排的分镜表（可空） */
   shots?: DirectorShot[]
 }
@@ -113,6 +115,8 @@ export class DirectorScene {
   helpers: THREE.Object3D[] = []
   private grid: THREE.Object3D | null = null
   private floor: THREE.Object3D | null = null
+  private hemi!: THREE.HemisphereLight
+  private keyLight!: THREE.DirectionalLight
   state: DirectorState
   onChange: (s: DirectorState) => void
   private raf = 0
@@ -152,6 +156,7 @@ export class DirectorScene {
     // 灯光
     const hemi = new THREE.HemisphereLight('#cfe6ff', '#0a1018', 1.1)
     this.scene.add(hemi)
+    this.hemi = hemi
     const key = new THREE.DirectionalLight('#ffffff', 1.5)
     key.position.set(4, 8, 6)
     key.castShadow = true
@@ -161,6 +166,7 @@ export class DirectorScene {
     key.shadow.camera.top = 8
     key.shadow.camera.bottom = -8
     this.scene.add(key)
+    this.keyLight = key
     const rim = new THREE.DirectionalLight('#5fa8ff', 0.6)
     rim.position.set(-5, 3, -6)
     this.scene.add(rim)
@@ -191,6 +197,7 @@ export class DirectorScene {
     })
 
     this.build()
+    this.setLighting(this.state.lighting ?? { ambient: 1.1, key: 1.5, shadow: 0.6 })
     this.resize()
     this.tick()
   }
@@ -586,6 +593,18 @@ export class DirectorScene {
     for (const id of this.cameras.keys()) {
       this.refreshCamera(id)
       this.updateFrustum(id, fov)
+    }
+  }
+
+  /** 环境光照：ambient 半球光强度、key 主光强度、shadow 阴影浓度（0 = 关阴影） */
+  setLighting(l: { ambient: number; key: number; shadow: number }): void {
+    this.state.lighting = { ...l }
+    if (this.hemi) this.hemi.intensity = l.ambient
+    if (this.keyLight) {
+      this.keyLight.intensity = l.key
+      const sh = this.keyLight.shadow as unknown as { intensity?: number }
+      if ('intensity' in sh) sh.intensity = l.shadow
+      this.keyLight.castShadow = l.shadow > 0.02
     }
   }
 

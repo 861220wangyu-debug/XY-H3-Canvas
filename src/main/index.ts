@@ -29,7 +29,6 @@ import { chatStream, generateImages, listModels, type StreamHandle } from './llm
 import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
 import { checkAppUpdate, installAppUpdate } from './appUpdate'
-import { createDirectorDeskHost } from './directorDesk'
 
 app.setName('H3-Canvas')
 // 旧版把 userData 放在 %APPDATA%\TWY画布 下（中文目录，顺带让引擎读不了素材路径）。
@@ -60,7 +59,6 @@ let comfyClient: ComfyClient
 let telaClient: TelaClient
 let telaService: TelaService
 let telaLauncher: TelaLauncher
-let directorDesk: ReturnType<typeof createDirectorDeskHost>
 const streams = new Map<string, StreamHandle>()
 
 function emitComfy(e: ComfyEvent): void {
@@ -681,12 +679,6 @@ app.whenReady().then(() => {
     pollMs: store.all().tela.pollMs,
     timeoutMs: store.all().tela.timeoutMs
   }))
-  // 3D 导演台独立窗口宿主（移植自术术画布，存储落到 TWY 项目目录）
-  directorDesk = createDirectorDeskHost({
-    getRepo: () => repo,
-    getMainWindow: () => win
-  })
-
   // 启动对账：应用意外退出后，把 repo 残留的 queued/running 任务和后端真实状态对齐。
   // 延迟 3.5s：给后端拉起/探活留时间；失败静默（下次启动再对账）。
   setTimeout(() => {
@@ -720,7 +712,6 @@ app.whenReady().then(() => {
   })
 
   registerIpc()
-  directorDesk.registerIpc()
   createWindow()
 
   app.on('activate', () => {

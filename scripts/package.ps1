@@ -26,12 +26,6 @@ if (Test-Path (Join-Path $root 'resources\motions')) {
   Copy-Item (Join-Path $root 'resources\motions') (Join-Path $stage 'resources\motions') -Recurse -Force
   Write-Host '  · resources/motions'
 }
-# 3D 导演台本体（术术画布原版 bundle）：独立窗口用 loadFile 读取，必须在 asar 内
-if (Test-Path (Join-Path $root 'resources\director-desk')) {
-  Copy-Item (Join-Path $root 'resources\director-desk') (Join-Path $stage 'resources\director-desk') -Recurse -Force
-  Write-Host '  · resources/director-desk'
-}
-
 Write-Host '[3/8] 打包 app.asar'
 if (-not (Test-Path $dist)) { New-Item -ItemType Directory -Force -Path $dist | Out-Null }
 & $py (Join-Path $root 'scripts\asar_pack.py') $stage (Join-Path $dist 'resources\app.asar')

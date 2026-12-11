@@ -15,6 +15,31 @@ const TOOLS: Array<{ id: 'translate' | 'rotate' | 'scale'; icon: string; label: 
 
 const AXIS_INDEX: Record<'x' | 'y' | 'z', number> = { x: 0, y: 1, z: 2 }
 
+/** 道具库预设：shape 必须对应 DirectorScene.build 的几何分支，scale 单位是米 */
+type PropPreset = { group: string; label: string; shape: string; color: string; scale: [number, number, number] }
+
+const PROP_PRESETS: PropPreset[] = [
+  { group: '家具', label: '桌子', shape: 'box', color: '#8a6a4a', scale: [1.4, 0.74, 0.8] },
+  { group: '家具', label: '椅子', shape: 'box', color: '#7b5c3e', scale: [0.5, 0.9, 0.5] },
+  { group: '家具', label: '沙发', shape: 'box', color: '#5c6b7a', scale: [2, 0.8, 0.9] },
+  { group: '家具', label: '床', shape: 'box', color: '#6f7b86', scale: [2, 0.52, 1.5] },
+  { group: '家具', label: '柜子', shape: 'box', color: '#7a6a55', scale: [1.2, 1.8, 0.5] },
+  { group: '家具', label: '书架', shape: 'box', color: '#6b5540', scale: [1, 2, 0.35] },
+  { group: '家具', label: '课桌', shape: 'box', color: '#8d7048', scale: [1.2, 0.75, 0.55] },
+  { group: '家具', label: '黑板', shape: 'box', color: '#2b3a34', scale: [2.2, 1.2, 0.06] },
+  { group: '建筑', label: '墙', shape: 'wall', color: '#c9c6bd', scale: [2, 2, 1] },
+  { group: '建筑', label: '地板', shape: 'floor', color: '#9d9a92', scale: [4, 1, 4] },
+  { group: '建筑', label: '门', shape: 'box', color: '#7d6247', scale: [0.9, 2, 0.06] },
+  { group: '建筑', label: '窗', shape: 'box', color: '#9fd6e8', scale: [1.2, 1, 0.06] },
+  { group: '建筑', label: '柱子', shape: 'cylinder', color: '#c2beb4', scale: [0.4, 2.6, 0.4] },
+  { group: '几何', label: '方块', shape: 'box', color: '#8899aa', scale: [1, 1, 1] },
+  { group: '几何', label: '圆柱', shape: 'cylinder', color: '#8899aa', scale: [0.8, 1.2, 0.8] },
+  { group: '几何', label: '球', shape: 'sphere', color: '#8899aa', scale: [0.9, 0.9, 0.9] },
+  { group: '几何', label: '圆锥', shape: 'cone', color: '#8899aa', scale: [0.9, 1.4, 0.9] },
+  { group: '几何', label: '圆环', shape: 'torus', color: '#8899aa', scale: [1, 1, 1] },
+  { group: '几何', label: '薄板', shape: 'plane', color: '#8899aa', scale: [1.4, 1.4, 1] }
+]
+
 const PLAN_SYSTEM = `你是三维场景搭建 + 分镜助手。只输出一个 JSON 对象，不要解释、不要代码块。
 
 坐标约定（必须严格遵守）：
@@ -683,6 +708,8 @@ export function DirectorStage({
   const [shotsOpen, setShotsOpen] = useState(true)
   const [importText, setImportText] = useState('')
   const [importOpen, setImportOpen] = useState(false)
+  /** 道具库面板 */
+  const [libOpen, setLibOpen] = useState(false)
 
   const selected = state.objects.find((o) => o.id === selectedId)
   const cameras = useMemo(() => state.objects.filter((o) => o.type === 'camera'), [state.objects])
@@ -767,6 +794,64 @@ export function DirectorStage({
     const thumb = scene ? scene.snapshot() : ''
     onSave(state, thumb)
     onClose()
+  }
+
+  /** 往场景里塞一个道具：落在取景方向前方，自动落地并与已有物体避让 */
+  const addProp = (p: PropPreset): void => {
+    const scene = sceneRef.current
+    const cam = state.objects.find((o) => o.type === 'camera' && o.id === state.activeCameraId)
+    const id = `prop-${Date.now().toString(36)}`
+    const obj: DirectorObject = {
+      id,
+      type: 'prop',
+      name: p.label,
+      color: p.color,
+      // 机位前方 2.5m 处；y 先给一半高度，settleScene 会按实际包围盒贴地
+      position: cam ? [cam.position[0] + 0.6, p.scale[1] / 2, cam.position[2] - 2.5] : [0, p.scale[1] / 2, 0],
+      rotation: [0, 0, 0],
+      scale: p.scale,
+      shushuShape: p.shape
+    }
+    const next: DirectorState = { ...state, objects: [...state.objects, obj] }
+    settleScene(next.objects)
+    setState(next)
+    scene?.replaceScene(next)
+    setSelectedId(id)
+    toast(`已添加${p.label}`, 'ok')
+  }
+
+  /** 删除任意对象（机位走 removeCamera，其余走 removeObject） */
+  const deleteObject = (o: DirectorObject): void => {
+    const scene = sceneRef.current
+    const rest = state.objects.filter((x) => x.id !== o.id)
+    if (o.type === 'camera') {
+      scene?.removeCamera(o.id)
+      const nextCam = rest.find((x) => x.type === 'camera')
+      const next: DirectorState = { ...state, objects: rest, activeCameraId: nextCam?.id ?? '' }
+      setState(next)
+      scene?.replaceScene(next)
+    } else {
+      scene?.removeObject(o.id)
+      const next: DirectorState = { ...state, objects: rest }
+      setState(next)
+    }
+    if (selectedId === o.id) setSelectedId(rest.find((x) => x.type === 'character')?.id ?? rest[0]?.id ?? '')
+  }
+
+  /** 原地复制一份（沿 X 轴错开 0.35m，跟着自动避让） */
+  const duplicateObject = (o: DirectorObject): void => {
+    const id = `${o.type}-${Date.now().toString(36)}`
+    const copy: DirectorObject = {
+      ...o,
+      id,
+      name: `${o.name}副本`,
+      position: [o.position[0] + 0.35, o.position[1], o.position[2]]
+    }
+    const next: DirectorState = { ...state, objects: [...state.objects, copy] }
+    settleScene(next.objects)
+    setState(next)
+    sceneRef.current?.replaceScene(next)
+    setSelectedId(id)
   }
 
   const planWithAI = async (): Promise<void> => {
@@ -988,8 +1073,16 @@ export function DirectorStage({
             <Icon name="download" size={16} />
           </button>
           <div className="mt-auto flex flex-col items-center gap-1">
+            <button
+              onClick={() => setLibOpen((v) => !v)}
+              title="道具库"
+              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                libOpen ? 'bg-white/12 text-white' : 'text-white/40 hover:bg-white/6 hover:text-white/80'
+              }`}
+            >
+              <Icon name="folder" size={16} />
+            </button>
             {[
-              { icon: 'folder', label: '资产库' },
               { icon: 'image', label: '贴图' },
               { icon: 'wand', label: '特效' }
             ].map((t) => (
@@ -1056,24 +1149,38 @@ export function DirectorStage({
                     <span className="ml-auto text-[10px] text-[#13d5ff]">取景</span>
                   )}
                 </button>
-                {o.type === 'camera' && cameras.length > 1 && (
+                {o.type !== 'camera' && (
                   <button
-                    onClick={() => {
-                      sceneRef.current?.removeCamera(o.id)
-                      const rest = state.objects.filter((x) => x.id !== o.id)
-                      const nextCam = rest.find((x) => x.type === 'camera')
-                      setState({ ...state, objects: rest, activeCameraId: nextCam?.id ?? '' })
-                      if (selectedId === o.id) setSelectedId('char-1')
-                    }}
-                    className="ml-0.5 hidden h-6 w-6 items-center justify-center rounded text-white/30 hover:text-rose-300 group-hover/n:flex"
-                    title="删除机位"
+                    onClick={() => duplicateObject(o)}
+                    className="ml-0.5 hidden h-6 w-6 items-center justify-center rounded text-white/30 hover:text-white group-hover/n:flex"
+                    title="复制一份"
+                  >
+                    <Icon name="copy" size={11} />
+                  </button>
+                )}
+                {o.type === 'camera' && cameras.length <= 1 ? null : (
+                  <button
+                    onClick={() => deleteObject(o)}
+                    className="hidden h-6 w-6 items-center justify-center rounded text-white/30 hover:text-rose-300 group-hover/n:flex"
+                    title={o.type === 'camera' ? '删除机位' : '删除'}
                   >
                     <Icon name="trash" size={11} />
                   </button>
                 )}
               </div>
             ))}
-            <GrayRow label="道具（未接入）" hint="道具库未接入" />
+            <button
+              onClick={() => setLibOpen((v) => !v)}
+              className={`flex h-8 items-center justify-between rounded-lg px-2 text-[12px] transition-colors ${
+                libOpen ? 'bg-white/[0.1] text-white' : 'text-white/55 hover:bg-white/6 hover:text-white/85'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Icon name="layers" size={13} />
+                道具库
+              </span>
+              <Icon name={libOpen ? 'chevron' : 'plus'} size={11} />
+            </button>
           </div>
         </div>
 
@@ -1082,6 +1189,36 @@ export function DirectorStage({
           <div ref={hostRef} className="absolute inset-0" />
           {!ready && (
             <div className="absolute inset-0 flex items-center justify-center text-[12.5px] text-white/40">正在初始化 3D…</div>
+          )}
+
+          {/* 道具库：点一下落到机位前方，自动落地并避让 */}
+          {libOpen && (
+            <div className="absolute left-3 top-3 z-20 w-[272px] rounded-xl border border-white/10 bg-[#15171d]/97 p-2 shadow-2xl backdrop-blur">
+              <div className="mb-1.5 flex items-center justify-between px-1">
+                <span className="text-[11.5px] text-white/60">道具库 · 点击添加</span>
+                <button onClick={() => setLibOpen(false)} className="text-white/35 hover:text-white" title="关闭">
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+              {['家具', '建筑', '几何'].map((g) => (
+                <div key={g} className="mb-1.5">
+                  <div className="px-1 text-[10px] text-white/25">{g}</div>
+                  <div className="mt-1 grid grid-cols-3 gap-1">
+                    {PROP_PRESETS.filter((p) => p.group === g).map((p) => (
+                      <button
+                        key={p.label}
+                        onClick={() => addProp(p)}
+                        title={`${p.label} ${p.scale.map((n) => n.toFixed(2)).join(' × ')} m`}
+                        className="flex h-7 items-center justify-center rounded-md bg-white/[0.05] text-[11px] text-white/70 transition-colors hover:bg-white/12 hover:text-white"
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              <div className="px-1 pt-0.5 text-[10px] text-white/25">添加后自动落地，并沿最小推力避开已有物体</div>
+            </div>
           )}
 
           <div className="absolute inset-x-0 bottom-4 flex justify-center">
@@ -1540,8 +1677,51 @@ export function DirectorStage({
             )}
 
             <div className="mt-3 space-y-2 border-t border-white/6 pt-3">
-              <div className="text-[10.5px] text-white/25">未接入（占位）</div>
-              {['材质与贴图', '道具库', '环境光照', '动作库', '骨骼 IK'].map((t) => (
+              <div className="flex items-center justify-between">
+                <span className="text-[10.5px] text-white/40">环境光照</span>
+                <button
+                  onClick={() => {
+                    const l = { ambient: 1.1, key: 1.5, shadow: 0.6 }
+                    setState((s) => ({ ...s, lighting: l }))
+                    sceneRef.current?.setLighting(l)
+                  }}
+                  className="text-[10.5px] text-white/30 hover:text-white/70"
+                >
+                  重置
+                </button>
+              </div>
+              {(
+                [
+                  { k: 'ambient' as const, label: '环境亮度', max: 3 },
+                  { k: 'key' as const, label: '主光强度', max: 4 },
+                  { k: 'shadow' as const, label: '阴影浓度', max: 1 }
+                ]
+              ).map((it) => {
+                const l = state.lighting ?? { ambient: 1.1, key: 1.5, shadow: 0.6 }
+                return (
+                  <div key={it.k}>
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-white/40">
+                      <span>{it.label}</span>
+                      <span className="mono text-white/70">{l[it.k].toFixed(2)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={it.max}
+                      step={0.05}
+                      value={l[it.k]}
+                      onChange={(e) => {
+                        const next = { ...l, [it.k]: Number(e.target.value) }
+                        setState((s) => ({ ...s, lighting: next }))
+                        sceneRef.current?.setLighting(next)
+                      }}
+                      className="h-[3px] w-full cursor-pointer appearance-none rounded-full bg-white/15 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white"
+                    />
+                  </div>
+                )
+              })}
+              <div className="pt-1 text-[10.5px] text-white/25">未接入（占位）</div>
+              {['材质与贴图', '动作库', '骨骼 IK'].map((t) => (
                 <GrayRow key={t} label={t} />
               ))}
             </div>

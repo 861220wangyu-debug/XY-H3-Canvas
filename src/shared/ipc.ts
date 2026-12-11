@@ -82,34 +82,6 @@ export const IPC = {
   assetDelete: 'asset:delete',
   jobList: 'job:list',
 
-  // 3D 导演台（独立窗口）：宿主通道，命名与 tela:* / project:* 同一契约
-  directorOpen: 'director:open',
-  directorQueryState: 'director:queryState',
-  directorCloseByMain: 'director:closeByMain',
-  directorState: 'director:state',
-  directorImageExported: 'director:imageExported',
-  directorVideoExported: 'director:videoExported',
-
-  // 导演台 ↔ 渲染层内部通道（导演台窗口的 preload 用，带 directorHost: 前缀与内部区分）
-  directorHostProjectInfo: 'directorHost:projectInfo',
-  directorHostProjectLoad: 'directorHost:projectLoad',
-  directorHostProjectSave: 'directorHost:projectSave',
-  directorHostProjectChanged: 'directorHost:projectChanged',
-  directorHostLibrary: 'directorHost:library',
-  directorHostScenes: 'directorHost:scenes',
-  directorHostUiLoad: 'directorHost:uiLoad',
-  directorHostUiSave: 'directorHost:uiSave',
-  directorHostSaveFile: 'directorHost:saveFile',
-  directorHostExportImage: 'directorHost:exportImage',
-  directorHostExportVideo: 'directorHost:exportVideo',
-  directorHostWindow: 'directorHost:window',
-  /** 导演台 AI 请求：走主进程转发，避开 file:// 的 CORS，并支持自定义协议转换 */
-  directorHostAi: 'directorHost:ai',
-  /** 导演台 AI 接口配置（网址 / 模型 / 密钥 / 协议）持久化 */
-  directorHostAiConfig: 'directorHost:aiConfig',
-  /** 拉取该接口可用的模型列表（GET /models） */
-  directorHostAiModels: 'directorHost:aiModels',
-
   // 系统
   shellOpen: 'shell:open',
   shellShowItem: 'shell:showItem',
@@ -191,38 +163,4 @@ export interface TelaLastFrameResult {
 export interface TelaSaveMaskResult {
   ok: boolean
   path: string
-}
-
-/** 打开 3D 导演台窗口：nodeId 缺失时按「项目级导演台」打开 */
-export interface DirectorOpenArgs {
-  projectId: string
-  nodeId?: string
-  nodeNo?: number
-  nodeTitle?: string
-  parentNo?: number
-  /** 强制重新同步上级数据 */
-  refresh?: boolean
-  /** 一次性导入的场景代码（上游文本节点产出的导演台 JSON） */
-  importCode?: string
-}
-
-/** 导演台导出的图片（已落项目 assets 目录） */
-export interface DirectorImageEvent {
-  nodeId: string | null
-  projectId: string
-  assetId: string
-  filePath: string
-  name: string
-  width: number
-  height: number
-}/** 导演台导出的视频（已落项目 assets 目录） */
-export interface DirectorVideoEvent {
-  nodeId: string | null
-  projectId: string
-  assetId: string
-  filePath: string
-  name: string
-  width: number
-  height: number
-  seconds: number
 }
