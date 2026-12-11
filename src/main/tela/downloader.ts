@@ -4,7 +4,7 @@ import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
 import type { TelaFastDownloadState, TelaModelEntry } from '@shared/tela'
 
 /**
- * 模型「极速下载」：绕开 Tela 的单连接 hf_hub_download，直接用 aria2c 多线程分段。
+ * 模型「极速下载」：绕开 Tela 的单连接下载，直接用分段下载器多线程拉。
  *
  * 为什么不改 Tela：它的下载跑在引擎任务队列里（system_busy），而且 hf_hub_download
  * 是单连接，实测 0.85 MB/s，8 连接能到 5.66 MB/s 以上。深改引擎会被版本更新覆盖，
@@ -15,7 +15,7 @@ import type { TelaFastDownloadState, TelaModelEntry } from '@shared/tela'
 
 const TMP_DIR_NAME = '_canvas_dl_tmp'
 
-let aria2Path: string | null = null
+let dlPath: string | null = null
 let proc: ChildProcess | null = null
 let cancelFlag = false
 let sample = { ts: 0, bytes: 0, speed: 0 }
@@ -35,9 +35,9 @@ let state: TelaFastDownloadState = {
   message: ''
 }
 
-export function resolveAria2(appRoot: string): string | null {
+export function resolveDownloader(appRoot: string): string | null {
   const roots = [appRoot, process.cwd(), process.resourcesPath || '']
-  const cands = roots.filter(Boolean).map((r) => path.join(r, 'tools', 'aria2', 'aria2c.exe'))
+  const cands = roots.filter(Boolean).map((r) => path.join(r, 'tools', 'downloader', 'downloader.exe'))
   for (const c of cands) {
     try {
       if (fs.existsSync(c)) return c
@@ -49,8 +49,8 @@ export function resolveAria2(appRoot: string): string | null {
 }
 
 export function getFastState(appRoot?: string): TelaFastDownloadState {
-  if (!aria2Path && appRoot) aria2Path = resolveAria2(appRoot)
-  return { ...state, aria2: !!aria2Path }
+  if (!dlPath && appRoot) dlPath = resolveDownloader(appRoot)
+  return { ...state, aria2: !!dlPath }
 }
 
 export function cancelFastDownload(): void {
@@ -106,8 +106,8 @@ function sizeOk(file: string): number {
   }
 }
 
-/** 跑一次 aria2c 下单个文件，返回退出码；期间定时采样字节数算速度 */
-function runAria2(opts: {
+/** 跑一次下载器下单个文件，返回退出码；期间定时采样字节数算速度 */
+function runDownloader(opts: {
   url: string
   dir: string
   out: string
@@ -138,7 +138,7 @@ function runAria2(opts: {
       url
     ]
     if (proxy) args.splice(args.length - 1, 0, `--all-proxy=${proxy}`)
-    const p = spawn(aria2Path as string, args, { windowsHide: true, stdio: 'ignore' })
+    const p = spawn(dlPath as string, args, { windowsHide: true, stdio: 'ignore' })
     proc = p
     const target = path.join(dir, out)
 
@@ -174,7 +174,7 @@ export async function runFastDownload(
   modelsDir: string,
   aria: string
 ): Promise<void> {
-  aria2Path = aria
+  dlPath = aria
   cancelFlag = false
   sample = { ts: 0, bytes: 0, speed: 0 }
   const tmpDir = path.join(modelsDir, TMP_DIR_NAME)
@@ -228,7 +228,7 @@ export async function runFastDownload(
       continue
     }
 
-    const code = await runAria2({
+    const code = await runDownloader({
       url: officialUrl(it.hf_repo, it.hf_path),
       dir: tmpDir,
       out: it.filename,
@@ -239,7 +239,7 @@ export async function runFastDownload(
     if (cancelFlag) break
 
     let got = sizeOk(path.join(tmpDir, it.filename))
-    // aria2 退出码 0 = 所有分片都下完了，这才是权威；
+    // 退出码 0 = 所有分片都下完了，这才是权威；
     // size_gb 只是粗估，只能做"别明显不全"的下限校验。
     let complete = code === 0 && (targetBytes === 0 || got >= targetBytes * 0.9)
 
@@ -253,7 +253,7 @@ export async function runFastDownload(
         // ignore
       }
       sample = { ts: Date.now(), bytes: 0, speed: 0 }
-      const code2 = await runAria2({
+      const code2 = await runDownloader({
         url: hfUrl(it.hf_repo, it.hf_path),
         dir: tmpDir,
         out: it.filename,
@@ -270,7 +270,7 @@ export async function runFastDownload(
         ...state,
         status: 'failed',
         active: false,
-        message: `下载失败：${it.name}（已下 ${(got / 1024 ** 3).toFixed(2)} GB / ${(targetBytes / 1024 ** 3).toFixed(2)} GB，可直接重试，aria2 会续传）`
+        message: `下载失败：${it.name}（已下 ${(got / 1024 ** 3).toFixed(2)} GB / ${(targetBytes / 1024 ** 3).toFixed(2)} GB，可直接重试，会断点续传）`
       }
       return
     }

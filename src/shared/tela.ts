@@ -371,12 +371,12 @@ export interface TelaDownloadProgress {
 }
 
 /**
- * 画布自建的极速下载通道（aria2c 多线程）。
+ * 画布自建的极速下载通道（多线程分段）。
  * 与 Tela 队列无关，直接落到 <models_dir>/<category>/<filename>。
  */
 export interface TelaFastDownloadState {
   active: boolean
-  /** 本机是否找得到 aria2c */
+  /** 本机是否找得到下载器 */
   aria2: boolean
   status: 'idle' | 'running' | 'done' | 'failed'
   index: number

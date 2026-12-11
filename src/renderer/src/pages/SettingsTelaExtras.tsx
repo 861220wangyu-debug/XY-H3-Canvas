@@ -110,7 +110,7 @@ export function ModelsTab(): JSX.Element {
     if (!selected.size) return toast('先勾选要下载的模型', 'warn')
     try {
       const r = await window.api.tela.fastDownload({ ids: [...selected], modelsDir: scan?.models_dir })
-      toast(`极速下载已启动：${r.total} 项（aria2 16 线程，不走 Tela 队列）`, 'ok')
+      toast(`极速下载已启动：${r.total} 项（16 线程分段，不走 Tela 队列）`, 'ok')
       setSelected(new Set())
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
@@ -146,7 +146,7 @@ export function ModelsTab(): JSX.Element {
         <div>
           <div className="text-[14px] font-semibold">模型管家</div>
           <div className="mt-0.5 text-[11.5px] text-muted">
-            Tela 原生下载是单连接（实测 0.85–6 MB/s）；「极速下载」走 aria2 16 线程 + 系统代理直连官方源（实测 40+ MB/s），失败自动回落镜像，落到同一个模型目录，不占引擎队列。
+            Tela 原生下载是单连接（实测 0.85–6 MB/s）；「极速下载」走 16 线程分段直连官方源（实测 40+ MB/s），失败自动回落镜像，落到同一个模型目录，不占引擎队列。
           </div>
         </div>
         <div className="flex gap-2">
@@ -161,7 +161,7 @@ export function ModelsTab(): JSX.Element {
             icon="bolt"
             onClick={() => void fastDownload()}
             disabled={fast?.aria2 === false}
-            title={fast?.aria2 === false ? '没找到 tools/aria2/aria2c.exe' : 'aria2 16 线程分段下载'}
+            title={fast?.aria2 === false ? '没找到 tools/downloader/downloader.exe' : '16 线程分段下载'}
           >
             极速下载
           </Button>
@@ -215,7 +215,7 @@ export function ModelsTab(): JSX.Element {
             <div className="flex items-center gap-2 text-[11.5px] text-white/75">
               <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#4df2c8]" />
               <span className="min-w-0 flex-1 truncate">
-                aria2 极速下载 · {fast.itemName || '准备中'}
+                极速下载 · {fast.itemName || '准备中'}
               </span>
               <span className="shrink-0 tabular-nums text-white/60">
                 {fast.index}/{fast.total} · {fast.percent.toFixed(1)}%

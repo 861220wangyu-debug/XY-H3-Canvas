@@ -8,5 +8,7 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+# 本机快捷方式
+*.lnk
 # 运行时生成
 .vite/

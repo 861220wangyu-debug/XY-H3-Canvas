@@ -25,7 +25,7 @@ import { TelaClient } from './tela/client'
 import { TelaService } from './tela/service'
 import { TelaLauncher, patchTelaUpdater } from './tela/launcher'
 import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
-import { cancelFastDownload, getFastState, resolveAria2, runFastDownload } from './tela/downloader'
+import { cancelFastDownload, getFastState, resolveDownloader, runFastDownload } from './tela/downloader'
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
 import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
@@ -375,10 +375,10 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaTask, async () => telaClient.taskState())
   ipcMain.handle(IPC.telaDownloadProgress, async () => telaClient.downloadProgress())
   ipcMain.handle(IPC.telaTaskCancel, async () => telaClient.cancelCurrentTask())
-  // 极速下载：aria2c 多线程，不走 Tela 队列（单连接实测只有 0.85 MB/s）
+  // 极速下载：多线程分段，不走 Tela 队列（单连接实测只有 0.85 MB/s）
   ipcMain.handle(IPC.telaFastDownload, async (_e, args: { ids: string[]; modelsDir?: string }) => {
-    const aria = resolveAria2(app.getAppPath())
-    if (!aria) throw new Error('没有找到 aria2c（应为 tools/aria2/aria2c.exe）')
+    const aria = resolveDownloader(app.getAppPath())
+    if (!aria) throw new Error('没有找到下载器（应为 tools/downloader/downloader.exe）')
     const scan = await telaClient.models()
     const ids = args.ids || []
     const items = (scan.catalog || []).filter((m) => ids.includes(m.id))
