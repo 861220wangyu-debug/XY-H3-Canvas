@@ -39,8 +39,11 @@ export function SpotlightPicker({
     setIdx(i >= 0 ? i : 0)
   }, [open, value, options])
 
+  // 首尾循环：LibTV 的轮播两侧始终有卡，不因停在第一张而空出一边
   const step = (d: number): void => {
-    setIdx((i) => Math.min(options.length - 1, Math.max(0, i + d)))
+    const n = options.length
+    if (!n) return
+    setIdx((i) => (i + d + n) % n)
   }
 
   useEffect(() => {
@@ -106,7 +109,12 @@ export function SpotlightPicker({
           }}
         >
           {options.map((o, i) => {
-            const off = i - idx
+            const n = options.length
+            let off = i - idx
+            if (n > 2) {
+              if (off > n / 2) off -= n
+              else if (off < -n / 2) off += n
+            }
             if (Math.abs(off) > 1) return null
             const mid = off === 0
             return (
