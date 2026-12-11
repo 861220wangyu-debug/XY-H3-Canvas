@@ -5,7 +5,17 @@ import { DirectorScene, DEFAULT_DIRECTOR_STATE, type DirectorKeyframe, type Dire
 import { shushuToDirector, parseShushuPasted, SHUSHU_POSES, SHUSHU_TYPE_LABELS } from './DirectorAdapter'
 import { buildSceneFromSemantic, type SemanticScene } from './layout'
 import { JOINT_LABELS } from './CharacterRig'
-import { callLlm, extractJson, llmMissingHint, llmReady } from '../../lib/ai'
+import { extractJson } from '../../lib/ai'
+import {
+  EMPTY_AI_CONFIG,
+  callDirectorAi,
+  directorAiMissingHint,
+  directorAiReady,
+  fetchDirectorAiModels,
+  loadDirectorAiConfig,
+  saveDirectorAiConfig,
+  type DirectorAiConfig
+} from '../../lib/directorAi'
 import { secondsToH3Frames } from '@shared/h3'
 
 const TOOLS: Array<{ id: 'translate' | 'rotate' | 'scale'; icon: string; label: string }> = [
@@ -684,7 +694,6 @@ export function DirectorStage({
   const hostRef = useRef<HTMLDivElement>(null)
   const sceneRef = useRef<DirectorScene | null>(null)
   const toast = useApp((s) => s.toast)
-  const config = useApp((s) => s.config)
 
   // 深拷贝：DEFAULT_DIRECTOR_STATE 是模块常量，settleScene 会就地改对象坐标，不能共享引用
   const [state, setState] = useState<DirectorState>(() =>
@@ -706,6 +715,12 @@ export function DirectorStage({
   const [importOpen, setImportOpen] = useState(false)
   /** 道具库面板 */
   const [libOpen, setLibOpen] = useState(false)
+  /** 导演台自己的模型接口（独立于画布 LLM，存本地、密钥加密） */
+  const [aiCfg, setAiCfg] = useState<DirectorAiConfig>(EMPTY_AI_CONFIG)
+  const [aiOpen, setAiOpen] = useState(false)
+  const [aiModels, setAiModels] = useState<string[]>([])
+  const [aiBusy, setAiBusy] = useState(false)
+  const [aiSaved, setAiSaved] = useState(false)
 
   // ── 视口 / 面板 ─────────────────────────────────────────
   const [viewMode, setViewMode] = useState<'perspective' | 'top' | 'preview'>('perspective')
@@ -743,6 +758,46 @@ export function DirectorStage({
   const [hist, setHist] = useState(0)
 
   const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
+
+  // 打开就把上次存的接口配置读回来（存在 userData/director-desk/director-desk-ai.json）
+  useEffect(() => {
+    let alive = true
+    void loadDirectorAiConfig()
+      .then((cfg) => {
+        if (!alive) return
+        setAiCfg(cfg)
+        setAiSaved(Boolean(cfg.url && cfg.model))
+      })
+      .catch(() => void 0)
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  /** 存接口配置：密钥为空时主进程沿用旧值，不会抹掉 */
+  const persistAiCfg = async (next: DirectorAiConfig): Promise<void> => {
+    setAiCfg(next)
+    try {
+      await saveDirectorAiConfig(next)
+      setAiSaved(Boolean(next.url.trim() && next.model.trim()))
+      toast('接口已保存到本地', 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
+  const pullAiModels = async (): Promise<void> => {
+    setAiBusy(true)
+    try {
+      const list = await fetchDirectorAiModels(aiCfg.url, aiCfg.key)
+      setAiModels(list)
+      toast(`拉到 ${list.length} 个模型`, 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setAiBusy(false)
+    }
+  }
 
   const pushHistory = (): void => {
     undoRef.current = [...undoRef.current.slice(-59), clone(state)]
@@ -1063,13 +1118,16 @@ export function DirectorStage({
   const planWithAI = async (): Promise<void> => {
     const text = prompt.trim()
     if (!text) return
-    if (!llmReady(config)) return toast(llmMissingHint(), 'warn')
+    if (!directorAiReady(aiCfg)) {
+      setAiOpen(true)
+      return toast(directorAiMissingHint(), 'warn')
+    }
 
     setPlanning(true)
     setStage('规划场景与分镜…')
     try {
       // 第一步：语义场景表（有什么、贴哪面墙、谁坐哪），坐标由布局引擎算
-      const planRes = await callLlm({ system: PLAN_SYSTEM, user: text, json: true, temperature: 0.35, maxTokens: 3000 })
+      const planRes = await callDirectorAi({ system: PLAN_SYSTEM, user: text, json: true, temperature: 0.35, maxTokens: 3000 }, aiCfg)
       const built = buildSceneFromSemantic(extractJson(planRes.text) as SemanticScene)
       const next = built.state
       const plannedShots = next.shots ?? []
@@ -1144,13 +1202,13 @@ export function DirectorStage({
           cameraId: s.cameraId,
           action: s.action
         }))
-        const promptRes = await callLlm({
+        const promptRes = await callDirectorAi({
           system: buildShotPromptSystem(),
           user: JSON.stringify({ scene: sceneBrief, shots: shotBrief, brief: text }),
           json: true,
           temperature: 0.45,
           maxTokens: 8000
-        })
+        }, aiCfg)
         const parsed = extractJson(promptRes.text) as { prompts?: Array<{ id?: string; prompt?: string }> }
         const byId = new Map((parsed.prompts ?? []).map((p) => [String(p.id ?? ''), String(p.prompt ?? '').trim()]))
         const withPrompts = plannedShots.map((s) => ({ ...s, prompt: byId.get(s.id) ?? s.prompt }))
@@ -1172,7 +1230,10 @@ export function DirectorStage({
 
   /** 导入图片 → 多模态识别 → 语义场景 → 直接搭出来 */
   const importImageScene = async (): Promise<void> => {
-    if (!llmReady(config)) return toast(llmMissingHint(), 'warn')
+    if (!directorAiReady(aiCfg)) {
+      setAiOpen(true)
+      return toast(directorAiMissingHint(), 'warn')
+    }
     let files: string[] = []
     try {
       files = await window.api.system.openFile({
@@ -1186,7 +1247,7 @@ export function DirectorStage({
     setPlanning(true)
     setStage('识别图片内容…')
     try {
-      const res = await callLlm({
+      const res = await callDirectorAi({
         system:
           PLAN_SYSTEM +
           '\n\n这次输入是一张参考图。先看懂图：房间类型、墙在哪几面、每件家具靠哪面墙、人物站在或坐在哪里、机位高度与景别。然后按同一格式输出场景 JSON，颜色取图中大致色调。',
@@ -1195,7 +1256,7 @@ export function DirectorStage({
         json: true,
         temperature: 0.3,
         maxTokens: 3000
-      })
+      }, aiCfg)
       const built = buildSceneFromSemantic(extractJson(res.text) as SemanticScene)
       pushHistory()
       sceneRef.current?.replaceScene(built.state)
@@ -1547,7 +1608,79 @@ const BTN =
             画墙 / 房间会在原点按默认尺寸生成（墙 4×2.4m，房间 4×4m），切到「平面布局」可在俯视里拖动定位。
           </p>
 
-          <div className={`${LBL} mt-5`}>AI 生成场景</div>
+          <div className={`${LBL} mt-5 flex items-center justify-between`}>
+            <span>AI 生成场景</span>
+            <button
+              onClick={() => setAiOpen((v) => !v)}
+              className={`rounded border px-1.5 py-[2px] text-[10.5px] ${
+                aiSaved ? 'border-[#3a5a48] text-[#7fd6a1]' : 'border-[#5a4a2a] text-[#e0b070]'
+              } hover:brightness-125`}
+              title="导演台自己的模型接口（存在本地，不用每次重填）"
+            >
+              {aiSaved ? '接口已存' : '接口未配'}
+            </button>
+          </div>
+          {aiOpen && (
+            <div className="mt-2 grid gap-1.5 rounded-md border border-[#313143] bg-[#16161a] p-2">
+              <input
+                value={aiCfg.url}
+                onChange={(e) => setAiCfg((p) => ({ ...p, url: e.target.value }))}
+                placeholder="接口网址 https://域名/v1"
+                className="w-full rounded border border-[#313143] bg-[#0f0f13] px-1.5 py-1 text-[11.5px] outline-none placeholder:text-[#5f5f72] focus:border-[#6c5ce7]"
+              />
+              <input
+                value={aiCfg.key}
+                type="password"
+                onChange={(e) => setAiCfg((p) => ({ ...p, key: e.target.value }))}
+                placeholder={aiSaved ? '密钥已保存，留空不修改' : 'API 密钥 sk-...'}
+                className="w-full rounded border border-[#313143] bg-[#0f0f13] px-1.5 py-1 text-[11.5px] outline-none placeholder:text-[#5f5f72] focus:border-[#6c5ce7]"
+              />
+              <div className="flex gap-1.5">
+                <input
+                  value={aiCfg.model}
+                  onChange={(e) => setAiCfg((p) => ({ ...p, model: e.target.value }))}
+                  placeholder="模型名"
+                  list="h3-director-ai-models"
+                  className="min-w-0 flex-1 rounded border border-[#313143] bg-[#0f0f13] px-1.5 py-1 text-[11.5px] outline-none placeholder:text-[#5f5f72] focus:border-[#6c5ce7]"
+                />
+                <datalist id="h3-director-ai-models">
+                  {aiModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+                <button
+                  disabled={aiBusy}
+                  onClick={() => void pullAiModels()}
+                  className="shrink-0 rounded border border-[#313143] bg-[#22222a] px-2 text-[11px] hover:bg-[#2e2e3a] disabled:opacity-40"
+                >
+                  {aiBusy ? '拉取…' : '拉取模型'}
+                </button>
+              </div>
+              <select
+                value={aiCfg.protocol}
+                onChange={(e) => setAiCfg((p) => ({ ...p, protocol: e.target.value as DirectorAiConfig['protocol'] }))}
+                className="w-full rounded border border-[#313143] bg-[#0f0f13] px-1.5 py-1 text-[11.5px] outline-none focus:border-[#6c5ce7]"
+              >
+                <option value="auto">协议：自动判断</option>
+                <option value="responses">协议：Responses</option>
+                <option value="chat">协议：Chat Completions</option>
+              </select>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={() => void persistAiCfg(aiCfg)}
+                  className="flex-1 rounded border border-[#4a3f7a] bg-[#2a2547] py-1 text-[11.5px] text-[#c9c2ff] hover:bg-[#332d55]"
+                >
+                  保存接口
+                </button>
+                {aiModels.length > 0 && (
+                  <span className="self-center text-[10.5px] text-[#7fd6a1]">{aiModels.length} 个候选</span>
+                )}
+              </div>
+              <p className="text-[10.5px] leading-[1.6] text-[#7a7a90]">
+                网址填到 /v1 即可，路径由程序自动补；密钥用系统凭据加密存本地，换机器要重填。
+              </p>
+            </div>
+          )}
           <div className="mt-2 grid gap-2">
             <button disabled={planning} onClick={() => void importImageScene()} className={planning ? BTN : BTN_ON}>
               图片生成场景
@@ -1678,7 +1811,7 @@ const BTN =
           <div className="mt-auto border-t border-[#313143] pt-4 text-[11px] leading-[1.8] text-[#9a9aae]">
             本地运行 · 无需登录
             <br />
-            AI 走画布自带模型通道
+            AI 走导演台自定义接口（存本地）
           </div>
         </aside>
 

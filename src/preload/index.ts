@@ -47,6 +47,19 @@ const api = {
     test: (model?: string): Promise<{ ok: boolean; model?: string; reply?: string; latencyMs?: number; error?: string }> =>
       ipcRenderer.invoke(IPC.llmTest, model)
   },
+  /** 3D 导演台独立 AI 接口：配置本地加密存储 + 协议转换（Responses ⇄ Chat）+ 模型拉取 */
+  directorAi: {
+    request: (payload: { url: string; body: string; headers?: Record<string, string> }): Promise<{ status: number; statusText: string; text: string }> =>
+      ipcRenderer.invoke(IPC.directorHostAi, payload),
+    config: {
+      load: (): Promise<{ url: string; model: string; key: string; protocol: string }> =>
+        ipcRenderer.invoke(IPC.directorHostAiConfig, { op: 'load' }),
+      save: (value: { url: string; model: string; key: string; protocol: string }): Promise<unknown> =>
+        ipcRenderer.invoke(IPC.directorHostAiConfig, { op: 'save', value })
+    },
+    models: (payload: { url: string; key: string }): Promise<{ models: string[] }> =>
+      ipcRenderer.invoke(IPC.directorHostAiModels, payload)
+  },
   comfy: {
     status: (): Promise<ComfyStatus> => ipcRenderer.invoke(IPC.comfyStatus),
     options: (force?: boolean): Promise<ComboOptions> => ipcRenderer.invoke(IPC.comfyOptions, force),
