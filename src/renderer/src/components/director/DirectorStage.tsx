@@ -3,6 +3,7 @@ import { Icon } from '../Icon'
 import { useApp } from '../../lib/store'
 import { DirectorScene, DEFAULT_DIRECTOR_STATE, type DirectorKeyframe, type DirectorObject, type DirectorShot, type DirectorState, type DirectorTimeline } from './DirectorScene'
 import { shushuToDirector, parseShushuPasted, SHUSHU_POSES, SHUSHU_TYPE_LABELS } from './DirectorAdapter'
+import { buildSceneFromSemantic, type SemanticScene } from './layout'
 import { JOINT_LABELS } from './CharacterRig'
 import { callLlm, extractJson, llmMissingHint, llmReady } from '../../lib/ai'
 import { secondsToH3Frames } from '@shared/h3'
@@ -40,42 +41,34 @@ const PROP_PRESETS: PropPreset[] = [
   { group: '几何', label: '薄板', shape: 'plane', color: '#8899aa', scale: [1.4, 1.4, 1] }
 ]
 
-const PLAN_SYSTEM = `你是三维场景搭建 + 分镜助手。只输出一个 JSON 对象，不要解释、不要代码块。
+const PLAN_SYSTEM = `你是三维场景搭建助手。只输出一个 JSON 对象，不要解释、不要 markdown 代码块。
 
-坐标约定（必须严格遵守）：
-单位米。X 向右，Y 向上（地面 y=0），Z 朝机位方向（+Z 靠镜头，-Z 是画面深处）。
-每个物体的 position 是【底面中心】：落地物体 y 一律写 0；放在桌面/床面上的物体 y 写那个面的高度。
+你的任务是写"语义场景表"：只回答有什么东西、贴哪面墙、谁坐在哪把椅子上。
+不要写坐标——坐标由程序按房间尺寸和锚点算，你给坐标一定错。
+
+方位约定（供你判断朝向，不必输出）：north 是画面深处的墙，south 是靠近镜头的墙，east 是画面右侧，west 是画面左侧。
 
 输出结构：
-{"title":"场景名","objects":[...],"shots":[...]}
-
-物体（道具）：
-{"id":"p1","type":"prop","name":"课桌","shape":"box","size":[1.2,0.75,0.6],"position":[-1.3,0,0.9],"yaw":0,"color":"#a6815e","support":{"relation":"ground","target":null}}
-角色：
-{"id":"c1","type":"character","name":"男学生","color":"#3b82f6","position":[-1.3,0,0.1],"yaw":180,"pose":"sit","support":{"relation":"part","target":"p2"}}
-机位：
-{"id":"cam-1","type":"camera","name":"机位1","position":[0,1.55,4],"lookAt":[0,1.05,0],"fov":40}
+{"title":"场景名","room":{"kind":"indoor","width":5.2,"depth":4.6,"height":2.8,"walls":true,"floor":true},
+ "items":[{"id":"desk-1","name":"课桌","shape":"box","size":[1.2,0.75,0.6],"color":"#a6815e","anchor":"north","offset":0.5,"role":"desk"}],
+ "actors":[{"id":"char-1","name":"男学生","pose":"sit","at":"seat:chair-1","yaw":180}],
+ "cameras":[{"id":"cam-1","name":"机位1","shot":"wide","angle":"eye","fov":42}],
+ "shots":[{"id":"s1","title":"全景交代","seconds":4,"cameraId":"cam-1","action":"男生坐在课桌前抬头"}]}
 
 硬性规则：
-1. size=[宽,高,深] 是真实尺寸，三项全部必写、都是数字。实体最小 0.1、绝不能写 0。floor/plane/ceiling/circle/ring 的高写 0.02，宽深仍 ≥0.1。
-2. shape 只能是 box / wall / floor / plane / ceiling / cylinder / sphere / cone / torus / circle / ring / capsule。
-3. wall 是竖着的墙：size=[长, 高, 厚]，厚 0.1~0.2，y=0，用 yaw 定朝向（yaw=0 时墙沿 X 轴延伸、面朝 ±Z）。
-4. support 必须写：落地的 {"relation":"ground","target":null}；放在别的物体上的 {"relation":"part","target":"支撑物 id"}。桌面上的台灯、床上的枕头必须挂 support，不要靠一个悬空的 y 蒙。支撑物必须是同一份 objects 里存在的 id，不能互相支撑成环。
-5. depth 前后层次必须写：{"relation":"front"|"behind"|"overlap"|"unknown","target":"id 或 null"}，front 表示自己更靠镜头（z 更大）。
-6. 绝不重叠：除刻意堆叠（一摞书）外，任意两个物体的水平投影不能相交，相邻物体包围盒之间至少留 0.05 米空隙。写完逐个物体对一遍。
-7. 不要凭空补墙和地面：只有描述明确提到「墙/背墙/门/窗/地板/地面」时才生成 wall 或 floor。教室、卧室、出租屋这类室内默认没有墙，不要补围墙，也不要补地板——视图自带网格地面。
-8. 尺寸按常识：房间宽 4~6 米、层高 2.8~3 米；桌高 0.75、椅座 0.45、床高 0.5、沙发座 0.42、柜高 1.8、门高 2、窗台 0.9、台灯 0.4。描述没给就按常识估，不许用 0.1 这种极端值占位。
-9. 先立框架再塞细节，并且必须铺开占满场地：场地按 6 米宽(X) × 4 米深(Z) 算，x 取 -3~3、z 取 -2~2。人物站在中间区（x 在 -1~1、z 在 -1~1），大件家具贴边或留出通道，任意两件大件家具中心距至少 1.2 米。每件物体的 x/z 都必须各不相同——把所有东西都写在 (0,0) 附近是最常见也最严重的错误。
-9b. 描述里出现的每个人物都要单独输出一个 character：两个人就是两个对象，不许合并成一个、不许省略。名字要和描述一致（男学生/女学生），不要写成「角色A」。
-10. 一件家具就是一个物体：不要把桌子拆成「桌面 + 桌腿」，不要把椅子拆成「座面 + 靠背」，不要出现"桌腿""椅背""桌面"这种零件。都用单个 box 表示，size 填这件家具的整体外框（课桌 1.2×0.75×0.6、椅子 0.45×0.85×0.45、床 2×0.5×1.2）。零件拆开后模型会变成悬空的板。
-11. 角色：position 是脚底，身高固定 1.75，y=0；pose 只能 stand / sit / crouch / kneel / supine / prone。坐姿必须 support 到具体的椅/凳/床/沙发，水平位置落在座面范围内；大床和长沙发坐边沿（不要坐正中把人陷进靠背）。yaw 是朝向，0=面朝 +Z（对着镜头），180=背对镜头。
-12. 角色之间至少 0.6 米；角色不要站进家具里，不要站到桌面上，不要悬空。
-13. 机位：距主体 2.5~6 米，高度 1.2~1.8 米（明确俯拍/仰拍才例外），lookAt 指向人物胸口（坐姿 y≈0.9、站姿 y≈1.2）。至少 2 个机位，其中一个能把全部角色完整框住。
-14. 数量：角色 ≤4，道具 3~14 件（太少场景是空的，太多互相挤），机位 ≤3。
-15. shots 至少 2 条（推荐 3 条：全景交代、主体中景、情绪特写）、最多 6 条，按叙事顺序；seconds 取 3~10 的整数；cameraId 必须是上面机位里存在的 id；action 只写中文（动作、视线、情绪、画面变化），不要写英文提示词。
-16. 颜色用真实的低饱和色，别全给 #f8f8f8：黑板 #23303a、木地板 #8a6a4a、课桌 #a6815e、白墙 #e8e2d8、床 #cfc6bb、窗帘 #d8cdc0。
-17. 输出前自检每一条：size 三项齐全且 ≥0.1、没有零件拆件、support 合法且不悬空、没有两个物体水平相交、落地物 y=0、家具是否铺开到 ±3 米范围。
-只输出 JSON。`
+1. 每件家具一个对象，绝不拆零件（不要出现“桌腿”“椅背”“桌面”）。都用 box 表示整体外框。
+2. anchor 只能是 north / south / east / west / corner-ne / corner-nw / corner-se / corner-sw / center。黑板、窗、门、柜一律贴 north / east / west，不要贴 south（south 在镜头背后，拍不到）。
+3. 同类家具不要重复罗列：一排书柜写 1 件“书柜”，三张并排课桌写 1 件“长课桌”。总数 4~8 件，同一面墙最多 3 件，否则会挤在一起。
+4. size 是真实外框 [宽, 高, 深]，米制，三项必写且 ≥0.1。常识：课桌 1.2×0.75×0.6、椅 0.45×0.85×0.45、床 2×0.5×1.2、沙发 1.9×0.8×0.85、柜 1.1×1.2×0.45、黑板 2.4×1.2×0.08、窗 1.2×1.2×0.08、门 0.9×2.05×0.1。
+5. role 只能是 desk / seat / bed / cabinet / board / window / door / prop。椅、凳、沙发一律 seat；桌、台一律 desk；能坐人的床用 bed。
+6. actors.at：坐在某把椅子上写 "seat:椅子id"；站在某物旁写 "beside:物体id"；站在场地中间写 "center"。pose 只能是 stand / sit / crouch / kneel / supine / prone，坐姿必须给 seat:。
+7. 出现几个人就输出几个 actors，名字用描述里的称呼（男学生 / 女学生 / 老师），不要写“角色A”。
+8. room.walls 只有明确是室内（教室、卧室、客厅、办公室、宿舍）才 true，纯外景写 false。房间尺寸按类型给：小卧室 4×3.6、客厅 5.5×4.5、办公室 6×5、教室 9×6、舞台 12×8；height 2.6~3.2。
+9. 家具优先贴 north / east / west 墙；用 south 表示“靠镜头这一侧”，程序会把它排在最南但不进机位走廊。每件家具都要有一个明确 anchor，不要留空。
+10. cameras 给 2~3 台：wide 全景、medium 中景、close 近景各一台。angle 只能是 eye / low / high / top。fov 取 25~50 的整数：wide 约 45、medium 约 35、close 约 25。
+11. shots 给 2~4 条，seconds 取 3~10 的整数，cameraId 必须是 cameras 里存在的 id，action 只写中文（动作、视线、情绪）。
+12. 人物不用给 yaw：坐着的人由座位朝向决定，站着的人自动面向房间中央。
+13. 只输出 JSON。`
 
 /** 分镜提示词批量写的规则：基于 H3 官方三段式，但导演台没有参考图，必须用文字锚定角色 */
 function buildShotPromptSystem(): string {
@@ -1075,15 +1068,18 @@ export function DirectorStage({
     setPlanning(true)
     setStage('规划场景与分镜…')
     try {
-      // 第一步：场景 + 分镜结构（只写中文 action，不写提示词）
-      const planRes = await callLlm({ system: PLAN_SYSTEM, user: text, json: true, temperature: 0.4, maxTokens: 4000 })
-      const raw = extractJson(planRes.text) as { shots?: unknown }
-      const next = normalizePlan(raw)
-      const plannedShots = normalizeShots(raw.shots, next)
+      // 第一步：语义场景表（有什么、贴哪面墙、谁坐哪），坐标由布局引擎算
+      const planRes = await callLlm({ system: PLAN_SYSTEM, user: text, json: true, temperature: 0.35, maxTokens: 3000 })
+      const built = buildSceneFromSemantic(extractJson(planRes.text) as SemanticScene)
+      const next = built.state
+      const plannedShots = next.shots ?? []
+      pushHistory()
       sceneRef.current?.replaceScene(next)
-      setState({ ...next, shots: plannedShots })
+      setState(next)
+      setShots(plannedShots)
       setSelectedId(next.objects.find((o) => o.type === 'character')?.id ?? next.activeCameraId)
       setPrompt('')
+      toast(`场景已搭好：${built.title}`, 'ok')
 
       // 第二步：按 H3 规则批量写每镜提示词
       if (plannedShots.length) {
@@ -1166,6 +1162,47 @@ export function DirectorStage({
         setShots([])
         toast('场景已生成（模型没有给分镜）', 'ok')
       }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setPlanning(false)
+      setStage('')
+    }
+  }
+
+  /** 导入图片 → 多模态识别 → 语义场景 → 直接搭出来 */
+  const importImageScene = async (): Promise<void> => {
+    if (!llmReady(config)) return toast(llmMissingHint(), 'warn')
+    let files: string[] = []
+    try {
+      files = await window.api.system.openFile({
+        filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+        multi: false
+      })
+    } catch {
+      return toast('打开文件失败', 'error')
+    }
+    if (!files.length) return
+    setPlanning(true)
+    setStage('识别图片内容…')
+    try {
+      const res = await callLlm({
+        system:
+          PLAN_SYSTEM +
+          '\n\n这次输入是一张参考图。先看懂图：房间类型、墙在哪几面、每件家具靠哪面墙、人物站在或坐在哪里、机位高度与景别。然后按同一格式输出场景 JSON，颜色取图中大致色调。',
+        user: '识别这张图里的场景，输出场景 JSON。',
+        images: [files[0]],
+        json: true,
+        temperature: 0.3,
+        maxTokens: 3000
+      })
+      const built = buildSceneFromSemantic(extractJson(res.text) as SemanticScene)
+      pushHistory()
+      sceneRef.current?.replaceScene(built.state)
+      setState(built.state)
+      setShots(built.state.shots ?? [])
+      setSelectedId(built.state.objects.find((o) => o.type === 'character')?.id ?? built.state.activeCameraId)
+      toast(`已按图片建场景：${built.title}`, 'ok')
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     } finally {
@@ -1512,6 +1549,9 @@ const BTN =
 
           <div className={`${LBL} mt-5`}>AI 生成场景</div>
           <div className="mt-2 grid gap-2">
+            <button disabled={planning} onClick={() => void importImageScene()} className={planning ? BTN : BTN_ON}>
+              图片生成场景
+            </button>
             <button
               disabled={!prompt.trim() || planning}
               onClick={() => void planWithAI()}
@@ -1566,11 +1606,26 @@ const BTN =
               预设场景 · 用
             </button>
           </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {[
+              { k: '教室', v: '教室后排一个女生趴在课桌上睡着，老师站在黑板前讲课，左侧靠墙一排书柜，窗外下雨；要一个全景，再要一个她抬头的近景' },
+              { k: '雨夜街道', v: '雨夜便利店门口，一个人撑着伞站在灯下看向街对面，冷青色调，低角度仰拍' },
+              { k: '卧室', v: '卧室里女孩坐在床边看向窗外下雪，柔和侧光，中景缓慢推近' }
+            ].map((s) => (
+              <button
+                key={s.k}
+                onClick={() => setPrompt(s.v)}
+                className="rounded-full border border-[#313143] bg-[#1a1a20] px-2 py-[3px] text-[11px] text-[#9a9aae] hover:border-[#6c5ce7] hover:text-[#e9e9f0]"
+              >
+                {s.k}
+              </button>
+            ))}
+          </div>
           <textarea
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             rows={3}
-            placeholder="描述场景，例如：一个女生站在窗边，机位偏低仰拍"
+            placeholder="写清四件事：谁 / 在哪 / 在做什么 / 要什么镜头。例如：卧室里女孩坐在床边看书，窗外下雨，中景偏侧光"
             className="mt-2 w-full resize-none rounded-md border border-[#313143] bg-[#16161a] px-2 py-2 text-[12px] leading-[1.6] outline-none placeholder:text-[#6a6a7d] focus:border-[#6c5ce7]"
           />
 
