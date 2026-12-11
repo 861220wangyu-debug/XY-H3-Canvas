@@ -25,6 +25,7 @@ import { TelaClient } from './tela/client'
 import { TelaService } from './tela/service'
 import { TelaLauncher, patchTelaUpdater } from './tela/launcher'
 import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
+import { cancelFastDownload, getFastState, resolveAria2, runFastDownload } from './tela/downloader'
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
 import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
@@ -373,6 +374,24 @@ function registerIpc(): void {
   )
   ipcMain.handle(IPC.telaTask, async () => telaClient.taskState())
   ipcMain.handle(IPC.telaDownloadProgress, async () => telaClient.downloadProgress())
+  // 极速下载：aria2c 多线程，不走 Tela 队列（单连接实测只有 0.85 MB/s）
+  ipcMain.handle(IPC.telaFastDownload, async (_e, args: { ids: string[]; modelsDir?: string }) => {
+    const aria = resolveAria2(app.getAppPath())
+    if (!aria) throw new Error('没有找到 aria2c（应为 tools/aria2/aria2c.exe）')
+    const scan = await telaClient.models()
+    const ids = args.ids || []
+    const items = (scan.catalog || []).filter((m) => ids.includes(m.id))
+    if (!items.length) throw new Error('没有选中有效模型')
+    const dir = args.modelsDir || scan.models_dir
+    if (!dir) throw new Error('模型目录为空')
+    void runFastDownload(items, dir, aria)
+    return { ok: true, total: items.length }
+  })
+  ipcMain.handle(IPC.telaFastDownloadState, async () => getFastState(app.getAppPath()))
+  ipcMain.handle(IPC.telaFastDownloadCancel, async () => {
+    cancelFastDownload()
+    return { ok: true }
+  })
   // 队列控制：画布这边排的队，用户要能暂停 / 调序 / 清空
   ipcMain.handle(IPC.telaQueuePause, async (_e, paused: boolean) => telaClient.queuePause(!!paused))
   ipcMain.handle(IPC.telaQueueReorder, async (_e, taskId: string, direction: 'up' | 'down' | 'top') =>

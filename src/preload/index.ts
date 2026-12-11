@@ -93,6 +93,11 @@ const api = {
     task: (): Promise<import('@shared/tela').TelaTaskState> => ipcRenderer.invoke(IPC.telaTask),
     downloadProgress: (): Promise<import('@shared/tela').TelaDownloadProgress> =>
       ipcRenderer.invoke(IPC.telaDownloadProgress),
+    fastDownload: (args: { ids: string[]; modelsDir?: string }): Promise<{ ok: boolean; total: number }> =>
+      ipcRenderer.invoke(IPC.telaFastDownload, args),
+    fastDownloadState: (): Promise<import('@shared/tela').TelaFastDownloadState> =>
+      ipcRenderer.invoke(IPC.telaFastDownloadState),
+    fastDownloadCancel: (): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.telaFastDownloadCancel),
     /** 队列控制：暂停 / 调序 / 清空 */
     queuePause: (paused: boolean): Promise<{ ok: boolean; paused: boolean; queue: TelaQueueSnapshot }> =>
       ipcRenderer.invoke(IPC.telaQueuePause, paused),

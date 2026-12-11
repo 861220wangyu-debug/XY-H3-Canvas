@@ -299,6 +299,12 @@ export interface TelaModelEntry {
   installed?: boolean
   matched_file?: string
   from_fallback?: boolean
+  /** Tela 清单里带的下载源（极速下载用它拼直链） */
+  hf_repo?: string | null
+  hf_path?: string | null
+  ms_repo?: string | null
+  ms_path?: string | null
+  role?: string
 }
 
 export interface TelaScan {
@@ -362,6 +368,27 @@ export interface TelaDownloadProgress {
   lastError?: string
   /** 上一轮下载的结局（任务结束后仍保留，避免"看不出到底成没成"） */
   lastResult?: { ok: boolean; message: string; at: number } | null
+}
+
+/**
+ * 画布自建的极速下载通道（aria2c 多线程）。
+ * 与 Tela 队列无关，直接落到 <models_dir>/<category>/<filename>。
+ */
+export interface TelaFastDownloadState {
+  active: boolean
+  /** 本机是否找得到 aria2c */
+  aria2: boolean
+  status: 'idle' | 'running' | 'done' | 'failed'
+  index: number
+  total: number
+  itemName: string
+  bytesDone: number
+  bytesTotal: number
+  percent: number
+  speedBps: number
+  etaSec: number
+  doneItems: string[]
+  message: string
 }
 
 export interface TelaUpdateStatus {

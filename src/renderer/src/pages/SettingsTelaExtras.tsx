@@ -6,6 +6,7 @@ import type {
   EngineCheckResult,
   EngineProgress,
   TelaDownloadProgress,
+  TelaFastDownloadState,
   TelaModelEntry,
   TelaScan,
   TelaTaskState,
@@ -50,6 +51,7 @@ export function ModelsTab(): JSX.Element {
   const [playstyles, setPlaystyles] = useState<string[]>(['video', 'swap'])
   const [task, setTask] = useState<TelaTaskState | null>(null)
   const [dl, setDl] = useState<TelaDownloadProgress | null>(null)
+  const [fast, setFast] = useState<TelaFastDownloadState | null>(null)
   const [loading, setLoading] = useState(false)
 
   const load = async (): Promise<void> => {
@@ -69,6 +71,7 @@ export function ModelsTab(): JSX.Element {
     const tick = (): void => {
       void window.api.tela.task().then(setTask).catch(() => undefined)
       void window.api.tela.downloadProgress().then(setDl).catch(() => undefined)
+      void window.api.tela.fastDownloadState().then(setFast).catch(() => undefined)
     }
     const t = setInterval(tick, 1500)
     return () => clearInterval(t)
@@ -103,6 +106,17 @@ export function ModelsTab(): JSX.Element {
     }
   }
 
+  const fastDownload = async (): Promise<void> => {
+    if (!selected.size) return toast('先勾选要下载的模型', 'warn')
+    try {
+      const r = await window.api.tela.fastDownload({ ids: [...selected], modelsDir: scan?.models_dir })
+      toast(`极速下载已启动：${r.total} 项（aria2 16 线程，不走 Tela 队列）`, 'ok')
+      setSelected(new Set())
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
   const bundle = async (): Promise<void> => {
     try {
       const r = (await window.api.tela.downloadBundle({
@@ -122,15 +136,24 @@ export function ModelsTab(): JSX.Element {
         <div>
           <div className="text-[14px] font-semibold">模型管家</div>
           <div className="mt-0.5 text-[11.5px] text-muted">
-            清单来自 Tela `GET /api/status` 的模型扫描；下载走 `POST /api/download-models` 与 `/api/download-bundle`，文件直接落到当前模型目录。
+            Tela 原生下载是单连接（实测 0.85–6 MB/s）；「极速下载」走 aria2 16 线程 + 系统代理直连官方源（实测 40+ MB/s），失败自动回落镜像，落到同一个模型目录，不占引擎队列。
           </div>
         </div>
         <div className="flex gap-2">
           <Button icon="refresh" loading={loading} onClick={() => void load()}>
             刷新清单
           </Button>
-          <Button variant="primary" onClick={() => void download()}>
-            下载所选
+          <Button onClick={() => void download()} title="走 Tela 队列，下载期间引擎被占用">
+            Tela 下载
+          </Button>
+          <Button
+            variant="primary"
+            icon="bolt"
+            onClick={() => void fastDownload()}
+            disabled={fast?.aria2 === false}
+            title={fast?.aria2 === false ? '没找到 tools/aria2/aria2c.exe' : 'aria2 16 线程分段下载'}
+          >
+            极速下载
           </Button>
         </div>
       </div>
@@ -177,6 +200,52 @@ export function ModelsTab(): JSX.Element {
           <Tag>生图 {scan?.ready_for_image ? '可跑' : '缺模型'}</Tag>
           <Tag>换人 {scan?.ready_for_swap ? '可跑' : '缺模型'}</Tag>
         </div>
+        {fast?.active ? (
+          <div className="mt-3 rounded-xl bg-[#4df2c8]/10 px-3 py-2.5">
+            <div className="flex items-center gap-2 text-[11.5px] text-white/75">
+              <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#4df2c8]" />
+              <span className="min-w-0 flex-1 truncate">
+                aria2 极速下载 · {fast.itemName || '准备中'}
+              </span>
+              <span className="shrink-0 tabular-nums text-white/60">
+                {fast.index}/{fast.total} · {fast.percent.toFixed(1)}%
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-[#4df2c8] to-[#7c5cff] transition-[width] duration-500"
+                style={{ width: `${Math.max(0.6, fast.percent)}%` }}
+              />
+            </div>
+            <div className="mt-1.5 flex items-center justify-between text-[10.5px] text-white/45">
+              <span className="tabular-nums">
+                {fmtBytes(fast.bytesDone)} / {fmtBytes(fast.bytesTotal)}
+              </span>
+              <span className="tabular-nums">
+                {fmtSpeed(fast.speedBps)} · 剩余 {fmtEta(fast.etaSec)}
+              </span>
+            </div>
+            <div className="mt-1 flex items-center justify-between text-[10.5px] text-white/35">
+              <span>{fast.message}</span>
+              <button
+                className="text-rose-300 hover:text-rose-200"
+                onClick={() => void window.api.tela.fastDownloadCancel().then(() => void load())}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : fast && fast.status !== 'idle' ? (
+          <div
+            className={
+              fast.status === 'done'
+                ? 'mt-3 rounded-lg bg-[#4df2c8]/10 px-3 py-2 text-[11px] text-[#4df2c8]'
+                : 'mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300'
+            }
+          >
+            {fast.message}（记得点一次「刷新清单」让 Tela 重新扫描）
+          </div>
+        ) : null}
         {task?.running && (
           <div className="mt-3 rounded-xl bg-[#7c5cff]/10 px-3 py-2.5">
             <div className="flex items-center gap-2 text-[11.5px] text-white/75">
