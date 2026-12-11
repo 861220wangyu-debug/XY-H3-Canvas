@@ -693,7 +693,10 @@ export function DirectorStage({
   const toast = useApp((s) => s.toast)
   const config = useApp((s) => s.config)
 
-  const [state, setState] = useState<DirectorState>(initial ?? DEFAULT_DIRECTOR_STATE)
+  // 深拷贝：DEFAULT_DIRECTOR_STATE 是模块常量，settleScene 会就地改对象坐标，不能共享引用
+  const [state, setState] = useState<DirectorState>(() =>
+    JSON.parse(JSON.stringify(initial ?? DEFAULT_DIRECTOR_STATE))
+  )
   const [selectedId, setSelectedId] = useState<string>('char-1')
   const [tab, setTab] = useState<'attr' | 'pose'>('attr')
   const [gizmo, setGizmo] = useState<'translate' | 'rotate' | 'scale'>('translate')
@@ -812,7 +815,7 @@ export function DirectorStage({
       scale: p.scale,
       shushuShape: p.shape
     }
-    const next: DirectorState = { ...state, objects: [...state.objects, obj] }
+    const next: DirectorState = { ...state, objects: JSON.parse(JSON.stringify([...state.objects, obj])) as DirectorObject[] }
     settleScene(next.objects)
     setState(next)
     scene?.replaceScene(next)
@@ -847,7 +850,7 @@ export function DirectorStage({
       name: `${o.name}副本`,
       position: [o.position[0] + 0.35, o.position[1], o.position[2]]
     }
-    const next: DirectorState = { ...state, objects: [...state.objects, copy] }
+    const next: DirectorState = { ...state, objects: JSON.parse(JSON.stringify([...state.objects, copy])) as DirectorObject[] }
     settleScene(next.objects)
     setState(next)
     sceneRef.current?.replaceScene(next)
