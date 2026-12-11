@@ -485,6 +485,7 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
     // 说"坐着"但没指名椅子：优先坐到场上现成的沙发/椅子上（模型常漏 id）
     if (!seat && poseName !== 'stand') seat = seats.find((s) => !usedSeat.has(s.id))
 
+    let nearTarget: Placed | undefined
     if (seat) {
       usedSeat.add(seat.id)
       x = seat.position[0]
@@ -494,6 +495,7 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
     } else if (/beside|near|旁|旁侧/.test(at)) {
       const targetId = at.includes(':') ? at.split(':')[1].trim() : ''
       const near = placed.find((p) => p.id.toLowerCase() === targetId) ?? deskPlaced[0]
+      nearTarget = near
       if (near) {
         // 讲台/靠北的桌子：人站到它北侧（贴黑板一边），否则站到东侧
         if (near.position[2] < 0 || near.role === 'bed') {
@@ -515,29 +517,40 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
       yaw = 0
       // 说了坐着却没给椅子：就地补一把，否则人悬在半空
       if (poseName !== 'stand') {
-        const chair = push({
-          name: `${name}的椅子`,
-          role: 'seat',
+        const lying = poseName === 'prone' || poseName === 'supine'
+        // 趴/躺要有台面可趴：补一张矮桌（补椅子没用，人还是埋在地板上）
+        const bed = push({
+          name: lying ? `${name}的桌` : `${name}的椅子`,
+          role: lying ? 'desk' : 'seat',
           shape: 'box',
-          size: [0.45, 0.85, 0.45],
-          position: [x, 0.425, z],
+          size: lying ? [1.2, 0.75, 0.6] : [0.45, 0.85, 0.45],
+          position: [x, lying ? 0.38 : 0.425, z],
           yaw: 0,
           color: '#8d7f6d'
         })
-        seats.push(chair)
-        usedSeat.add(chair.id)
+        if (lying) {
+          seatTop.set(`bed:${bed.id}`, { x: bed.position[0], y: bed.size[1], z: bed.position[2] })
+          nearTarget = bed
+        } else {
+          seats.push(bed)
+          usedSeat.add(bed.id)
+        }
       }
     }
 
     if (a.yaw !== undefined && Number.isFinite(Number(a.yaw)) && !seat) yaw = (Number(a.yaw) * Math.PI) / 180
     charPositions.push([x, z])
 
-    // 趴/躺：身体要落在桌面或床面上，不能埋在 y=0 的地板里
+    // 趴/躺：身体必须落在桌面或床面上，不能埋在 y=0 的地板里
     let baseY = 0
-    if (seat && (poseName === 'prone' || poseName === 'supine')) {
-      const top = seatTop.get(seat.id)
+    if (poseName === 'prone' || poseName === 'supine') {
+      let top = seat ? seatTop.get(seat.id) : undefined
+      if (!top && nearTarget) {
+        const bedTop = seatTop.get(`bed:${nearTarget.id}`)
+        top = bedTop ?? { x: nearTarget.position[0], y: nearTarget.size[1], z: nearTarget.position[2] }
+      }
       if (top) {
-        // 趴/躺的人要明显高过桌面，否则会被桌子自己挡住
+        // 趴/躺的人要明显高过台面，否则会被桌子自己挡住
         baseY = top.y + 0.05
         x = top.x
         z = top.z
