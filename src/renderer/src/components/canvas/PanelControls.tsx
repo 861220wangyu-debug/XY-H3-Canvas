@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from '../Icon'
 import { EffectThumb } from './EffectThumb'
+import { SpotlightPicker } from './SpotlightPicker'
+import type { EffectItem } from './effects'
 
 /* ---------- 通用下拉容器 ---------- */
 export function Popover({
@@ -89,7 +91,7 @@ export function PillSelect({
 }: {
   icon: string
   label: string
-  options: Array<{ name: string; prompt: string; colors: [string, string, string]; texture?: string }>
+  options: EffectItem[]
   value?: string
   onPick: (v: string | undefined) => void
 }): JSX.Element {
@@ -98,13 +100,13 @@ export function PillSelect({
   return (
     <div className="relative min-w-0 flex-1">
       <button
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => setOpen(true)}
         className={`flex h-12 w-full items-center gap-2 rounded-[24px] px-2 text-[14px] transition-colors ${
           value ? 'bg-white/[0.12] text-white' : 'bg-white/[0.05] text-white/85 hover:bg-white/[0.09]'
         }`}
       >
         {current ? (
-          <EffectThumb item={current as never} size="sm" className="h-8 w-8 shrink-0" />
+          <EffectThumb item={current} size="sm" className="h-8 w-8 shrink-0" />
         ) : (
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] text-white/60">
             <Icon name={icon} size={14} />
@@ -113,32 +115,18 @@ export function PillSelect({
         <span className="truncate">{value || label}</span>
         <Icon name="chevron" size={11} className="ml-auto shrink-0 rotate-90 text-white/35" />
       </button>
-      <Popover open={open} onClose={() => setOpen(false)} width={210}>
-        <MenuItem
-          label="不使用"
-          active={!value}
-          onClick={() => {
-            onPick(undefined)
-            setOpen(false)
-          }}
-        />
-        {options.map((o) => (
-          <button
-            key={o.name}
-            onClick={() => {
-              onPick(o.name)
-              setOpen(false)
-            }}
-            className={`flex w-full items-center gap-2 rounded-lg px-1.5 py-1 text-left text-[12.5px] transition-colors ${
-              value === o.name ? 'bg-white/12 text-white' : 'text-white/70 hover:bg-white/[0.08] hover:text-white'
-            }`}
-          >
-            <EffectThumb item={o as never} size="sm" className="h-6 w-6 shrink-0" />
-            <span className="flex-1 truncate">{o.name}</span>
-            {value === o.name && <Icon name="check" size={12} className="shrink-0 text-[#13d5ff]" />}
-          </button>
-        ))}
-      </Popover>
+      {/*
+        点击胶囊不再弹小下拉，改为 LibTV 风格页那种聚光灯轮播：
+        三卡横排、中间放大套白描边，等价于原来「不使用 / 选择一个预设」的选择动作。
+      */}
+      <SpotlightPicker
+        open={open}
+        title={label}
+        options={options}
+        value={value}
+        onClose={() => setOpen(false)}
+        onPick={onPick}
+      />
     </div>
   )
 }

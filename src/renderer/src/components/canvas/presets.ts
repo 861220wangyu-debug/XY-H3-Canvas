@@ -130,15 +130,34 @@ export function presetPrompt(list: PresetOption[], label?: string): string {
   return list.find((p) => p.label === label)?.prompt ?? ''
 }
 
-/** 把节点上选的风格/配色/构图/节奏/相机拼成提示词前缀 */
+/**
+ * 把节点上选的景别/角度/光影/风格/配色/构图/节奏/相机/特效拼成提示词前缀。
+ *
+ * 预设提示词是「句子级」的影像描述（镜头焦段、光位、调色），按组顺序靠前=优先级高。
+ * 9 组全开时原文可到 1800+ 字符，超出多数视频模型的文本编码窗口（T5 类约 256 token），
+ * 尾部会被静默丢弃且是随机丢句。这里按句子粒度做预算裁剪：每条至少保留首句（核心镜头/光位），
+ * 额度用尽就跳过后续句子，而不是把句子拦腰截断。
+ */
+const VISION_PREFIX_BUDGET = 900
+
 export function buildVisionPrefix(vision?: Record<string, string | undefined>): string {
   if (!vision) return ''
   const parts: string[] = []
+  let used = 0
   for (const key of ['shotSize', 'cameraAngle', 'lighting', 'style', 'color', 'composition', 'rhythm', 'camera', 'fx']) {
     const name = vision[key]
     if (!name) continue
     const hit = findEffectByName(name)
-    if (hit) parts.push(hit.prompt)
+    if (!hit) continue
+    const sentences = hit.prompt.split(/(?<=[.!?;])\s+/).filter(Boolean)
+    const keep: string[] = []
+    for (const s of sentences) {
+      // 每组首句无条件保留，保证「选了什么就在提示词里有一句」
+      if (keep.length > 0 && used + s.length > VISION_PREFIX_BUDGET) break
+      keep.push(s)
+      used += s.length + 1
+    }
+    if (keep.length) parts.push(keep.join(' '))
   }
-  return parts.length ? parts.join(', ') + '. ' : ''
+  return parts.length ? parts.join(' ') + ' ' : ''
 }

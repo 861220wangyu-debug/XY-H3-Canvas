@@ -1025,6 +1025,11 @@ export default function Workspace({
       // 长视频：单窗约 8.7s、硬上限 22.1s。Tela 引擎自己不认 `||`（--prompt 原样进模型），
       // 真正决定分窗的是 --window-frames，所以这里只做提示，绝不改写用户提示词。
       let finalPrompt = rawPrompt.replace(/\s*\|\|\s*/g, ' ').trim()
+      // 运镜预设：之前只存了 id 做选中态，prompt 从没进过模型，选了等于没选。
+      // 这里把它作为尾部运动指令追加（影视提示词惯例：机位运动放在正文之后）。
+      const motionPrompt =
+        node.kind === 'video' ? (MOTION_PRESETS.find((m) => m.id === node.video?.motion)?.prompt ?? '') : ''
+      if (motionPrompt) finalPrompt = `${finalPrompt} [运镜] ${motionPrompt}`
       if (kind === 'video') {
         const sec = Number(node.tela?.seconds ?? 5)
         const beats = suggestBeats(sec)
