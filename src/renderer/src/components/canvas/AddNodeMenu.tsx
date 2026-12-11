@@ -1,13 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from '../Icon'
-import { CONFIG_NODE_ENABLED, DIRECTOR_ENABLED } from '../../lib/features'
+import { CONFIG_NODE_ENABLED } from '../../lib/features'
 
 export type AddableKind =
   | 'text'
   | 'script'
   | 'image'
   | 'video'
-  | 'director'
   | 'editor'
   | 'audio'
   | 'config'
@@ -19,10 +18,6 @@ const ITEMS: Array<{ kind: AddableKind; icon: string; label: string; badge?: str
   { kind: 'image', icon: 'image', label: '图片' },
   { kind: 'video', icon: 'video', label: '视频', badge: 'New 本地 H3', badgeTone: 'h3' },
   { kind: 'upscale', icon: 'maximize', label: '超分', badge: 'NEW', badgeTone: 'new' },
-  // 导演台入口受 DIRECTOR_ENABLED 控制，停用时不进列表
-  ...(DIRECTOR_ENABLED
-    ? [{ kind: 'director' as AddableKind, icon: 'compass', label: '导演台', badge: 'NEW', badgeTone: 'new' as const }]
-    : []),
   { kind: 'editor', icon: 'scissors', label: '剪辑器' },
   { kind: 'audio', icon: 'audio', label: '音频' },
   // 生成配置（枢纽）受 CONFIG_NODE_ENABLED 控制，停用时不进列表

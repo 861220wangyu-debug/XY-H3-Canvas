@@ -18,11 +18,6 @@ export const IPC = {
   llmModels: 'llm:models',
   llmTest: 'llm:test',
 
-  // 3D 导演台独立 AI 接口（配置本地加密存储 / 协议转换 / 模型拉取）
-  directorHostAi: 'directorHost:ai',
-  directorHostAiConfig: 'directorHost:aiConfig',
-  directorHostAiModels: 'directorHost:aiModels',
-
   // ComfyUI
   comfyStatus: 'comfy:status',
   comfyOptions: 'comfy:options',

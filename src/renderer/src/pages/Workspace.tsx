@@ -15,12 +15,7 @@ import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
 import { MediaLightbox } from '../components/canvas/MediaLightbox'
-import { CONFIG_NODE_ENABLED, DIRECTOR_ENABLED } from '../lib/features'
-
-// 3D 导演台整包带 three（约 1.3MB），只在真正打开时才加载，避免拖慢画布首屏
-const DirectorStage = React.lazy(() =>
-  import('../components/director/DirectorStage').then((m) => ({ default: m.DirectorStage }))
-)
+import { CONFIG_NODE_ENABLED } from '../lib/features'
 import { IMAGE_EXT, VIDEO_EXT, aspectOf, fitNodeSize, probeMediaSize } from '../lib/media'
 import { assetUrl, useApp } from '../lib/store'
 import { suggestBeats } from '../lib/prompt-segments'
@@ -146,10 +141,6 @@ export default function Workspace({
   const [queueOpen, setQueueOpen] = useState(false)
   /** 节点全屏查看（生成结果放大看原始画幅） */
   const [lightbox, setLightbox] = useState<{ path: string; name?: string } | null>(null)
-  /** 内嵌 3D 导演台当前编辑的节点 id；null = 关闭 */
-  const [directorNodeId, setDirectorNodeId] = useState<string | null>(null)
-  /** 在锚点右侧放节点（导演台截图入画布复用） */
-  const placeBesideRef = useRef<((nodeId: string | null) => CanvasNodeData | null) | null>(null)
   const [marquee, setMarquee] = useState<null | { x1: number; y1: number; x2: number; y2: number }>(null)
   const [rail, setRail] = useState<'none' | 'nodes' | 'assets' | 'library' | 'all'>('none')
   const [addMenu, setAddMenu] = useState<null | { x: number; y: number; link?: { from: string; side: 'left' | 'right' } }>(null)
@@ -177,12 +168,6 @@ export default function Workspace({
   const multiAngleRef = useRef<{ sourceId: string; count: number } | null>(null)
   const jobNodeMap = useRef<Map<string, string>>(new Map())
   const stateRef = useRef({ nodes, edges, view })
-  /** spawn 的稳定副本：供定义在 spawn 之前的 effect 调用（导演台产物回传） */
-  const spawnRef = useRef<(kind: NodeKind, at?: { x: number; y: number }) => CanvasNodeData>(
-    () => {
-      throw new Error('spawn 尚未就绪')
-    }
-  )
   const historyRef = useRef<{ past: Array<{ nodes: CanvasNodeData[]; edges: Edge[] }>; future: Array<{ nodes: CanvasNodeData[]; edges: Edge[] }> }>({
     past: [],
     future: []
@@ -489,28 +474,6 @@ export default function Workspace({
     })
     return off
   }, [patchNode, refreshAssets, applyNodeGeometry])
-
-  /* ---------- 3D 导演台：已内嵌进画布，产物直接在舞台内落节点，不再走跨窗口回传 ---------- */
-  useEffect(() => {
-    if (!projectId) return
-    /** 在锚点节点右侧放一个新节点（锚点缺失则放视口中心） */
-    const placeBeside = (nodeId: string | null): CanvasNodeData | null => {
-      const anchor = nodeId ? stateRef.current.nodes.find((n) => n.id === nodeId) : null
-      if (!anchor) return spawnRef.current('image')
-      const created = spawnRef.current('image', { x: anchor.x + anchor.w + 90, y: anchor.y })
-      setEdges((prev) => {
-        const next: Edge[] = [...prev, { id: uidEdge(), from: anchor.id, to: created.id, kind: 'lineage' }]
-        stateRef.current = { ...stateRef.current, edges: next }
-        persist(stateRef.current.nodes, next, stateRef.current.view)
-        return next
-      })
-      return created
-    }
-    placeBesideRef.current = placeBeside
-    return () => {
-      placeBesideRef.current = null
-    }
-  }, [projectId, persist])
 
   /* ---------- 运行中节点 vs 后端状态周期对账（意外退出的残留 running） ---------- */
   useEffect(() => {
@@ -856,7 +819,7 @@ export default function Workspace({
     }
     if (kind === 'image') base.image = defaultImageData(c)
     if (kind === 'video') base.video = defaultVideoData(c)
-    if (kind === 'text' || kind === 'script' || kind === 'director') base.text = ''
+    if (kind === 'text' || kind === 'script') base.text = ''
     if (kind === 'config') {
       base.text = ''
       base.genMode = 'video'
@@ -882,7 +845,6 @@ export default function Workspace({
     }
     return base
   }
-  spawnRef.current = (kind, at) => spawn(kind, at)
 
   /** 整理画布：按连线依赖分层，从左到右排列 */
   const autoLayout = (): void => {
@@ -1329,21 +1291,6 @@ export default function Workspace({
     })
   }
 
-  /**
-   * 打开 3D 导演台（画布内嵌全屏舞台）
-   * 传 nodeId 就编辑那个节点；不传就地新建一个导演台节点再进去。
-   */
-  const openDirector = useCallback(
-    (nodeId?: string | null): void => {
-      // 导演台暂不对外开放（lib/features.ts 里的开关）
-      if (!DIRECTOR_ENABLED) return
-      const target = nodeId ?? spawnRef.current('director')?.id
-      if (!target) return
-      setDirectorNodeId(target)
-    },
-    []
-  )
-
   const pickRefs = async (node: CanvasNodeData): Promise<void> => {
     const files = await window.api.system.openFile({
       multi: true,
@@ -1618,9 +1565,6 @@ export default function Workspace({
   const deleteSelected = useCallback(() => {
     if (selected) nodeApiRef.current.deleteNode(selected)
   }, [selected])
-  const openDirectorForSelected = useCallback(() => {
-    if (selected) openDirector(selected)
-  }, [selected, openDirector])
   const closePanel = useCallback(() => setSelected(null), [])
 
   /** 面板 @ 候选来源：只跟连线结构走，不随画布视图变化 */
@@ -2101,7 +2045,6 @@ export default function Workspace({
                     onDelete={() => deleteNode(n.id)}
                     onStartLink={(side, e) => startLink(n, side, e)}
                     onEditText={n.kind === 'text' || n.kind === 'script' ? () => setEditTextId(n.id) : undefined}
-                    onOpenDirector={() => openDirector(n.id)}
                     onFullscreen={
                       n.assetPath
                         ? () => setLightbox({ path: n.assetPath as string, name: n.assetName ?? `${KIND_META[n.kind].label} ${n.seq}` })
@@ -2138,7 +2081,6 @@ export default function Workspace({
               onPatch={patchSelected}
               onRun={runSelected}
               onDelete={deleteSelected}
-              onOpenDirector={openDirectorForSelected}
               onClose={closePanel}
               upstreamNodes={panelUpstream}
               onReorderUpstream={(ids) => reorderUpstream(selectedNode.id, ids)}
@@ -2157,8 +2099,7 @@ export default function Workspace({
                 {[
                   { icon: 'folder', label: '连接本地素材', kind: 'asset' as NodeKind },
                   { icon: 'image', label: '生成图片', kind: 'image' as NodeKind },
-                  { icon: 'video', label: '生成视频', kind: 'video' as NodeKind },
-                  ...(DIRECTOR_ENABLED ? [{ icon: 'compass', label: '导演台', kind: 'director' as NodeKind }] : [])
+                  { icon: 'video', label: '生成视频', kind: 'video' as NodeKind }
                 ].map((c) => (
                   <button
                     key={c.label}
@@ -2247,51 +2188,6 @@ export default function Workspace({
 
         {/* 节点全屏：按原始画幅放大观看生成结果 */}
         {lightbox && <MediaLightbox path={lightbox.path} name={lightbox.name} onClose={() => setLightbox(null)} />}
-
-        {/* 3D 导演台：内嵌全屏舞台，直接吃画布的大模型通道与节点数据 */}
-        {directorNodeId && (() => {
-          const dn = nodes.find((x) => x.id === directorNodeId)
-          if (!dn) return null
-          return (
-            <React.Suspense
-              fallback={
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b0d12] text-[12.5px] text-white/45">
-                  正在加载 3D 导演台…
-                </div>
-              }
-            >
-            <DirectorStage
-              initial={dn.director ?? null}
-              onClose={() => setDirectorNodeId(null)}
-              onSave={(st, thumb) => {
-                const nextNodes = stateRef.current.nodes.map((x) =>
-                  x.id === dn.id ? { ...x, director: st, directorThumb: thumb } : x
-                )
-                stateRef.current = { ...stateRef.current, nodes: nextNodes }
-                patchNode(dn.id, { director: st, directorThumb: thumb })
-                persist(nextNodes, stateRef.current.edges, stateRef.current.view)
-                setDirectorNodeId(null)
-                toast('导演台场景已存到节点', 'ok')
-              }}
-              onSendShot={(shot) => {
-                const created = spawnRef.current('video', { x: dn.x + dn.w + 90, y: dn.y })
-                const v = created.video
-                patchNode(created.id, {
-                  text: shot.prompt,
-                  ...(v ? { video: { ...v, prompt: shot.prompt, seconds: shot.seconds } } : {})
-                })
-                setEdges((prev) => {
-                  const next: Edge[] = [...prev, { id: uid('e'), from: dn.id, to: created.id, kind: 'lineage' }]
-                  stateRef.current = { ...stateRef.current, edges: next }
-                  persist(stateRef.current.nodes, next, stateRef.current.view)
-                  return next
-                })
-                toast(`已建视频节点：${shot.title}`, 'ok')
-              }}
-            />
-            </React.Suspense>
-          )
-        })()}
 
         {editTextId && (() => {
         const en = nodes.find((x) => x.id === editTextId)

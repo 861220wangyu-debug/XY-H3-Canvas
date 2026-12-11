@@ -1,10 +1,8 @@
 import React, { useRef, useState } from 'react'
 import { Icon } from '../Icon'
 import { assetUrl } from '../../lib/store'
-import { DIRECTOR_ENABLED } from '../../lib/features'
 import { Thumb } from '../Thumb'
 import type { ImageNodeData, VideoNodeData } from '../ParamPanels'
-import type { DirectorState } from '../director/DirectorScene'
 import type { NodeGen } from '@shared/types'
 
 export type NodeKind =
@@ -12,6 +10,7 @@ export type NodeKind =
   | 'script'
   | 'image'
   | 'video'
+  /** 历史类型：3D 导演台已从项目移除，仅用于兼容老画布里的残留节点 */
   | 'director'
   | 'editor'
   | 'audio'
@@ -48,10 +47,6 @@ export interface CanvasNodeData {
   mentions?: Array<{ nodeId: string; type: 'image' | 'video' | 'audio' | 'text'; label: string; path?: string }>
   /** 最近一次提交的 ComfyUI 任务 id（重启后对账用） */
   jobId?: string
-  /** 导演台场景数据 */
-  director?: DirectorState
-  /** 导演台渲染的缩略图（dataURL） */
-  directorThumb?: string
   /** 选中的自定义工作流 id（空 = 内置） */
   workflowId?: string
   /** Config 节点：生成模式（image/video）与批量张数（infinite-canvas Config 枢纽） */
@@ -68,7 +63,7 @@ export const KIND_META: Record<NodeKind, { icon: string; label: string; ratio: n
   script: { icon: 'film', label: '脚本节点', ratio: 0.62, width: 320 },
   image: { icon: 'image', label: '图片节点', ratio: 0.62, width: 320 },
   video: { icon: 'video', label: '视频节点', ratio: 0.62, width: 320 },
-  director: { icon: 'compass', label: '导演台', ratio: 0.78, width: 360 },
+  director: { icon: 'compass', label: '导演台（已移除）', ratio: 0.78, width: 360 },
   editor: { icon: 'scissors', label: '剪辑器', ratio: 0.62, width: 320 },
   audio: { icon: 'audio', label: '音频节点', ratio: 0.62, width: 320 },
   asset: { icon: 'folder', label: '素材节点', ratio: 0.7, width: 280 },
@@ -87,7 +82,6 @@ export function NodeCard({
   onSelect,
   onDelete,
   onStartLink,
-  onOpenDirector,
   onEditText,
   onFullscreen,
   onExtend
@@ -104,7 +98,6 @@ export function NodeCard({
   onSelect: () => void
   onDelete: () => void
   onStartLink: (side: 'left' | 'right', e: React.PointerEvent) => void
-  onOpenDirector: () => void
   /** 卡片内文本过长时打开叠层大编辑器 */
   onEditText?: () => void
   /** 右下角全屏查看生成结果 */
@@ -199,10 +192,6 @@ export function NodeCard({
             ) : (
               <Thumb path={node.assetPath} size={720} className="pointer-events-none h-full w-full bg-black/40 object-contain" />
             )
-          ) : node.directorThumb ? (
-            <img src={node.directorThumb} className="pointer-events-none h-full w-full object-contain" draggable={false} />
-          ) : node.kind === 'director' ? (
-            <DirectorPlaceholder onOpen={onOpenDirector} />
           ) : node.kind === 'text' || node.kind === 'script' ? (
             <div className="relative h-full">
               <div
@@ -272,7 +261,7 @@ export function NodeCard({
           )}
 
           {/* 右下角全屏：按原始画幅观看生成结果 */}
-          {(node.assetPath || node.directorThumb) && onFullscreen && (
+          {(node.assetPath) && onFullscreen && (
             <button
               data-nodrag
               onPointerDown={(e) => e.stopPropagation()}
@@ -335,6 +324,14 @@ function EmptyPlaceholder({ kind }: { kind: NodeKind }): JSX.Element {
       { icon: 'video', label: '连入视频 → 时序超分' }
     ]
   }
+  if (kind === 'director') {
+    return (
+      <div className="relative flex h-full w-full flex-col items-center justify-center gap-1.5 text-white/25">
+        <Icon name="compass" size={24} />
+        <div className="text-[11px]">该节点类型已移除</div>
+      </div>
+    )
+  }
   if (kind === 'config') {
     return (
       <div className="relative h-full w-full">
@@ -362,37 +359,6 @@ function EmptyPlaceholder({ kind }: { kind: NodeKind }): JSX.Element {
           ))}
         </div>
       )}
-    </div>
-  )
-}
-
-function DirectorPlaceholder({ onOpen }: { onOpen: () => void }): JSX.Element {
-  return (
-    <div className="relative h-full w-full bg-gradient-to-b from-[#101014] to-[#0a0a0d]">
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <div className="mb-1 text-[10px] text-white/35">角色A</div>
-        <div className="relative h-[62px] w-[26px]">
-          <div className="absolute left-1/2 top-0 h-3 w-3 -translate-x-1/2 rounded-full bg-[#2a5fd4]" />
-          <div className="absolute left-1/2 top-3 h-7 w-[18px] -translate-x-1/2 rounded-[3px] bg-[#2a5fd4]" />
-          <div className="absolute left-[2px] top-4 h-5 w-[5px] rounded bg-[#2a5fd4]" />
-          <div className="absolute right-[2px] top-4 h-5 w-[5px] rounded bg-[#2a5fd4]" />
-          <div className="absolute left-[7px] top-[38px] h-6 w-[4px] rounded bg-[#2a5fd4]" />
-          <div className="absolute right-[7px] top-[38px] h-6 w-[4px] rounded bg-[#2a5fd4]" />
-        </div>
-        {DIRECTOR_ENABLED ? (
-          <button
-            onClick={(e) => {
-              e.stopPropagation()
-              onOpen()
-            }}
-            className="mt-3 rounded-lg bg-white/10 px-3 py-1.5 text-[12px] text-white/80 hover:bg-white/[0.16]"
-          >
-            打开导演台
-          </button>
-        ) : (
-          <div className="mt-3 rounded-lg bg-white/[0.04] px-3 py-1.5 text-[11px] text-white/30">导演台暂未开放</div>
-        )}
-      </div>
     </div>
   )
 }

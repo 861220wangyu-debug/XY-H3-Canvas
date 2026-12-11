@@ -27,7 +27,6 @@ import { TelaLauncher, patchTelaUpdater } from './tela/launcher'
 import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
 import { llmComplete, llmModels, llmTest } from './llm/complete'
-import { registerDirectorAi } from './directorAi'
 import { request } from './http'
 import { checkAppUpdate, installAppUpdate } from './appUpdate'
 
@@ -281,9 +280,6 @@ function registerIpc(): void {
   ipcMain.handle(IPC.llmComplete, (_e, args: LlmCompleteArgs) => llmComplete(store.all().llm, args))
   ipcMain.handle(IPC.llmModels, () => llmModels(store.all().llm))
   ipcMain.handle(IPC.llmTest, (_e, model?: string) => llmTest(store.all().llm, model))
-
-  // ---------- 3D 导演台独立 AI 接口（照抄重构前实现） ----------
-  registerDirectorAi()
 
   ipcMain.handle(IPC.imageGenerate, async (_e, req: GenerationImageRequest) => {
     const provider = store.all().providers.find((p) => p.id === req.providerId)

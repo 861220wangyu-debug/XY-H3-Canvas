@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom'
 import { Icon } from '../Icon'
 import { Button } from '../ui'
 import { assetUrl, useApp } from '../../lib/store'
-import { DIRECTOR_ENABLED } from '../../lib/features'
 import { MOTION_PRESETS } from '../../lib/motions'
 import {
   IMAGE_COUNTS,
@@ -106,7 +105,6 @@ function NodePanelInner({
   onPatch,
   onRun,
   onDelete,
-  onOpenDirector,
   onClose,
   upstreamNodes,
   onReorderUpstream,
@@ -119,7 +117,6 @@ function NodePanelInner({
   onPatch: (patch: Partial<CanvasNodeData>) => void
   onRun: () => void
   onDelete: () => void
-  onOpenDirector: () => void
   onClose: () => void
   /** 上游连线节点（@ 引用候选） */
   upstreamNodes?: CanvasNodeData[]
@@ -139,11 +136,7 @@ function NodePanelInner({
       className="absolute z-[55] w-[660px] rounded-[14px] border border-white/8 bg-[#1a1a1a] p-3 shadow-2xl"
     >
       {node.kind === 'director' ? (
-        DIRECTOR_ENABLED ? (
-          <DirectorPanel value={node.text ?? ''} onChange={(v) => onPatch({ text: v })} onOpen={onOpenDirector} />
-        ) : (
-          <div className="px-2 py-6 text-center text-[12px] text-white/35">导演台暂未开放</div>
-        )
+        <div className="px-2 py-6 text-center text-[12px] text-white/35">该节点类型已移除</div>
       ) : node.kind === 'audio' ? (
         <AudioPanel node={node} onPatch={onPatch} onClose={onClose} />
       ) : node.kind === 'text' || node.kind === 'script' ? (
@@ -902,46 +895,6 @@ function TextPanel({
         className="bg-transparent px-1 text-[14px] leading-[1.65] text-white/85 outline-none placeholder:text-white/25"
       />
       <AiTextRow kind={kind} value={value} onChange={onChange} />
-    </div>
-  )
-}
-
-function DirectorPanel({
-  value,
-  onChange,
-  onOpen
-}: {
-  value: string
-  onChange: (v: string) => void
-  onOpen: () => void
-}): JSX.Element {
-  return (
-    <div>
-      <div className="mb-2 flex items-center justify-between">
-        <button
-          onClick={onOpen}
-          className="flex h-7 items-center gap-1.5 rounded-lg bg-white px-3 text-[12px] font-medium text-black hover:bg-white/90"
-        >
-          <Icon name="compass" size={12} />
-          打开导演台
-        </button>
-        <span className="text-[11px] text-white/30">3D 摆位 · 机位取景</span>
-      </div>
-      <div className="flex items-end gap-2">
-        <div className="flex-1">
-          <FixedTextarea
-            value={value}
-            onChange={onChange}
-            rows={2}
-            placeholder="描述想要搭建的场景，支持通过参考图创建"
-            overlayTitle="编辑场景描述"
-            className="rounded-xl bg-black/30 px-3 py-2 text-[13.5px] leading-[1.6] text-white/85 outline-none placeholder:text-white/25"
-          />
-        </div>
-        <button className="mb-1 flex h-8 w-8 items-center justify-center rounded-full bg-white/[0.06] text-white/60 hover:bg-white/12">
-          <Icon name="plus" size={14} />
-        </button>
-      </div>
     </div>
   )
 }

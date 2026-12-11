@@ -21,7 +21,7 @@ export interface Provider {
   createdAt: number
 }
 
-/** 画布自带的大模型通道（OpenAI 兼容）：提示词优化 / Agent 操控 / 导演台规划共用 */
+/** 画布自带的大模型通道（OpenAI 兼容）：提示词优化 / Agent 操控共用 */
 export interface LlmConfig {
   baseUrl: string
   apiKey: string
