@@ -2204,7 +2204,6 @@ export default function Workspace({
                 stateRef.current = { ...stateRef.current, view: next }
                 persist(nodes, edges, next)
               }}
-              onClose={() => setMapOpen(false)}
             />
           </div>
         )}
