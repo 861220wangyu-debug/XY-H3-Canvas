@@ -41,6 +41,16 @@ node_modules\electron\dist\electron.exe .
 
 启动后到 **设置 → Tela 后端** 填引擎地址（默认 `http://127.0.0.1:17860`）与模型目录，点「连接并保存」。
 
+## 从仓库更新
+
+源码模式（本目录带 `.git` 与 `node_modules`）下，画布会直接对着仓库 main 分支比对提交：
+
+- 设置 → **版本更新** → 「H3-Canvas 画布本体」卡片，点「检查仓库」看本地/远端提交号
+- 点「更新并重启」后：后台脚本执行 `git pull --ff-only` → 重新构建 → 自动拉起新版本
+- 更新日志：`%APPDATA%\H3-Canvas\app-update.log`
+
+装成安装包（没有 `.git`）时，该卡片只能检查版本，更新请从仓库 Releases 下载新安装包。
+
 ## 打包成安装程序
 
 ```powershell

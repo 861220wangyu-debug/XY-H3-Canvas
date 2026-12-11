@@ -134,8 +134,11 @@ export function installAppUpdate(): { ok: boolean; message: string } {
     `& ${q(git)} pull --ff-only origin ${BRANCH} *>> $log`,
     `$pull = $LASTEXITCODE`,
     `if ($pull -ne 0) { "git pull failed: $pull" | Out-File -FilePath $log -Append -Encoding utf8 } else {`,
-    `  & 'node' 'node_modules\\electron-vite\\bin\\electron-vite.js' build *>> $log`,
+    // 本机不一定装了 node：直接用应用自带的 Electron 以 Node 模式跑构建
+    `  $env:ELECTRON_RUN_AS_NODE = '1'`,
+    `  & ${q(electron)} 'node_modules\\electron-vite\\bin\\electron-vite.js' build *>> $log`,
     `  "build exit: $LASTEXITCODE" | Out-File -FilePath $log -Append -Encoding utf8`,
+    `  Remove-Item Env:\\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue`,
     `}`,
     `Start-Process -FilePath ${q(electron)} -ArgumentList '.' -WorkingDirectory $root`,
     ''
