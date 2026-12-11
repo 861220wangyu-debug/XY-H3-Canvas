@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../Icon'
 import { useApp } from '../../lib/store'
-import { DirectorScene, DEFAULT_DIRECTOR_STATE, type DirectorObject, type DirectorShot, type DirectorState } from './DirectorScene'
+import { DirectorScene, DEFAULT_DIRECTOR_STATE, type DirectorKeyframe, type DirectorObject, type DirectorShot, type DirectorState, type DirectorTimeline } from './DirectorScene'
 import { shushuToDirector, parseShushuPasted, SHUSHU_POSES, SHUSHU_TYPE_LABELS } from './DirectorAdapter'
 import { JOINT_LABELS } from './CharacterRig'
 import { callLlm, extractJson, llmMissingHint, llmReady } from '../../lib/ai'
@@ -714,6 +714,216 @@ export function DirectorStage({
   /** 道具库面板 */
   const [libOpen, setLibOpen] = useState(false)
 
+  // ── 视口 / 面板 ─────────────────────────────────────────
+  const [viewMode, setViewMode] = useState<'perspective' | 'top' | 'preview'>('perspective')
+  const [gridOn, setGridOn] = useState(true)
+  const [snapOn, setSnapOn] = useState(true)
+  const [shadowOn, setShadowOn] = useState(true)
+  const [labelOn, setLabelOn] = useState(true)
+  const [proxyOn, setProxyOn] = useState(true)
+  const [watermarkOn, setWatermarkOn] = useState(false)
+  const [aspect, setAspect] = useState('16:9')
+  const [longEdge, setLongEdge] = useState(1920)
+  const [bottomTab, setBottomTab] = useState<'shots' | 'timeline'>('shots')
+  const [projectName, setProjectName] = useState('窗边 · 对话场景')
+  const [light, setLight] = useState({
+    ambient: initial?.lighting?.ambient ?? 1.1,
+    key: initial?.lighting?.key ?? 1.5,
+    shadow: initial?.lighting?.shadow ?? 0.6,
+    azimuth: initial?.lighting?.azimuth ?? 40,
+    elevation: initial?.lighting?.elevation ?? 45
+  })
+  const [tl, setTl] = useState<DirectorTimeline>(() => ({
+    duration: initial?.timeline?.duration ?? 60,
+    fps: 30,
+    in: initial?.timeline?.in ?? 0,
+    out: initial?.timeline?.out ?? 60,
+    keys: initial?.timeline?.keys ? JSON.parse(JSON.stringify(initial.timeline.keys)) : [],
+    animIds: initial?.timeline?.animIds ?? [],
+    camCues: initial?.timeline?.camCues ? JSON.parse(JSON.stringify(initial.timeline.camCues)) : []
+  }))
+  const [playhead, setPlayhead] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const [recording, setRecording] = useState(false)
+  const undoRef = useRef<DirectorState[]>([])
+  const redoRef = useRef<DirectorState[]>([])
+  const [hist, setHist] = useState(0)
+
+  const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T
+
+  const pushHistory = (): void => {
+    undoRef.current = [...undoRef.current.slice(-59), clone(state)]
+    redoRef.current = []
+    setHist((n) => n + 1)
+  }
+
+  const undo = (): void => {
+    const prev = undoRef.current.pop()
+    if (!prev) return
+    redoRef.current = [...redoRef.current, clone(state)]
+    setState(prev)
+    sceneRef.current?.replaceScene(prev)
+    setHist((n) => n + 1)
+  }
+
+  const redo = (): void => {
+    const next = redoRef.current.pop()
+    if (!next) return
+    undoRef.current = [...undoRef.current, clone(state)]
+    setState(next)
+    sceneRef.current?.replaceScene(next)
+    setHist((n) => n + 1)
+  }
+
+  /** 时间轴：某对象在 t 时刻的插值变换 */
+  const sampleAt = (targetId: string, t: number): DirectorKeyframe | null => {
+    const ks = tl.keys.filter((k) => k.targetId === targetId).sort((a, b) => a.t - b.t)
+    if (!ks.length) return null
+    if (t <= ks[0].t) return ks[0]
+    const last = ks[ks.length - 1]
+    if (t >= last.t) return last
+    for (let i = 0; i < ks.length - 1; i++) {
+      const a = ks[i]
+      const b = ks[i + 1]
+      if (t >= a.t && t <= b.t) {
+        const f = (t - a.t) / Math.max(1e-6, b.t - a.t)
+        const mix = (x: number[], y: number[]): [number, number, number] =>
+          x.map((v, i2) => v + (y[i2] - v) * f) as [number, number, number]
+        return { t, targetId, position: mix(a.position, b.position), rotation: mix(a.rotation, b.rotation), scale: mix(a.scale, b.scale) }
+      }
+    }
+    return last
+  }
+
+  const applyTime = (t: number): void => {
+    const scene = sceneRef.current
+    if (!scene) return
+    for (const id of tl.animIds) {
+      const s = sampleAt(id, t)
+      const obj = scene.objects.get(id)
+      if (!s || !obj) continue
+      obj.position.fromArray(s.position)
+      obj.rotation.fromArray(s.rotation)
+      obj.scale.fromArray(s.scale)
+      if (state.objects.find((o) => o.id === id)?.type === 'camera') scene.refreshCamera(id)
+    }
+    const cues = tl.camCues.filter((c) => c.t <= t).sort((a, b) => b.t - a.t)
+    if (cues.length && cues[0].cameraId !== state.activeCameraId) {
+      const camId = cues[0].cameraId
+      setState((p) => ({ ...p, activeCameraId: camId }))
+      scene.viewThrough(camId)
+    }
+  }
+
+  useEffect(() => {
+    if (!playing) return
+    let raf = 0
+    const t0 = performance.now() - playhead * 1000
+    const loop = (now: number): void => {
+      const raw = (now - t0) / 1000
+      const span = Math.max(0.2, tl.out - tl.in)
+      const t = raw > tl.out ? tl.in + ((raw - tl.in) % span) : raw
+      setPlayhead(t)
+      applyTime(t)
+      raf = requestAnimationFrame(loop)
+    }
+    raf = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(raf)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, tl.out, tl.in, tl.keys, tl.animIds, tl.camCues])
+
+  const recordKey = (id?: string): void => {
+    const target = state.objects.find((o) => o.id === (id ?? selectedId))
+    if (!target) return
+    const t = Number(playhead.toFixed(2))
+    const k: DirectorKeyframe = {
+      t,
+      targetId: target.id,
+      position: [...target.position],
+      rotation: [...target.rotation],
+      scale: [...target.scale]
+    }
+    setTl((prev) => ({
+      ...prev,
+      animIds: prev.animIds.includes(target.id) ? prev.animIds : [...prev.animIds, target.id],
+      keys: [...prev.keys.filter((x) => !(x.targetId === target.id && Math.abs(x.t - t) < 0.05)), k].sort((a, b) => a.t - b.t)
+    }))
+    toast(`已在 ${t.toFixed(1)}s 记录关键帧`, 'ok')
+  }
+
+  const downloadUrl = (url: string, name: string): void => {
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    a.click()
+  }
+
+  const exportPng = (): void => {
+    const scene = sceneRef.current
+    if (!scene) return
+    const camName = state.objects.find((o) => o.id === state.activeCameraId)?.name ?? ''
+    const url = scene.snapshotAs({
+      aspect,
+      longEdge,
+      watermark: watermarkOn ? camName : '',
+      cameraId: viewMode === 'preview' ? state.activeCameraId : null
+    })
+    downloadUrl(url, `${projectName || '导演台'}-${camName || 'view'}.png`)
+    toast('已导出 PNG', 'ok')
+  }
+
+  const exportObj = (): void => {
+    const scene = sceneRef.current
+    if (!scene) return
+    const text = scene.exportObjText()
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
+    downloadUrl(url, `${projectName || '导演台'}.obj`)
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000)
+    toast('已导出 OBJ（材质色写在顶点注释里）', 'ok')
+  }
+
+  const exportVideo = async (): Promise<void> => {
+    const scene = sceneRef.current
+    if (!scene) return
+    setRecording(true)
+    toast(`开始实时录制 ${(tl.out - tl.in).toFixed(1)} 秒…`, 'info')
+    try {
+      const { blob, ext } = await scene.recordVideo(tl.out - tl.in, viewMode === 'preview' ? state.activeCameraId : null)
+      const url = URL.createObjectURL(blob)
+      downloadUrl(url, `${projectName || '导演台'}.${ext}`)
+      window.setTimeout(() => URL.revokeObjectURL(url), 8000)
+      toast(`已导出视频（${ext.toUpperCase()}）`, 'ok')
+    } catch {
+      toast('录制失败，浏览器不支持 MediaRecorder', 'warn')
+    } finally {
+      setRecording(false)
+    }
+  }
+
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (!scene) return
+    scene.gridVisible = gridOn
+    scene.shadowEnabled = shadowOn
+    scene.labelsVisible = labelOn
+    scene.proxiesVisible = proxyOn
+    scene.applyVisibility()
+  }, [gridOn, shadowOn, labelOn, proxyOn, ready])
+
+  useEffect(() => {
+    sceneRef.current?.setSnap(snapOn)
+  }, [snapOn, ready])
+
+  useEffect(() => {
+    sceneRef.current?.setViewMode(viewMode, state.activeCameraId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, ready])
+
+  useEffect(() => {
+    sceneRef.current?.setLighting(light)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [light, ready])
+
   const selected = state.objects.find((o) => o.id === selectedId)
   const cameras = useMemo(() => state.objects.filter((o) => o.type === 'camera'), [state.objects])
 
@@ -995,776 +1205,999 @@ export function DirectorStage({
 
   const filtered = state.objects.filter((o) => !query || o.name.includes(query))
 
+const BTN =
+    'rounded-md border border-[#313143] bg-[#22222a] px-2.5 py-[7px] text-[12px] text-[#e9e9f0] transition-colors hover:bg-[#2e2e3a] disabled:cursor-default disabled:opacity-35'
+  const BTN_ON =
+    'rounded-md border border-[#6c5ce7] bg-[#6c5ce7] px-2.5 py-[7px] text-[12px] text-white transition-colors hover:bg-[#5d51c2]'
+  const INPUT =
+    'w-full min-w-0 rounded-md border border-[#313143] bg-[#16161a] px-2 py-[7px] text-[12.5px] text-[#e9e9f0] outline-none focus:border-[#6c5ce7]'
+  const LBL = 'text-[11px] font-semibold tracking-[1px] text-[#9a9aae]'
+
+  const SHAPES: Array<{ shape: string; label: string }> = [
+    { shape: 'box', label: '方块 / 台子' },
+    { shape: 'cylinder', label: '圆柱' },
+    { shape: 'sphere', label: '球体' },
+    { shape: 'cone', label: '圆锥' },
+    { shape: 'plane', label: '平面' },
+    { shape: 'floor', label: '地面' }
+  ]
+
+  /** 形状默认尺寸（米），与 DirectorScene 的几何基准一致；scale 是"米 ÷ 基础几何"的倍率 */
+  const addShape = (shape: string, label: string): void => {
+    pushHistory()
+    const obj: DirectorObject = {
+      id: `prop-${Date.now().toString(36)}`,
+      type: 'prop',
+      name: label,
+      color: '#8d8d9e',
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      shushuShape: shape
+    }
+    const next: DirectorState = { ...state, objects: clone([...state.objects, obj]) as DirectorObject[] }
+    settleScene(next.objects)
+    setState(next)
+    sceneRef.current?.replaceScene(next)
+    setSelectedId(obj.id)
+  }
+
+  const addCharacter = (): void => {
+    pushHistory()
+    const n = state.objects.filter((o) => o.type === 'character').length + 1
+    const obj: DirectorObject = {
+      id: `char-${Date.now().toString(36)}`,
+      type: 'character',
+      name: `角色${String.fromCharCode(64 + Math.min(26, n))}`,
+      color: '#4f8ef7',
+      position: [Math.min(2.4, n * 0.7 - 1), 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      shushuPoseName: 'stand',
+      pose: clone(SHUSHU_POSES.stand ?? {})
+    }
+    const next: DirectorState = { ...state, objects: clone([...state.objects, obj]) as DirectorObject[] }
+    settleScene(next.objects)
+    setState(next)
+    sceneRef.current?.replaceScene(next)
+    setSelectedId(obj.id)
+    toast('已添加角色占位', 'ok')
+  }
+
+  /** 平面绘制：墙 / 矩形房间 / 圆柱。生成后自动切俯视，方便直接拖动定位 */
+  const drawPlane = (kind: 'wall' | 'room' | 'cylinder'): void => {
+    pushHistory()
+    const stamp = Date.now().toString(36)
+    const objs: DirectorObject[] = []
+    const mk = (
+      n: number,
+      name: string,
+      shape: string,
+      pos: [number, number, number],
+      scale: [number, number, number],
+      rotY = 0
+    ): DirectorObject => ({
+      id: `prop-${stamp}-${n}`,
+      type: 'prop',
+      name,
+      color: '#8d8d9e',
+      position: pos,
+      rotation: [0, rotY, 0],
+      scale,
+      shushuShape: shape
+    })
+    const H = 2.6
+    if (kind === 'wall') {
+      // 墙基础 2m 宽 2m 高：scale 2 → 4m 宽，1.2 → 2.4m 高
+      objs.push(mk(1, '墙', 'wall', [0, 1.2, 0], [2, 1.2, 1]))
+    } else if (kind === 'room') {
+      objs.push(mk(1, '墙·北', 'wall', [0, H / 2, -2], [2, H / 2, 1]))
+      objs.push(mk(2, '墙·南', 'wall', [0, H / 2, 2], [2, H / 2, 1]))
+      objs.push(mk(3, '墙·西', 'wall', [-2, H / 2, 0], [2, H / 2, 1], Math.PI / 2))
+      objs.push(mk(4, '墙·东', 'wall', [2, H / 2, 0], [2, H / 2, 1], Math.PI / 2))
+    } else {
+      objs.push(mk(1, '圆柱', 'cylinder', [0, 1, 0], [1, 2, 1]))
+    }
+    const next: DirectorState = { ...state, objects: clone([...state.objects, ...objs]) as DirectorObject[] }
+    setState(next)
+    sceneRef.current?.replaceScene(next)
+    setSelectedId(objs[0].id)
+    setViewMode('top')
+    toast(kind === 'room' ? '已生成 4×4m 房间（4 面墙）' : kind === 'wall' ? '已生成 4m 长墙' : '已生成 1m 直径圆柱', 'ok')
+  }
+
+  const clearScene = (): void => {
+    pushHistory()
+    const keep = state.objects.filter((o) => o.type === 'camera')
+    const next: DirectorState = { ...state, objects: keep, activeCameraId: keep[0]?.id ?? state.activeCameraId }
+    setState(next)
+    sceneRef.current?.replaceScene(next)
+    setSelectedId(keep[0]?.id ?? '')
+    toast('已清空场景物品', 'ok')
+  }
+
+  const addShot = (): void => {
+    pushHistory()
+    const id = `cam-${Date.now().toString(36)}`
+    const next = sceneRef.current?.addCamera(state.activeCameraId, id, `机位${cameras.length + 1}`)
+    if (!next) return
+    const nx: DirectorState = { ...state, objects: [...state.objects, next], activeCameraId: id }
+    setState(nx)
+    setSelectedId(id)
+    void setPreview('')
+    toast(`已添加机位${cameras.length + 1}`, 'ok')
+  }
+
+  const focusSelected = (): void => {
+    const scene = sceneRef.current
+    const obj = scene?.objects.get(selectedId)
+    if (!scene || !obj) return
+    scene.orbit.target.copy(obj.position)
+    scene.camera.lookAt(obj.position)
+    scene.orbit.update()
+  }
+
+  const numField = (label: string, value: number, step: number, onChange: (v: number) => void): React.ReactElement => (
+    <label className="block">
+      <span className="font-mono text-[11px] text-[#9a9aae]">{label}</span>
+      <input
+        type="number"
+        step={step}
+        value={Number.isFinite(value) ? Number(value.toFixed(2)) : 0}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="mt-1 w-full rounded-md border border-[#313143] bg-[#16161a] px-1 py-[6px] text-center font-mono text-[11.5px] outline-none focus:border-[#6c5ce7]"
+      />
+    </label>
+  )
+
+  const timecode = (t: number): string => {
+    const mm = Math.floor(t / 60)
+    const ss = Math.floor(t % 60)
+    const ff = Math.floor((t - Math.floor(t)) * tl.fps)
+    return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}:${String(ff).padStart(2, '0')}`
+  }
+  const pct = (t: number): string => `${Math.max(0, Math.min(100, (t / Math.max(0.1, tl.duration)) * 100))}%`
+
+  const curCam = state.objects.find((o) => o.id === state.activeCameraId)
+
+  const viewLabel =
+    viewMode === 'top' ? '平面布局 · 俯视' : viewMode === 'preview' ? `机位取景 · ${curCam?.name ?? '—'}` : '自由编辑视角'
+  const animRows = tl.animIds.map((id) => ({
+    id,
+    label: state.objects.find((o) => o.id === id)?.name ?? id
+  }))
+
+  const seek = (t: number): void => {
+    const clamped = Math.max(0, Math.min(tl.duration, t))
+    setPlayhead(clamped)
+    applyTime(clamped)
+  }
+
+  const onLaneDown = (e: React.MouseEvent<HTMLDivElement>): void => {
+    const r = e.currentTarget.getBoundingClientRect()
+    seek(((e.clientX - r.left) / Math.max(1, r.width)) * tl.duration)
+  }
+
+  const dragRange = (which: 'in' | 'out') => (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation()
+    const lane = (e.currentTarget.parentElement as HTMLDivElement).getBoundingClientRect()
+    const move = (ev: PointerEvent): void => {
+      const t = Math.max(0, Math.min(tl.duration, ((ev.clientX - lane.left) / Math.max(1, lane.width)) * tl.duration))
+      setTl((prev) => {
+        const inT = which === 'in' ? Math.min(t, prev.out - 0.2) : prev.in
+        const outT = which === 'out' ? Math.max(t, prev.in + 0.2) : prev.out
+        return { ...prev, in: Number(inT.toFixed(2)), out: Number(outT.toFixed(2)) }
+      })
+    }
+    const up = (): void => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
   return (
-    <div className="fixed inset-0 z-[70] flex flex-col bg-[#0d0f14] text-white">
-      {/* 顶部条 */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/6 px-3">
-        <div className="flex items-center gap-2">
-          <button
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-white/50 hover:bg-white/8 hover:text-white"
-            onClick={onClose}
-          >
-            <Icon name="x" size={14} />
-          </button>
-          <span className="text-[13.5px] font-medium">3D 导演台</span>
+    <div className="fixed inset-0 z-[70] flex flex-col bg-[#121215] text-[13px] text-[#e9e9f0]">
+      {/* ── 顶栏 ─────────────────────────────────────────── */}
+      <header className="flex h-16 shrink-0 items-center gap-6 border-b border-[#313143] px-5">
+        <div className="shrink-0">
+          <div className="text-[21px] font-bold leading-none tracking-[2px]">H3 导演台</div>
+          <div className="mt-1 font-mono text-[10px] tracking-[1px] text-[#6c5ce7]">DIRECTOR DESK / 01</div>
         </div>
-
-        <div className="flex items-center gap-1 rounded-xl bg-white/[0.06] p-1">
-          <button
-            onClick={() => setCameraView(false)}
-            className={`h-7 rounded-lg px-3 text-[12.5px] transition-colors ${!cameraView ? 'bg-white text-black' : 'text-white/60 hover:text-white'}`}
-          >
-            导演视角
+        <input
+          value={projectName}
+          onChange={(e) => setProjectName(e.target.value)}
+          maxLength={40}
+          aria-label="项目名称"
+          className="h-8 w-[240px] rounded-md border border-transparent bg-transparent px-2 text-[13px] outline-none hover:border-[#313143] focus:border-[#6c5ce7]"
+        />
+        <div className="ml-auto flex items-center gap-2">
+          <button onClick={undo} disabled={!undoRef.current.length} title="Ctrl+Z" className={BTN}>
+            撤销
+          </button>
+          <button onClick={redo} disabled={!redoRef.current.length} title="Ctrl+Shift+Z" className={BTN}>
+            重做
+          </button>
+          <button onClick={exportPng} className={BTN} title="用当前取景机位出图，自动隐藏网格与轴柄">
+            导出画面 PNG
+          </button>
+          <button onClick={exportObj} className={BTN} title="导出 .obj 几何（物体颜色写在文件内）">
+            导出场景 OBJ
           </button>
           <button
-            onClick={() => setCameraView(true)}
-            className={`h-7 rounded-lg px-3 text-[12.5px] transition-colors ${cameraView ? 'bg-white text-black' : 'text-white/60 hover:text-white'}`}
+            onClick={() => void exportVideo()}
+            disabled={recording}
+            className={BTN}
+            title="按导出范围实时录制画布，优先 MP4(H.264)，不支持时退回 WebM"
           >
-            机位视角
+            {recording ? '录制中…' : '导出 MP4'}
           </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => sceneRef.current?.resetView()}
-            className="h-7 rounded-lg bg-white/[0.06] px-2.5 text-[12px] text-white/70 hover:bg-white/10 hover:text-white"
-          >
-            重置视角
+          <span className="mx-1 h-6 w-px bg-[#313143]" />
+          <button onClick={() => setImportOpen(true)} className={BTN}>
+            导入场景
           </button>
-          <button
-            onClick={() => setImportOpen(true)}
-            className="h-7 rounded-lg bg-white/[0.06] px-2.5 text-[12px] text-white/70 hover:bg-white/10 hover:text-white"
-          >
-            导入术术场景
-          </button>
-          <button className="h-7 rounded-lg bg-white px-3 text-[12.5px] font-medium text-black hover:bg-white/90" onClick={save}>
+          <button onClick={save} className={BTN_ON}>
             保存到画布
           </button>
+          <button onClick={onClose} className={BTN} title="关闭导演台">
+            关闭
+          </button>
         </div>
-      </div>
+      </header>
 
-      <div className="flex min-h-0 flex-1">
-        {/* 工具竖栏 */}
-        <div className="flex w-14 shrink-0 flex-col items-center gap-1 border-r border-white/6 py-2">
-          {TOOLS.map((t) => (
-            <button
-              key={t.id}
-              onClick={() => setGizmo(t.id)}
-              title={t.label}
-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
-                gizmo === t.id ? 'bg-white/12 text-white' : 'text-white/40 hover:bg-white/6 hover:text-white/80'
-              }`}
-            >
-              <Icon name={t.icon} size={16} />
-            </button>
-          ))}
-          <div className="my-1 h-px w-6 bg-white/8" />
-          <button
-            onClick={() => setCameraView((v) => !v)}
-            title="机位视角"
-            className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
-              cameraView ? 'bg-white/12 text-white' : 'text-white/40 hover:bg-white/6 hover:text-white/80'
-            }`}
-          >
-            <Icon name="video" size={16} />
-          </button>
-          <button
-            onClick={save}
-            title="当前视角拍成缩略图"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-white/40 hover:bg-white/6 hover:text-white/80"
-          >
-            <Icon name="download" size={16} />
-          </button>
-          <div className="mt-auto flex flex-col items-center gap-1">
-            <button
-              onClick={() => setLibOpen((v) => !v)}
-              title="道具库"
-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
-                libOpen ? 'bg-white/12 text-white' : 'text-white/40 hover:bg-white/6 hover:text-white/80'
-              }`}
-            >
-              <Icon name="folder" size={16} />
-            </button>
-            {[
-              { icon: 'image', label: '贴图' },
-              { icon: 'wand', label: '特效' }
-            ].map((t) => (
+      <main className="grid min-h-0 flex-1 grid-cols-[220px_minmax(280px,1fr)_264px]">
+        {/* ── 左栏 ─────────────────────────────────────── */}
+        <aside className="scroll-area flex flex-col overflow-y-auto border-r border-[#313143] bg-[#1a1a20] px-4 py-5">
+          <div className={LBL}>00 / 子项管理</div>
+          <div className="mt-2 grid grid-cols-3 gap-1.5">
+            {shots.map((s, i) => (
               <button
-                key={t.label}
-                disabled
-                title={`${t.label}：未接入`}
-                className="flex h-9 w-9 cursor-not-allowed items-center justify-center rounded-lg text-white/15"
+                key={s.id}
+                onClick={() => {
+                  if (s.cameraId) {
+                    setState((p) => ({ ...p, activeCameraId: s.cameraId as string }))
+                    setViewMode('preview')
+                  }
+                  toast(`已切到 ${s.title} 的机位`, 'info')
+                }}
+                title={`${s.title} · ${s.seconds}s`}
+                className="truncate rounded-md border border-[#313143] bg-[#22222a] px-1 py-2 text-[12px] hover:bg-[#2e2e3a]"
               >
-                <Icon name={t.icon} size={16} />
+                {i + 1}. {s.title}
               </button>
             ))}
-          </div>
-        </div>
-
-        {/* 场景树 */}
-        <div className="flex w-[210px] shrink-0 flex-col border-r border-white/6 bg-[#111318]">
-          <div className="flex items-center justify-between px-3 pb-2 pt-3">
-            <span className="text-[12px] text-white/50">场景</span>
             <button
-              onClick={() => {
-                const id = `cam-${Date.now().toString(36)}`
-                const src = state.activeCameraId
-                const next = sceneRef.current?.addCamera(src, id, `机位${cameras.length + 1}`)
-                if (next) {
-                  setState((prev) => ({ ...prev, objects: [...prev.objects, next], activeCameraId: id }))
-                  setSelectedId(id)
-                  toast(`已添加机位${cameras.length + 1}`, 'ok')
-                }
-              }}
-              className="flex h-6 items-center gap-1 rounded-md bg-white/[0.06] px-1.5 text-[11px] text-white/60 hover:bg-white/10 hover:text-white"
-              title="添加机位"
+              onClick={() => setBottomTab('shots')}
+              className="rounded-md border border-[#313143] bg-transparent px-1 py-2 text-[12px] font-semibold text-[#9a9aae] hover:text-[#e9e9f0]"
             >
-              <Icon name="plus" size={11} />
-              机位
+              + 分镜
             </button>
           </div>
-          <div className="px-2 pb-2">
-            <div className="flex h-8 items-center gap-2 rounded-lg bg-white/[0.05] px-2">
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="请输入搜索内容"
-                className="w-full bg-transparent text-[12px] outline-none placeholder:text-white/25"
-              />
-              <Icon name="list" size={12} className="text-white/30" />
-            </div>
+
+          <div className={`${LBL} mt-5`}>01 / 场景搭建</div>
+          <h2 className="mb-3 mt-2 text-[16px] font-semibold">把想法放进空间</h2>
+          <div className="grid grid-cols-2 gap-2">
+            {SHAPES.map((s) => (
+              <button key={s.shape} onClick={() => addShape(s.shape, s.label)} className="rounded-md border border-[#313143] bg-[#22222a] py-3 text-[12px] hover:bg-[#2e2e3a]">
+                {s.label}
+              </button>
+            ))}
+            <button
+              onClick={() => setLibOpen((v) => !v)}
+              className={`col-span-2 rounded-md border py-2.5 text-[12px] ${libOpen ? BTN_ON : 'border-[#313143] bg-[#22222a] hover:bg-[#2e2e3a]'}`}
+            >
+              其他模型 · 道具库
+            </button>
+            <button onClick={addCharacter} className="col-span-2 rounded-md border border-[#313143] bg-[#22222a] py-2.5 text-[12px] hover:bg-[#2e2e3a]">
+              ＋ 角色占位
+            </button>
           </div>
-          <div className="scroll-area flex-1 px-1.5">
+
+          <div className={`${LBL} mt-5`}>平面绘制</div>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <button onClick={() => drawPlane('wall')} className="rounded-md border border-[#313143] bg-[#22222a] px-1 py-2.5 text-[12px] hover:bg-[#2e2e3a]">
+              画一段墙
+            </button>
+            <button onClick={() => drawPlane('room')} className="rounded-md border border-[#313143] bg-[#22222a] px-1 py-2.5 text-[12px] hover:bg-[#2e2e3a]">
+              画矩形房间
+            </button>
+            <button onClick={() => drawPlane('cylinder')} className="col-span-2 rounded-md border border-[#313143] bg-[#22222a] py-2.5 text-[12px] hover:bg-[#2e2e3a]">
+              画圆柱
+            </button>
+          </div>
+          <p className="mt-2 text-[11px] leading-[1.7] text-[#9a9aae]">
+            画墙 / 房间会在原点按默认尺寸生成（墙 4×2.4m，房间 4×4m），切到「平面布局」可在俯视里拖动定位。
+          </p>
+
+          <div className={`${LBL} mt-5`}>AI 生成场景</div>
+          <div className="mt-2 grid gap-2">
+            <button
+              disabled={!prompt.trim() || planning}
+              onClick={() => void planWithAI()}
+              className={prompt.trim() && !planning ? BTN_ON : BTN}
+            >
+              {planning ? stage || '生成中…' : '文字生成场景'}
+            </button>
+            <button onClick={() => setImportOpen(true)} className={BTN}>
+              代码导入场景
+            </button>
+            <button
+              onClick={() => {
+                setTl((prev) => ({ ...prev, camCues: [...prev.camCues, { t: playhead, cameraId: state.activeCameraId }] }))
+                toast(`已在 ${playhead.toFixed(1)}s 插入机位切换点`, 'ok')
+              }}
+              className={BTN}
+            >
+              记录机位切换点
+            </button>
+            <button
+              onClick={() => {
+                try {
+                  window.localStorage.setItem('h3-director-preset', JSON.stringify(state.objects.filter((o) => o.type === 'prop')))
+                  toast('当前场景物品已存为预设', 'ok')
+                } catch {
+                  toast('预设保存失败', 'warn')
+                }
+              }}
+              className={BTN}
+            >
+              预设场景 · 存
+            </button>
+            <button
+              onClick={() => {
+                try {
+                  const raw = window.localStorage.getItem('h3-director-preset')
+                  if (!raw) return toast('还没有存过预设', 'warn')
+                  const props = JSON.parse(raw) as DirectorObject[]
+                  pushHistory()
+                  const keep = state.objects.filter((o) => o.type !== 'prop')
+                  const next: DirectorState = { ...state, objects: [...keep, ...props] }
+                  settleScene(next.objects)
+                  setState(next)
+                  sceneRef.current?.replaceScene(next)
+                  toast('已应用预设场景', 'ok')
+                } catch {
+                  toast('预设应用失败', 'warn')
+                }
+              }}
+              className={BTN}
+            >
+              预设场景 · 用
+            </button>
+          </div>
+          <textarea
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            rows={3}
+            placeholder="描述场景，例如：一个女生站在窗边，机位偏低仰拍"
+            className="mt-2 w-full resize-none rounded-md border border-[#313143] bg-[#16161a] px-2 py-2 text-[12px] leading-[1.6] outline-none placeholder:text-[#6a6a7d] focus:border-[#6c5ce7]"
+          />
+
+          <div className="mt-5 flex items-center justify-between">
+            <div className={LBL}>
+              场景对象 <span className="text-[#6c5ce7]">{state.objects.length}</span>
+            </div>
+            <button onClick={clearScene} className="px-1 py-1 text-[11px] text-[#9a9aae] hover:text-[#e9e9f0]">
+              清空
+            </button>
+          </div>
+          <div className="mt-2 grid gap-1">
             {filtered.map((o) => (
-              <div key={o.id} className="group/n flex items-center">
+              <div key={o.id} className="group/row flex min-w-0 items-center gap-0.5">
                 <button
                   onClick={() => {
                     setSelectedId(o.id)
-                    if (o.type === 'camera') setState((prev) => ({ ...prev, activeCameraId: o.id }))
+                    if (o.type === 'camera') setState((p) => ({ ...p, activeCameraId: o.id }))
+                    sceneRef.current?.select(o.id)
                   }}
-                  className={`mb-0.5 flex h-8 flex-1 items-center gap-2 rounded-lg px-2 text-left text-[12.5px] transition-colors ${
-                    selectedId === o.id ? 'bg-white/[0.1] text-white' : 'text-white/55 hover:bg-white/5'
+                  className={`flex min-w-0 flex-1 items-center gap-2 rounded-md border px-2 py-[7px] text-left text-[12.5px] ${
+                    selectedId === o.id ? 'border-[#6c5ce7] bg-[#2a2941]' : 'border-transparent hover:bg-[#22222a]'
                   }`}
                 >
-                  <Icon name={o.type === 'camera' ? 'video' : o.type === 'prop' ? 'grid' : 'compass'} size={13} />
+                  <span className="h-[9px] w-[9px] shrink-0 rounded-[2px]" style={{ background: o.color }} />
                   <span className="truncate">{o.name}</span>
-                  {o.type === 'camera' && state.activeCameraId === o.id && (
-                    <span className="ml-auto text-[10px] text-[#13d5ff]">取景</span>
-                  )}
+                  {o.type === 'camera' && <span className="ml-auto shrink-0 rounded-[3px] border border-[#313143] px-1 text-[9px] text-[#a29bfe]">机位</span>}
                 </button>
                 {o.type !== 'camera' && (
-                  <button
-                    onClick={() => duplicateObject(o)}
-                    className="ml-0.5 hidden h-6 w-6 items-center justify-center rounded text-white/30 hover:text-white group-hover/n:flex"
-                    title="复制一份"
-                  >
-                    <Icon name="copy" size={11} />
-                  </button>
-                )}
-                {o.type === 'camera' && cameras.length <= 1 ? null : (
-                  <button
-                    onClick={() => deleteObject(o)}
-                    className="hidden h-6 w-6 items-center justify-center rounded text-white/30 hover:text-rose-300 group-hover/n:flex"
-                    title={o.type === 'camera' ? '删除机位' : '删除'}
-                  >
-                    <Icon name="trash" size={11} />
-                  </button>
-                )}
-              </div>
-            ))}
-            <button
-              onClick={() => setLibOpen((v) => !v)}
-              className={`flex h-8 items-center justify-between rounded-lg px-2 text-[12px] transition-colors ${
-                libOpen ? 'bg-white/[0.1] text-white' : 'text-white/55 hover:bg-white/6 hover:text-white/85'
-              }`}
-            >
-              <span className="flex items-center gap-2">
-                <Icon name="layers" size={13} />
-                道具库
-              </span>
-              <Icon name={libOpen ? 'chevron' : 'plus'} size={11} />
-            </button>
-          </div>
-        </div>
-
-        {/* 视口 */}
-        <div className="relative min-w-0 flex-1">
-          <div ref={hostRef} className="absolute inset-0" />
-          {!ready && (
-            <div className="absolute inset-0 flex items-center justify-center text-[12.5px] text-white/40">正在初始化 3D…</div>
-          )}
-
-          {/* 道具库：点一下落到机位前方，自动落地并避让 */}
-          {libOpen && (
-            <div className="absolute left-3 top-3 z-20 w-[272px] rounded-xl border border-white/10 bg-[#15171d]/97 p-2 shadow-2xl backdrop-blur">
-              <div className="mb-1.5 flex items-center justify-between px-1">
-                <span className="text-[11.5px] text-white/60">道具库 · 点击添加</span>
-                <button onClick={() => setLibOpen(false)} className="text-white/35 hover:text-white" title="关闭">
-                  <Icon name="x" size={12} />
-                </button>
-              </div>
-              {['家具', '建筑', '几何'].map((g) => (
-                <div key={g} className="mb-1.5">
-                  <div className="px-1 text-[10px] text-white/25">{g}</div>
-                  <div className="mt-1 grid grid-cols-3 gap-1">
-                    {PROP_PRESETS.filter((p) => p.group === g).map((p) => (
-                      <button
-                        key={p.label}
-                        onClick={() => addProp(p)}
-                        title={`${p.label} ${p.scale.map((n) => n.toFixed(2)).join(' × ')} m`}
-                        className="flex h-7 items-center justify-center rounded-md bg-white/[0.05] text-[11px] text-white/70 transition-colors hover:bg-white/12 hover:text-white"
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-              <div className="px-1 pt-0.5 text-[10px] text-white/25">添加后自动落地，并沿最小推力避开已有物体</div>
-            </div>
-          )}
-
-          <div className="absolute inset-x-0 bottom-4 flex justify-center">
-            <div className="flex w-[560px] items-center gap-2 rounded-2xl border border-white/8 bg-[#15171d]/95 px-2 py-2 backdrop-blur">
-              <button
-                disabled
-                title="参考图：未接入"
-                className="flex h-8 w-8 cursor-not-allowed items-center justify-center rounded-lg text-white/20"
-              >
-                <Icon name="image" size={15} />
-              </button>
-              <input
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    void planWithAI()
-                  }
-                }}
-                placeholder="描述想搭建的场景，例如：一个女生站在窗边，机位偏低仰拍"
-                className="min-w-0 flex-1 bg-transparent px-1 text-[13px] outline-none placeholder:text-white/25"
-              />
-              <button
-                onClick={() => void planWithAI()}
-                disabled={!prompt.trim() || planning}
-                className="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-white px-3 text-[12px] font-medium text-black disabled:bg-white/15 disabled:text-white/40"
-              >
-                {planning ? stage || '生成中…' : shots.length ? 'AI 重新编排' : 'AI 编排'}
-              </button>
-            </div>
-          </div>
-
-          {/* 分镜表：场景 + 每镜 H3 提示词，可复制 / 发到画布 */}
-          {shots.length > 0 && (
-            <div className="absolute left-3 top-3 z-10 w-[320px] overflow-hidden rounded-xl border border-white/10 bg-[#12141a]/95 shadow-2xl backdrop-blur">
-              <div className="flex h-9 items-center gap-2 px-2.5">
-                <Icon name="film" size={12} className="text-[#4DF2C8]" />
-                <span className="text-[11.5px] text-white/70">分镜 {shots.length}</span>
-                <button
-                  className="ml-auto text-[10.5px] text-white/35 hover:text-white/75"
-                  onClick={() => setShotsOpen((v) => !v)}
-                >
-                  {shotsOpen ? '收起' : '展开'}
-                </button>
-              </div>
-              {shotsOpen && (
-                <div className="scroll-area max-h-[46vh] space-y-1.5 px-2 pb-2">
-                  {shots.map((s, i) => {
-                    const camName = state.objects.find((o) => o.id === s.cameraId)?.name ?? s.cameraId ?? '—'
-                    return (
-                      <div key={s.id} className="rounded-lg bg-white/[0.04] p-2">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[11.5px] text-white/85">
-                            {i + 1}. {s.title}
-                          </span>
-                          <span className="ml-auto shrink-0 text-[10px] text-white/35">
-                            {s.seconds}s · {camName}
-                          </span>
-                        </div>
-                        {s.action && <div className="mt-0.5 text-[10.5px] leading-[1.5] text-white/45">{s.action}</div>}
-                        {s.prompt ? (
-                          <div className="mt-1 max-h-[56px] overflow-hidden text-[10px] leading-[1.45] text-white/30">{s.prompt}</div>
-                        ) : (
-                          <div className="mt-1 text-[10px] text-amber-300/70">这一镜没拿到提示词</div>
-                        )}
-                        <div className="mt-1.5 flex gap-1">
-                          <button
-                            disabled={!s.prompt}
-                            onClick={() => {
-                              void navigator.clipboard.writeText(s.prompt)
-                              toast('已复制这一镜提示词', 'ok')
-                            }}
-                            className="h-6 rounded-md bg-white/[0.07] px-2 text-[10.5px] text-white/65 hover:bg-white/12 disabled:opacity-40"
-                          >
-                            复制
-                          </button>
-                          {onSendShot && (
-                            <button
-                              disabled={!s.prompt}
-                              onClick={() => onSendShot({ title: s.title, prompt: s.prompt, seconds: s.seconds })}
-                              className="h-6 rounded-md bg-[#7C5CFF]/25 px-2 text-[10.5px] text-[#d6c9ff] hover:bg-[#7C5CFF]/35 disabled:opacity-40"
-                            >
-                              发到画布
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* 属性面板 */}
-        <div className="flex w-[266px] shrink-0 flex-col border-l border-white/6 bg-[#111318]">
-          <div className="px-3 pb-2 pt-3 text-[12px] text-white/50">{selected?.type === 'camera' ? '摄像机' : '角色'}</div>
-          <div className="flex gap-1 px-3 pb-3">
-            <button
-              onClick={() => setTab('attr')}
-              className={`rounded-md px-2 py-1 text-[11.5px] ${tab === 'attr' ? 'bg-white/10 text-white' : 'text-white/40 hover:text-white/70'}`}
-            >
-              属性
-            </button>
-            <button
-              onClick={() => selected?.type === 'character' && setTab('pose')}
-              disabled={selected?.type !== 'character'}
-              className={`rounded-md px-2 py-1 text-[11.5px] ${
-                selected?.type !== 'character'
-                  ? 'cursor-not-allowed text-white/20'
-                  : tab === 'pose'
-                    ? 'bg-white/10 text-white'
-                    : 'text-white/40 hover:text-white/70'
-              }`}
-            >
-              姿势
-            </button>
-          </div>
-
-          <div className="scroll-area flex-1 px-3 pb-4">
-            {selected?.type === 'camera' && (
-              <div className="mb-3">
-                <div className="relative overflow-hidden rounded-lg border border-white/10 bg-black">
-                  {preview ? (
-                    <img src={preview} className="aspect-video w-full object-cover" />
-                  ) : (
-                    <div className="flex aspect-video items-center justify-center text-[11px] text-white/25">渲染中…</div>
-                  )}
-                  <span className="absolute left-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white/70">
-                    FOV {state.fov.toFixed(0)}°
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {selected && tab === 'attr' && (
-              <div className="space-y-3">
-                <div>
-                  <div className="mb-1.5 text-[11.5px] text-white/40">名称</div>
-                  <input
-                    value={selected.name}
-                    onChange={(e) => patchObject(selected.id, { name: e.target.value })}
-                    className="h-8 w-full rounded-lg bg-white/[0.06] px-2.5 text-[12.5px] text-white/85 outline-none focus:bg-white/[0.1]"
-                  />
-                </div>
-
-                {selected.type === 'camera' && (
-                  <div>
-                    <div className="mb-1.5 text-[11.5px] text-white/40">切换机位</div>
-                    <div className="flex flex-wrap gap-1">
-                      {cameras.map((c) => (
-                        <button
-                          key={c.id}
-                          onClick={() => {
-                            setState((prev) => ({ ...prev, activeCameraId: c.id }))
-                            setSelectedId(c.id)
-                          }}
-                          className={`h-7 flex-1 truncate rounded-md px-1.5 text-[11.5px] ${
-                            state.activeCameraId === c.id ? 'bg-white/12 text-white' : 'bg-white/[0.05] text-white/50 hover:text-white/80'
-                          }`}
-                        >
-                          {c.name}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div>
-                  <div className="mb-1.5 text-[11.5px] text-white/40">位置</div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(['X', 'Y', 'Z'] as const).map((axis, i) => (
-                      <NumField
-                        key={axis}
-                        label={axis}
-                        value={selected.position[i]}
-                        onChange={(v) => {
-                          const p = [...selected.position] as [number, number, number]
-                          p[i] = v
-                          patchObject(selected.id, { position: p })
-                        }}
-                      />
-                    ))}
-                  </div>
-                </div>
-
-                {selected.type === 'camera' && (
-                  <div>
-                    <div className="mb-1.5 text-[11.5px] text-white/40">跟随目标</div>
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => patchObject(selected.id, { followId: undefined })}
-                        className={`h-7 flex-1 rounded-md text-[11.5px] transition-colors ${
-                          !selected.followId ? 'bg-white/12 text-white' : 'bg-white/[0.05] text-white/50 hover:text-white/80'
-                        }`}
-                      >
-                        不跟随
-                      </button>
-                      {state.objects
-                        .filter((o) => o.type === 'character')
-                        .map((o) => (
-                          <button
-                            key={o.id}
-                            onClick={() => patchObject(selected.id, { followId: o.id })}
-                            className={`h-7 flex-1 truncate rounded-md px-1 text-[11.5px] transition-colors ${
-                              selected.followId === o.id
-                                ? 'bg-white/12 text-white'
-                                : 'bg-white/[0.05] text-white/50 hover:text-white/80'
-                            }`}
-                          >
-                            {o.name}
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                )}
-
-                <div>
-                  <div className="mb-1.5 text-[11.5px] text-white/40">旋转</div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(['X', 'Y', 'Z'] as const).map((axis, i) => (
-                      <NumField
-                        key={axis}
-                        label={axis}
-                        value={(selected.rotation[i] * 180) / Math.PI}
-                        step={1}
-                        onChange={(v) => {
-                          const r = [...selected.rotation] as [number, number, number]
-                          r[i] = (v * Math.PI) / 180
-                          patchObject(selected.id, { rotation: r, lookAtMode: undefined })
-                        }}
-                      />
-                    ))}
-                  </div>
-                </div>
-
-                {selected.type === 'camera' && (
                   <>
-                    <div>
-                      <div className="mb-1.5 text-[11.5px] text-white/40">注视目标</div>
-                      <div className="flex gap-1">
-                        {[
-                          { v: undefined, label: '自由' },
-                          { v: 'manual' as const, label: '手动坐标' },
-                          { v: 'follow' as const, label: '跟随目标' }
-                        ].map((m) => (
-                          <button
-                            key={m.label}
-                            onClick={() => patchObject(selected.id, { lookAtMode: m.v })}
-                            className={`h-7 flex-1 rounded-md text-[11.5px] transition-colors ${
-                              selected.lookAtMode === m.v
-                                ? 'bg-white/12 text-white'
-                                : 'bg-white/[0.05] text-white/50 hover:text-white/80'
-                            }`}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {selected.lookAtMode === 'manual' && (
-                      <div>
-                        <div className="mb-1.5 text-[11.5px] text-white/40">注视坐标</div>
-                        <div className="grid grid-cols-3 gap-1.5">
-                          {(['X', 'Y', 'Z'] as const).map((axis, i) => (
-                            <NumField
-                              key={axis}
-                              label={axis}
-                              value={(selected.lookAtPoint ?? [0, 1, 0])[i]}
-                              onChange={(v) => {
-                                const p = [...(selected.lookAtPoint ?? [0, 1, 0])] as [number, number, number]
-                                p[i] = v
-                                patchObject(selected.id, { lookAtPoint: p })
-                              }}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {selected.type === 'prop' && (
-                  <div>
-                    <div className="mb-1.5 text-[11.5px] text-white/40">几何体（术术类目）</div>
-                    <select
-                      value={selected.shushuShape ?? 'box'}
-                      onChange={(e) => {
-                        const shape = e.target.value
-                        const obj = sceneRef.current?.objects.get(selected.id)
-                        if (obj) {
-                          sceneRef.current?.removeObject(selected.id)
-                        }
-                        patchObject(selected.id, { shushuShape: shape })
-                        // 触发场景重建
-                        sceneRef.current?.rebuildProp(selected.id, shape)
-                      }}
-                      className="h-8 w-full rounded-lg bg-white/[0.06] px-2 text-[12px] text-white/85 outline-none"
-                    >
-                      {Object.entries(SHUSHU_TYPE_LABELS).map(([k, label]) => (
-                        <option key={k} value={k} className="bg-[#1a1c22]">
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div>
-                  <div className="mb-1.5 text-[11.5px] text-white/40">缩放</div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(['X', 'Y', 'Z'] as const).map((axis, i) => (
-                      <NumField
-                        key={axis}
-                        label={axis}
-                        value={selected.scale[i]}
-                        onChange={(v) => {
-                          const s = [...selected.scale] as [number, number, number]
-                          s[i] = v
-                          patchObject(selected.id, { scale: s })
-                        }}
-                      />
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between text-[11.5px] text-white/40">
-                    <span>统一缩放</span>
-                    <span className="mono text-white/70">{selected.scale[0].toFixed(2)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.4}
-                    max={2.5}
-                    step={0.01}
-                    value={selected.scale[0]}
-                    onChange={(e) => {
-                      const v = Number(e.target.value)
-                      patchObject(selected.id, { scale: [v, v, v] })
-                    }}
-                    className="h-[3px] w-full cursor-pointer appearance-none rounded-full bg-white/15 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white"
-                  />
-                </div>
-
-                <div>
-                  <div className="mb-1.5 text-[11.5px] text-white/40">颜色</div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={selected.color}
-                      onChange={(e) => patchObject(selected.id, { color: e.target.value })}
-                      className="h-8 w-8 cursor-pointer rounded-lg border border-white/10 bg-transparent"
-                    />
-                    <input
-                      value={selected.color.toUpperCase()}
-                      onChange={(e) => patchObject(selected.id, { color: e.target.value })}
-                      className="h-8 flex-1 rounded-lg bg-white/[0.06] px-2.5 text-[12px] text-white/80 outline-none"
-                    />
-                  </div>
-                </div>
-
-                {selected.type === 'camera' && (
-                  <>
-                    <div>
-                      <div className="mb-1.5 flex items-center justify-between text-[11.5px] text-white/40">
-                        <span>视野角度 (FOV)</span>
-                        <span className="mono text-white/70">{state.fov.toFixed(1)}°</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={15}
-                        max={120}
-                        step={0.5}
-                        value={state.fov}
-                        onChange={(e) => {
-                          const v = Number(e.target.value)
-                          setState((prev) => ({ ...prev, fov: v }))
-                          sceneRef.current?.setFov(v)
-                        }}
-                        className="h-[3px] w-full cursor-pointer appearance-none rounded-full bg-white/15 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white"
-                      />
-                      <div className="mt-1 text-[10.5px] text-white/25">控制视锥远近：数值越大，机位看得越远</div>
-                    </div>
-
                     <button
-                      onClick={() => {
-                        const scene = sceneRef.current
-                        scene?.lookAtObject(selected.id, 'char-1')
-                        const obj = scene?.objects.get(selected.id)
-                        if (obj) {
-                          patchObject(selected.id, {
-                            rotation: [obj.rotation.x, obj.rotation.y, obj.rotation.z],
-                            lookAtMode: undefined
-                          })
-                        }
-                      }}
-                      className="w-full rounded-lg bg-white/[0.06] py-2 text-[12px] text-white/70 hover:bg-white/10 hover:text-white"
+                      onClick={() => duplicateObject(o)}
+                      className="hidden h-6 w-6 shrink-0 items-center justify-center rounded text-[#9a9aae] hover:text-[#e9e9f0] group-hover/row:flex"
+                      title="复制一份"
                     >
-                      一键对准角色
+                      <Icon name="copy" size={11} />
+                    </button>
+                    <button
+                      onClick={() => deleteObject(o)}
+                      className="hidden h-6 w-6 shrink-0 items-center justify-center rounded text-[#9a9aae] hover:text-[#efa398] group-hover/row:flex"
+                      title="删除"
+                    >
+                      <Icon name="trash" size={11} />
                     </button>
                   </>
                 )}
               </div>
-            )}
+            ))}
+          </div>
+          <div className="mt-auto border-t border-[#313143] pt-4 text-[11px] leading-[1.8] text-[#9a9aae]">
+            本地运行 · 无需登录
+            <br />
+            AI 走画布自带模型通道
+          </div>
+        </aside>
 
-            {selected && tab === 'pose' && selected.type === 'character' && (
-              <div className="space-y-2.5">
-                {JOINT_LABELS.map((j) => {
-                  const cur = selected.pose?.[j.key] ?? [0, 0, 0]
-                  const deg = Math.round((cur[AXIS_INDEX[j.axis]] * 180) / Math.PI)
-                  return (
-                    <div key={j.key}>
-                      <div className="mb-1 flex items-center justify-between text-[11.5px] text-white/40">
-                        <span>{j.label}</span>
-                        <span className="mono text-white/70">{deg}°</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={j.min}
-                        max={j.max}
-                        step={1}
-                        value={deg}
-                        onChange={(e) => setJoint(j.key, j.axis, Number(e.target.value))}
-                        className="h-[3px] w-full cursor-pointer appearance-none rounded-full bg-white/15 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white"
-                      />
-                    </div>
-                  )
-                })}
-                <div>
-                  <div className="mb-1.5 text-[11.5px] text-white/40">术术姿势</div>
-                  <div className="flex flex-wrap gap-1">
-                    {Object.entries(SHUSHU_POSES).map(([key, pose]) => (
-                      <button
-                        key={key}
-                        onClick={() => patchObject(selected.id, { pose: JSON.parse(JSON.stringify(pose)), shushuPoseName: key })}
-                        className={`h-7 rounded-md px-2 text-[11.5px] transition-colors ${
-                          selected.shushuPoseName === key ? 'bg-white/12 text-white' : 'bg-white/[0.05] text-white/50 hover:text-white/80'
-                        }`}
-                      >
-                        {{ stand: '站立', sit: '坐下', crouch: '蹲下', kneel: '跪下', supine: '躺下', prone: '趴下', crawl: '爬行' }[key] ?? key}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <button
-                  onClick={() => patchObject(selected.id, { pose: {}, shushuPoseName: 'stand' })}
-                  className="w-full rounded-lg bg-white/[0.06] py-2 text-[12px] text-white/70 hover:bg-white/10 hover:text-white"
-                >
-                  重置姿势
-                </button>
-              </div>
-            )}
-
-            <div className="mt-3 space-y-2 border-t border-white/6 pt-3">
-              <div className="flex items-center justify-between">
-                <span className="text-[10.5px] text-white/40">环境光照</span>
-                <button
-                  onClick={() => {
-                    const l = { ambient: 1.1, key: 1.5, shadow: 0.6 }
-                    setState((s) => ({ ...s, lighting: l }))
-                    sceneRef.current?.setLighting(l)
-                  }}
-                  className="text-[10.5px] text-white/30 hover:text-white/70"
-                >
-                  重置
-                </button>
-              </div>
+        {/* ── 中栏 ─────────────────────────────────────── */}
+        <section className="flex min-h-0 min-w-0 flex-col">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-[#313143] bg-[#1a1a20] px-3 py-2">
+            <div className="flex gap-1">
               {(
                 [
-                  { k: 'ambient' as const, label: '环境亮度', max: 3 },
-                  { k: 'key' as const, label: '主光强度', max: 4 },
-                  { k: 'shadow' as const, label: '阴影浓度', max: 1 }
-                ]
-              ).map((it) => {
-                const l = state.lighting ?? { ambient: 1.1, key: 1.5, shadow: 0.6 }
-                return (
-                  <div key={it.k}>
-                    <div className="mb-1 flex items-center justify-between text-[11px] text-white/40">
-                      <span>{it.label}</span>
-                      <span className="mono text-white/70">{l[it.k].toFixed(2)}</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={it.max}
-                      step={0.05}
-                      value={l[it.k]}
-                      onChange={(e) => {
-                        const next = { ...l, [it.k]: Number(e.target.value) }
-                        setState((s) => ({ ...s, lighting: next }))
-                        sceneRef.current?.setLighting(next)
-                      }}
-                      className="h-[3px] w-full cursor-pointer appearance-none rounded-full bg-white/15 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white"
-                    />
-                  </div>
-                )
-              })}
-              <div className="pt-1 text-[10.5px] text-white/25">未接入（占位）</div>
-              {['材质与贴图', '动作库', '骨骼 IK'].map((t) => (
-                <GrayRow key={t} label={t} />
+                  ['perspective', '三维编辑'],
+                  ['top', '平面布局'],
+                  ['preview', '摄像机预览']
+                ] as Array<[typeof viewMode, string]>
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  onClick={() => {
+                    setViewMode(m)
+                    if (m === 'preview') setPreview(sceneRef.current?.captureView(state.activeCameraId) ?? '')
+                  }}
+                  className={`rounded-md px-2.5 py-[6px] text-[12px] transition-colors ${
+                    viewMode === m ? 'bg-[#6c5ce7] text-white' : 'text-[#9a9aae] hover:bg-[#22222a] hover:text-[#e9e9f0]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <label className="flex items-center gap-1 text-[11px] text-[#9a9aae]">
+              机位
+              <select
+                value={state.activeCameraId}
+                onChange={(e) => {
+                  setState((p) => ({ ...p, activeCameraId: e.target.value }))
+                  if (viewMode === 'preview') sceneRef.current?.setViewMode('preview', e.target.value)
+                }}
+                className="rounded-md border border-[#313143] bg-[#16161a] px-1.5 py-[5px] text-[11px] text-[#e9e9f0]"
+              >
+                {cameras.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-1 text-[11px] text-[#9a9aae]">
+              <input type="checkbox" checked={gridOn} onChange={(e) => setGridOn(e.target.checked)} /> 网格
+            </label>
+            <label className="flex items-center gap-1 text-[11px] text-[#9a9aae]">
+              <input type="checkbox" checked={snapOn} onChange={(e) => setSnapOn(e.target.checked)} /> 吸附
+            </label>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <button onClick={() => setShadowOn((v) => !v)} className={shadowOn ? BTN_ON : BTN} title="切换物体投射阴影">
+                投影：{shadowOn ? '开' : '关'}
+              </button>
+              <button onClick={() => setLabelOn((v) => !v)} className={labelOn ? BTN_ON : BTN} title="角色头顶名称标签">
+                标签：{labelOn ? '开' : '关'}
+              </button>
+              <button onClick={() => setProxyOn((v) => !v)} className={proxyOn ? BTN_ON : BTN} title="三维视口里的机位代理与视锥">
+                机位：{proxyOn ? '开' : '关'}
+              </button>
+              <button onClick={() => setWatermarkOn((v) => !v)} className={watermarkOn ? BTN_ON : BTN} title="导出 PNG 时左上角打上机位名">
+                水印：{watermarkOn ? '开' : '关'}
+              </button>
+              <button onClick={focusSelected} className={BTN} title="把编辑视角对准选中对象">
+                聚焦对象
+              </button>
+            </div>
+            <div className="flex gap-1">
+              {TOOLS.map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => {
+                    setGizmo(t.id)
+                    sceneRef.current?.setMode(t.id)
+                  }}
+                  className={`rounded-md px-2.5 py-[6px] text-[12px] ${gizmo === t.id ? 'bg-[#6c5ce7] text-white' : 'text-[#9a9aae] hover:bg-[#22222a] hover:text-[#e9e9f0]'}`}
+                >
+                  {t.label}
+                </button>
               ))}
             </div>
           </div>
 
-          <div className="border-t border-white/6 p-3">
+          <div
+            className="relative min-h-0 flex-1 overflow-hidden"
+            style={{ background: 'radial-gradient(ellipse at 50% 40%,#2a2941,#121215)' }}
+          >
+            <div ref={hostRef} className="absolute inset-0" />
+            <div className="pointer-events-none absolute left-5 top-4 rounded-md border border-[#313143]/40 bg-[#1a1a20]/75 px-3 py-2 font-mono text-[11px] tracking-[1px]">
+              {viewLabel}
+            </div>
+            {!ready && (
+              <div className="absolute inset-0 z-10 grid place-items-center bg-[#1a1a20] text-[12.5px] text-[#9a9aae]">正在初始化三维工作台…</div>
+            )}
+
+            {/* 道具库浮层 */}
+            {libOpen && (
+              <div className="absolute left-3 top-3 z-20 w-[268px] rounded-lg border border-[#313143] bg-[#1a1a20]/97 p-2 shadow-2xl">
+                <div className="mb-1.5 flex items-center justify-between px-1">
+                  <span className="text-[11px] text-[#9a9aae]">道具库 · 点一下落到机位前方</span>
+                  <button onClick={() => setLibOpen(false)} className="text-[#9a9aae] hover:text-[#e9e9f0]" title="关闭">
+                    <Icon name="x" size={12} />
+                  </button>
+                </div>
+                {['家具', '建筑', '几何'].map((g) => (
+                  <div key={g} className="mb-1.5">
+                    <div className="px-1 text-[10px] text-[#6a6a7d]">{g}</div>
+                    <div className="mt-1 grid grid-cols-3 gap-1">
+                      {PROP_PRESETS.filter((p) => p.group === g).map((p) => (
+                        <button
+                          key={p.label}
+                          onClick={() => addProp(p)}
+                          title={`${p.label} ${p.scale.map((n) => n.toFixed(2)).join(' × ')} m`}
+                          className="rounded-md bg-[#22222a] py-1.5 text-[11px] text-[#c9c9d8] hover:bg-[#2e2e3a] hover:text-white"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+                <div className="px-1 pt-0.5 text-[10px] text-[#6a6a7d]">生成后自动落地，并沿最小推力避开已有物体</div>
+              </div>
+            )}
+
+            <div className="pointer-events-none absolute bottom-3 left-4 right-4 text-center text-[11px] text-[#9a9aae]">
+              双击选中物体 / 机位 · 拖动已选对象 · 空白处拖动旋转 · 右键平移 · 滚轮缩放
+            </div>
+          </div>
+
+          {/* 底部面板 */}
+          <div className="flex shrink-0 flex-col overflow-hidden border-t border-[#313143] bg-[#1a1a20] px-4 pb-3 pt-1.5" style={{ height: 176 }}>
+            <div className="flex shrink-0 items-center justify-between gap-3">
+              <div className="flex gap-1">
+                {(
+                  [
+                    ['shots', '镜头机位'],
+                    ['timeline', '时间轴']
+                  ] as Array<['shots' | 'timeline', string]>
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    onClick={() => setBottomTab(k)}
+                    className={`rounded-md px-2.5 py-[6px] text-[12px] ${bottomTab === k ? 'bg-[#6c5ce7] text-white' : 'text-[#9a9aae] hover:bg-[#22222a] hover:text-[#e9e9f0]'}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {bottomTab === 'shots' ? (
+                <div className="flex items-center gap-2">
+                  <button onClick={addShot} className={BTN} title="先在本视角调好构图再新建">
+                    ＋ 从当前视角新建机位
+                  </button>
+                  <button
+                    onClick={() => {
+                      setPreview(sceneRef.current?.captureView(state.activeCameraId) ?? '')
+                      toast('已刷新机位预览', 'ok')
+                    }}
+                    className={BTN}
+                  >
+                    刷新取景
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span className="flex items-baseline gap-1.5">
+                    <span className="font-mono text-[12px]">{timecode(playhead)}</span>
+                    <span className="text-[11px] text-[#9a9aae]">
+                      {tl.fps} fps · {tl.duration} s
+                    </span>
+                    <span className="text-[11px] text-[#9a9aae]">
+                      导出 {timecode(tl.in)}–{timecode(tl.out)}
+                    </span>
+                  </span>
+                  <button onClick={() => seek(tl.in)} className={BTN} title="回到导出范围起点">
+                    ⏮
+                  </button>
+                  <button onClick={() => setPlaying((v) => !v)} className={playing ? BTN_ON : BTN}>
+                    {playing ? '⏸ 暂停' : '▶ 播放'}
+                  </button>
+                  <button onClick={() => recordKey()} className={BTN} title="在当前帧记录所选目标的完整变换">
+                    ◆ 记录
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-1.5 min-h-0 flex-1 overflow-auto">
+              {bottomTab === 'shots' ? (
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {cameras.map((c) => (
+                    <button
+                      key={c.id}
+                      onClick={() => {
+                        setState((p) => ({ ...p, activeCameraId: c.id }))
+                        setViewMode('preview')
+                        setPreview(sceneRef.current?.captureView(c.id) ?? '')
+                      }}
+                      className={`min-w-[148px] shrink-0 rounded-md border px-3 py-2 text-left ${
+                        state.activeCameraId === c.id ? 'border-[#6c5ce7] bg-[#2a2941]' : 'border-[#313143] bg-[#22222a] hover:bg-[#2e2e3a]'
+                      }`}
+                    >
+                      <strong className="block text-[12px]">{c.name}</strong>
+                      <small className="font-mono text-[10px] text-[#9a9aae]">
+                        {c.position.map((v) => v.toFixed(2)).join(' / ')}
+                      </small>
+                    </button>
+                  ))}
+                  {shots.map((s, i) => (
+                    <div key={s.id} className="min-w-[196px] shrink-0 rounded-md border border-[#313143] bg-[#22222a] px-3 py-2">
+                      <div className="flex items-center gap-1.5">
+                        <strong className="truncate text-[12px]">
+                          {i + 1}. {s.title}
+                        </strong>
+                        <span className="ml-auto shrink-0 font-mono text-[10px] text-[#9a9aae]">{s.seconds}s</span>
+                      </div>
+                      <div className="mt-1 line-clamp-2 text-[10.5px] leading-[1.5] text-[#9a9aae]">{s.prompt || s.action}</div>
+                      <div className="mt-1.5 flex gap-1">
+                        <button
+                          disabled={!s.prompt}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(s.prompt)
+                            toast('已复制这一镜提示词', 'ok')
+                          }}
+                          className="rounded bg-[#2e2e3a] px-2 py-[3px] text-[10.5px] text-[#c9c9d8] hover:bg-[#3a3a4a] disabled:opacity-40"
+                        >
+                          复制
+                        </button>
+                        {onSendShot && (
+                          <button
+                            disabled={!s.prompt}
+                            onClick={() => onSendShot({ title: s.title, prompt: s.prompt, seconds: s.seconds })}
+                            className="rounded bg-[#6c5ce7]/30 px-2 py-[3px] text-[10.5px] text-[#d6c9ff] hover:bg-[#6c5ce7]/45 disabled:opacity-40"
+                          >
+                            发到画布
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {!cameras.length && !shots.length && (
+                    <div className="px-2 py-6 text-[11px] text-[#9a9aae]">还没有机位，用右上角「＋ 从当前视角新建机位」</div>
+                  )}
+                </div>
+              ) : (
+                <div className="flex min-h-full overflow-hidden rounded-md border border-[#313143] bg-[#22222a]">
+                  <div className="w-[104px] shrink-0 border-r border-[#313143]">
+                    <div className="flex h-[34px] items-center px-2 text-[11px] text-[#9a9aae]">轨道</div>
+                    {animRows.map((r) => (
+                      <div key={r.id} className="flex h-8 items-center gap-1 border-b border-[#313143] px-2 text-[11px] text-[#9a9aae]">
+                        <span className="truncate">{r.label}</span>
+                      </div>
+                    ))}
+                    <div className="flex h-8 items-center border-b border-[#313143] bg-[#241f3a] px-2 text-[11px] text-[#a29bfe]">机位切换</div>
+                  </div>
+                  <div className="relative min-w-0 flex-1 cursor-ew-resize overflow-hidden">
+                    <div className="relative h-[34px] border-b border-[#313143]" onMouseDown={onLaneDown}>
+                      {Array.from({ length: 13 }).map((_, i) => (
+                        <div key={i} className="absolute top-1 text-[10px] text-[#9a9aae]" style={{ left: `calc(${(i / 12) * 100}% + 2px)` }}>
+                          {Math.round((i / 12) * tl.duration)}s
+                        </div>
+                      ))}
+                      <div
+                        className="absolute top-0 h-[34px] w-[11px] -translate-x-1/2 cursor-ew-resize"
+                        style={{ left: pct(tl.in) }}
+                        onPointerDown={dragRange('in')}
+                        title="导出范围起点"
+                      >
+                        <span className="mx-auto mt-1 block h-4 w-[5px] rounded-[2px] bg-[#6c5ce7] ring-1 ring-[#1a1a20]" />
+                      </div>
+                      <div
+                        className="absolute top-0 h-[34px] w-[11px] -translate-x-1/2 cursor-ew-resize"
+                        style={{ left: pct(tl.out) }}
+                        onPointerDown={dragRange('out')}
+                        title="导出范围终点"
+                      >
+                        <span className="mx-auto mt-1 block h-4 w-[5px] rounded-[2px] bg-[#6c5ce7] ring-1 ring-[#1a1a20]" />
+                      </div>
+                    </div>
+                    {animRows.map((r) => (
+                      <div
+                        key={r.id}
+                        className="relative h-8 border-b border-[#313143] bg-[#1d1d25]"
+                        onMouseDown={onLaneDown}
+                        onDoubleClick={(e) => {
+                          const box = e.currentTarget.getBoundingClientRect()
+                          seek(((e.clientX - box.left) / Math.max(1, box.width)) * tl.duration)
+                          recordKey(r.id)
+                        }}
+                        title="双击在这条轨上记录关键帧"
+                      >
+                        {tl.keys
+                          .filter((k) => k.targetId === r.id)
+                          .map((k, i) => (
+                            <span
+                              key={`${r.id}-${i}`}
+                              className="absolute top-1/2 h-[9px] w-[9px] -translate-x-1/2 -translate-y-1/2 rotate-45 rounded-[1px] bg-[#6c5ce7] ring-1 ring-[#1a1a20]"
+                              style={{ left: pct(k.t) }}
+                            />
+                          ))}
+                      </div>
+                    ))}
+                    <div className="relative h-8 border-b border-[#313143] bg-[#241f3a]" onMouseDown={onLaneDown}>
+                      {tl.camCues.map((c, i) => (
+                        <span
+                          key={`cue-${i}`}
+                          className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-sm bg-[#a29bfe] px-1 text-[9px] text-[#12121a]"
+                          style={{ left: pct(c.t) }}
+                          title={`${c.t.toFixed(1)}s 切到 ${state.objects.find((o) => o.id === c.cameraId)?.name ?? c.cameraId}`}
+                        >
+                          ●
+                        </span>
+                      ))}
+                    </div>
+                    <div className="pointer-events-none absolute inset-y-0 w-[2px] -translate-x-px bg-[#6c5ce7]" style={{ left: pct(playhead) }}>
+                      <span className="absolute left-[-4px] top-0 h-0 w-0 border-x-[5px] border-t-[8px] border-x-transparent border-t-[#6c5ce7]" />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* ── 右栏 ─────────────────────────────────────── */}
+        <aside className="scroll-area flex flex-col overflow-y-auto border-l border-[#313143] bg-[#1a1a20] px-4 py-5">
+          <div className={LBL}>对象属性</div>
+          {!selected && (
+            <div className="py-6 leading-[2] text-[#9a9aae]">
+              选择一个物体，
+              <br />
+              调整它的位置和尺寸。
+            </div>
+          )}
+          {selected && (
+            <>
+              <div className="mb-1.5 mt-3 text-[11px] text-[#9a9aae]">名称 / 角色标签</div>
+              <input
+                value={selected.name}
+                maxLength={48}
+                onChange={(e) => patchObject(selected.id, { name: e.target.value })}
+                className={INPUT}
+              />
+              {selected.type === 'character' && (
+                <label className="mt-3 block">
+                  <span className="text-[11px] text-[#9a9aae]">姿态</span>
+                  <select
+                    value={selected.shushuPoseName ?? 'stand'}
+                    onChange={(e) => {
+                      const key = e.target.value
+                      patchObject(selected.id, { shushuPoseName: key, pose: clone(SHUSHU_POSES[key] ?? {}) })
+                    }}
+                    className={`${INPUT} mt-1`}
+                  >
+                    {[
+                      ['stand', '站立'],
+                      ['sit', '坐下'],
+                      ['crouch', '蹲下'],
+                      ['kneel', '跪下'],
+                      ['supine', '躺下'],
+                      ['prone', '趴下'],
+                      ['crawl', '爬行']
+                    ].map(([k, label]) => (
+                      <option key={k} value={k}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div className="mb-1.5 mt-4 text-[11px] text-[#9a9aae]">位置 / 米（Y 为高度）</div>
+              <div className="grid grid-cols-3 gap-2">
+                {numField('X', selected.position[0], 0.1, (v) => patchObject(selected.id, { position: [v, selected.position[1], selected.position[2]] }))}
+                {numField('Y', selected.position[1], 0.1, (v) => patchObject(selected.id, { position: [selected.position[0], v, selected.position[2]] }))}
+                {numField('Z', selected.position[2], 0.1, (v) => patchObject(selected.id, { position: [selected.position[0], selected.position[1], v] }))}
+              </div>
+
+              <div className="mb-1.5 mt-4 text-[11px] text-[#9a9aae]">尺寸 / 米</div>
+              <div className="grid grid-cols-3 gap-2">
+                {(() => {
+                  const b = SHAPE_BASE[selected.shushuShape ?? 'box'] ?? [1, 1, 1]
+                  return (
+                    <>
+                      {numField('宽', selected.scale[0] * b[0], 0.1, (v) =>
+                        patchObject(selected.id, { scale: [v / b[0], selected.scale[1], selected.scale[2]] })
+                      )}
+                      {numField('高', selected.scale[1] * b[1], 0.1, (v) =>
+                        patchObject(selected.id, { scale: [selected.scale[0], v / b[1], selected.scale[2]] })
+                      )}
+                      {numField('深', selected.scale[2] * b[2], 0.1, (v) =>
+                        patchObject(selected.id, { scale: [selected.scale[0], selected.scale[1], v / b[2]] })
+                      )}
+                    </>
+                  )
+                })()}
+              </div>
+
+              <div className="mb-1.5 mt-4 text-[11px] text-[#9a9aae]">XYZ 旋转 / 度</div>
+              <div className="grid grid-cols-3 gap-2">
+                {numField('X', (selected.rotation[0] * 180) / Math.PI, 1, (v) => patchObject(selected.id, { rotation: [(v * Math.PI) / 180, selected.rotation[1], selected.rotation[2]] }))}
+                {numField('Y', (selected.rotation[1] * 180) / Math.PI, 1, (v) => patchObject(selected.id, { rotation: [selected.rotation[0], (v * Math.PI) / 180, selected.rotation[2]] }))}
+                {numField('Z', (selected.rotation[2] * 180) / Math.PI, 1, (v) => patchObject(selected.id, { rotation: [selected.rotation[0], selected.rotation[1], (v * Math.PI) / 180] }))}
+              </div>
+
+              <div className="mt-3 flex items-center justify-between">
+                <label className="flex items-center gap-2 text-[11px] text-[#9a9aae]">
+                  颜色
+                  <input
+                    type="color"
+                    value={selected.color}
+                    onChange={(e) => patchObject(selected.id, { color: e.target.value })}
+                    className="h-7 w-10 border-0 bg-transparent"
+                  />
+                </label>
+                <output className="font-mono text-[11px] text-[#9a9aae]">{selected.color}</output>
+              </div>
+
+              <div className="mt-4 flex gap-2">
+                {selected.type !== 'camera' && (
+                  <button onClick={() => duplicateObject(selected)} className={`${BTN} flex-1`}>
+                    复制对象
+                  </button>
+                )}
+                <button
+                  onClick={() => deleteObject(selected)}
+                  disabled={selected.type === 'camera' && cameras.length <= 1}
+                  className={`${BTN} flex-1 text-[#efa398]`}
+                >
+                  删除
+                </button>
+              </div>
+              {selected.type === 'camera' && preview && (
+                <img src={preview} alt="取景预览" className="mt-3 w-full rounded-md border border-[#313143] object-cover" />
+              )}
+            </>
+          )}
+
+          <div className="mt-6 border-t border-[#313143] pt-5">
+            <div className={LBL}>全局光照 / 所有机位共用</div>
+            {(
+              [
+                ['方位角', 'azimuth', 0, 360, 1, '°'],
+                ['仰角', 'elevation', 0, 90, 1, '°'],
+                ['主光亮度', 'key', 0, 10, 0.1, ''],
+                ['环境亮度', 'ambient', 0, 10, 0.1, ''],
+                ['阴影强度', 'shadow', 0, 1, 0.01, '']
+              ] as Array<[string, 'azimuth' | 'elevation' | 'key' | 'ambient' | 'shadow', number, number, number, string]>
+            ).map(([label, key, min, max, step, unit]) => (
+              <label key={key} className="mt-3 block text-[11px] text-[#9a9aae]">
+                <span className="flex items-center justify-between">
+                  {label}
+                  <output className="font-mono">
+                    {Number(light[key]).toFixed(step < 1 ? 2 : 0)}
+                    {unit}
+                  </output>
+                </span>
+                <input
+                  type="range"
+                  min={min}
+                  max={max}
+                  step={step}
+                  value={light[key]}
+                  onChange={(e) => setLight((prev) => ({ ...prev, [key]: Number(e.target.value) }))}
+                  className="mt-1.5 w-full accent-[#6c5ce7]"
+                />
+              </label>
+            ))}
+            <p className="mt-2 text-[11px] leading-[1.7] text-[#9a9aae]">方位 0° 朝 +Z、90° 朝 +X；仰角 0° 水平、90° 顶光。拖动即时生效。</p>
+          </div>
+
+          <div className="mt-6 border-t border-[#313143] pt-5">
+            <div className={LBL}>03 / 拍摄参数</div>
+            <label className="mt-3 block text-[11px] text-[#9a9aae]">
+              画幅
+              <select value={aspect} onChange={(e) => setAspect(e.target.value)} className={`${INPUT} mt-1.5`}>
+                <option value="16:9">16:9 · 横屏</option>
+                <option value="9:16">9:16 · 竖屏</option>
+                <option value="1:1">1:1 · 方形</option>
+                <option value="2.35:1">2.35:1 · 宽银幕</option>
+              </select>
+            </label>
+            <label className="mt-3 block text-[11px] text-[#9a9aae]">
+              <span className="flex items-center justify-between">
+                视野角度 FOV
+                <output className="font-mono">{Math.round(state.fov)}°</output>
+              </span>
+              <input
+                type="range"
+                min={20}
+                max={90}
+                value={state.fov}
+                onChange={(e) => {
+                  const fov = Number(e.target.value)
+                  setState((p) => ({ ...p, fov }))
+                  sceneRef.current?.setFov(fov)
+                }}
+                className="mt-1.5 w-full accent-[#6c5ce7]"
+              />
+            </label>
             <button
-              className="w-full rounded-lg bg-white/[0.06] py-2 text-[12.5px] text-white/70 hover:bg-white/10 hover:text-white"
-              onClick={save}
+              onClick={() => {
+                const scene = sceneRef.current
+                if (!scene) return
+                const cam = state.activeCameraId
+                const obj = scene.objects.get(cam)
+                if (obj) {
+                  obj.position.copy(scene.camera.position)
+                  obj.quaternion.copy(scene.camera.quaternion)
+                  scene.refreshCamera(cam)
+                  patchObject(cam, {
+                    position: [scene.camera.position.x, scene.camera.position.y, scene.camera.position.z],
+                    rotation: [scene.camera.rotation.x, scene.camera.rotation.y, scene.camera.rotation.z]
+                  })
+                  toast('已用编辑视角更新当前机位', 'ok')
+                }
+              }}
+              className={`${BTN} mt-3 w-full`}
             >
-              保存并返回画布
+              用编辑视角更新当前机位
+            </button>
+            <label className="mt-3 block text-[11px] text-[#9a9aae]">
+              截图尺寸
+              <select value={longEdge} onChange={(e) => setLongEdge(Number(e.target.value))} className={`${INPUT} mt-1.5`}>
+                <option value={1920}>长边 1920 px</option>
+                <option value={2560}>长边 2560 px</option>
+                <option value={1280}>长边 1280 px</option>
+              </select>
+            </label>
+            <p className="mt-2 text-[11px] leading-[1.7] text-[#9a9aae]">截图使用当前机位，自动隐藏网格与轴柄，不含界面。</p>
+            <button
+              onClick={() => {
+                const target = state.objects.find((o) => o.id === state.activeCameraId) ?? cameras[0]
+                if (target) deleteObject(target)
+              }}
+              disabled={cameras.length <= 1}
+              className="mt-2 px-1 py-1 text-[11px] text-[#efa398] hover:underline disabled:opacity-40"
+            >
+              删除当前机位
             </button>
           </div>
-        </div>
-      </div>
+        </aside>
+      </main>
 
-      {/* 导入术术画布场景弹层 */}
+      <footer className="flex h-7 shrink-0 items-center justify-between border-t border-[#313143] px-4 text-[10px] text-[#9a9aae]">
+        <span>{stage || (ready ? '就绪' : '初始化中…')}</span>
+        <span>场景白模 / 角色站位 / 镜头构图</span>
+        <span>Ctrl+Z 撤销 · Delete 删除</span>
+      </footer>
+
+      {/* 导入场景 */}
       {importOpen && (
-        <div className="absolute inset-0 z-[80] flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => setImportOpen(false)}>
-          <div className="flex h-[480px] w-[620px] flex-col rounded-2xl border border-white/10 bg-[#15171d] p-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[13.5px] font-medium">导入术术画布场景</span>
-              <button onClick={() => setImportOpen(false)} className="flex h-7 w-7 items-center justify-center rounded-lg text-white/50 hover:bg-white/8 hover:text-white">
-                <Icon name="x" size={13} />
+        <div className="absolute inset-0 z-[80] grid place-items-center bg-black/60 backdrop-blur-sm" onClick={() => setImportOpen(false)}>
+          <div className="w-[520px] rounded-xl border border-[#313143] bg-[#1a1a20] p-4" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <span className="text-[13px] font-medium">导入场景代码</span>
+              <button onClick={() => setImportOpen(false)} className="text-[#9a9aae] hover:text-[#e9e9f0]">
+                <Icon name="x" size={14} />
               </button>
-            </div>
-            <div className="mb-2 text-[11.5px] leading-relaxed text-white/40">
-              粘贴术术画布导出的场景 JSON（objects + cameras）或机位代码（cameras 数组）。支持 director-desk V1 格式：几何体（box/wall/cylinder/sphere…）、角色（actor + pose）、机位（position/target/fov）。
             </div>
             <textarea
               value={importText}
               onChange={(e) => setImportText(e.target.value)}
-              placeholder={'{ "objects": [...], "cameras": [{ "id": "cam-1", "position": [0,2,8], "target": [0,1,0], "fov": 45 }] }'}
-              className="scroll-area mb-3 min-h-0 flex-1 resize-none rounded-lg bg-white/[0.05] p-3 font-mono text-[11.5px] text-white/80 outline-none placeholder:text-white/20 focus:bg-white/[0.08]"
+              rows={12}
+              placeholder="粘贴场景 JSON（objects / fov），或带机位的分镜代码"
+              className="mt-3 w-full resize-none rounded-md border border-[#313143] bg-[#16161a] px-2 py-2 font-mono text-[11.5px] leading-[1.6] outline-none placeholder:text-[#6a6a7d] focus:border-[#6c5ce7]"
             />
-            <div className="flex justify-end gap-2">
-              <button onClick={importCamerasOnly} className="h-8 rounded-lg bg-white/[0.06] px-3 text-[12px] text-white/70 hover:bg-white/10 hover:text-white">
+            <div className="mt-3 flex justify-end gap-2">
+              <button onClick={importCamerasOnly} className={BTN}>
                 仅导入机位
               </button>
-              <button onClick={importShushu} className="h-8 rounded-lg bg-white px-4 text-[12px] font-medium text-black hover:bg-white/90">
+              <button onClick={importShushu} className={BTN_ON}>
                 导入完整场景
               </button>
             </div>

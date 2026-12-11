@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { OBJExporter } from 'three/examples/jsm/exporters/OBJExporter.js'
 import { makeCharacter, type CharacterRig } from './CharacterRig'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
@@ -45,12 +46,34 @@ export interface DirectorShot {
   prompt: string
 }
 
+/** 时间轴关键帧：某对象在某时刻的完整变换 */
+export interface DirectorKeyframe {
+  t: number
+  targetId: string
+  position: [number, number, number]
+  rotation: [number, number, number]
+  scale: [number, number, number]
+}
+
+/** 时间轴：片长、帧率、导出范围、关键帧、参与动画的对象、机位切换点 */
+export interface DirectorTimeline {
+  duration: number
+  fps: number
+  in: number
+  out: number
+  keys: DirectorKeyframe[]
+  animIds: string[]
+  camCues: Array<{ t: number; cameraId: string }>
+}
+
 export interface DirectorState {
   objects: DirectorObject[]
   activeCameraId: string
   fov: number
-  /** 环境光照：ambient 半球光 / key 主光 / shadow 阴影浓度（0–1，0 = 关阴影） */
-  lighting?: { ambient: number; key: number; shadow: number }
+  /** 环境光照：ambient 半球光 / key 主光 / shadow 阴影浓度（0–1，0 = 关阴影）/ 光源方位角与仰角（度） */
+  lighting?: { ambient: number; key: number; shadow: number; azimuth?: number; elevation?: number }
+  /** 时间轴 */
+  timeline?: DirectorTimeline
   /** AI 编排的分镜表（可空） */
   shots?: DirectorShot[]
 }
@@ -596,16 +619,213 @@ export class DirectorScene {
     }
   }
 
-  /** 环境光照：ambient 半球光强度、key 主光强度、shadow 阴影浓度（0 = 关阴影） */
-  setLighting(l: { ambient: number; key: number; shadow: number }): void {
+  /** 环境光照：ambient 半球光强度、key 主光强度、shadow 阴影浓度（0 = 关阴影）、azimuth/elevation 光源方位 */
+  setLighting(l: {
+    ambient: number
+    key: number
+    shadow: number
+    azimuth?: number
+    elevation?: number
+  }): void {
     this.state.lighting = { ...l }
     if (this.hemi) this.hemi.intensity = l.ambient
     if (this.keyLight) {
       this.keyLight.intensity = l.key
       const sh = this.keyLight.shadow as unknown as { intensity?: number }
       if ('intensity' in sh) sh.intensity = l.shadow
-      this.keyLight.castShadow = l.shadow > 0.02
+      this.keyLight.castShadow = this.shadowEnabled && l.shadow > 0.02
+      if (l.azimuth !== undefined || l.elevation !== undefined) {
+        const az = (((l.azimuth ?? 40) * Math.PI) / 180)
+        const el = (((l.elevation ?? 45) * Math.PI) / 180)
+        const d = 12
+        this.keyLight.position.set(Math.sin(az) * Math.cos(el) * d, Math.sin(el) * d, Math.cos(az) * Math.cos(el) * d)
+      }
     }
+  }
+
+  /** 视口辅助显示开关（网格 / 投影 / 角色标签 / 机位代理） */
+  gridVisible = true
+  shadowEnabled = true
+  labelsVisible = true
+  proxiesVisible = true
+  private viewMode: 'perspective' | 'top' | 'preview' = 'perspective'
+  private savedCam: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null
+
+  applyVisibility(): void {
+    const preview = this.viewMode === 'preview'
+    if (this.grid) this.grid.visible = this.gridVisible && !preview
+    if (this.floor) this.floor.visible = true
+    for (const [id, o] of this.objects) {
+      const rec = this.state.objects.find((x) => x.id === id)
+      const label = o.userData?.label as THREE.Object3D | undefined
+      if (label) label.visible = this.labelsVisible
+      if (rec?.type === 'camera') o.visible = this.proxiesVisible && !preview
+      o.traverse((c) => {
+        if ((c as THREE.Mesh).isMesh) (c as THREE.Mesh).castShadow = this.shadowEnabled
+      })
+    }
+    if (this.keyLight) this.keyLight.castShadow = this.shadowEnabled && (this.state.lighting?.shadow ?? 0.6) > 0.02
+  }
+
+  /** 三段视图：perspective 自由编辑 / top 平面布局 / preview 机位取景 */
+  setViewMode(mode: 'perspective' | 'top' | 'preview', cameraId?: string | null): void {
+    this.viewMode = mode
+    if (mode === 'preview') {
+      this.viewThrough(cameraId ?? null)
+      this.applyVisibility()
+      return
+    }
+    for (const h of this.helpers) h.visible = false
+    if (this.transform) this.transform.getHelper().visible = true
+    if (mode === 'perspective') {
+      this.orbit.enabled = true
+      this.camera.up.set(0, 1, 0)
+      const s = this.savedCam
+      if (s) {
+        this.camera.position.copy(s.pos)
+        this.orbit.target.copy(s.target)
+        this.savedCam = null
+      } else {
+        this.camera.position.set(3.6, 2.6, 6.4)
+        this.orbit.target.set(0, 1, 0)
+      }
+      this.camera.fov = 45
+      this.camera.updateProjectionMatrix()
+      this.orbit.update()
+    } else {
+      this.savedCam = { pos: this.camera.position.clone(), target: this.orbit.target.clone() }
+      this.orbit.enabled = true
+      this.camera.up.set(0, 0, -1)
+      this.orbit.target.set(this.orbit.target.x, 0, this.orbit.target.z)
+      this.camera.position.set(this.orbit.target.x, 16, this.orbit.target.z + 0.001)
+      this.camera.fov = 45
+      this.camera.updateProjectionMatrix()
+      this.camera.lookAt(this.orbit.target)
+      this.orbit.update()
+    }
+    this.applyVisibility()
+  }
+
+  setSnap(on: boolean): void {
+    this.transform.setTranslationSnap(on ? 0.5 : null)
+    this.transform.setRotationSnap(on ? (15 * Math.PI) / 180 : null)
+    this.transform.setScaleSnap(on ? 0.1 : null)
+  }
+
+  /** 拍摄截图：按画幅比例 + 长边分辨率出图，隐藏网格/轴柄，可加水印 */
+  snapshotAs(
+    opts: { aspect?: string; longEdge?: number; watermark?: string; cameraId?: string | null } = {}
+  ): string {
+    const [aw, ah] = String(opts.aspect ?? '16:9').split(':').map((n) => Number(n) || 1)
+    const ratio = aw / ah
+    const long = opts.longEdge ?? 1920
+    const w = ratio >= 1 ? long : Math.max(1, Math.round(long * ratio))
+    const h = ratio >= 1 ? Math.max(1, Math.round(long / ratio)) : long
+    const cam = (opts.cameraId ? this.cameras.get(opts.cameraId) : this.camera) ?? this.camera
+    const prevAspect = cam.aspect
+    cam.aspect = ratio
+    cam.updateProjectionMatrix()
+
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const r = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true })
+    r.setPixelRatio(1)
+    r.setSize(w, h, false)
+    r.shadowMap.enabled = this.shadowEnabled
+
+    const hidden: THREE.Object3D[] = []
+    const hide = (o: THREE.Object3D | null | undefined): void => {
+      if (o && o.visible) {
+        o.visible = false
+        hidden.push(o)
+      }
+    }
+    hide(this.grid)
+    hide(this.transform.getHelper())
+    if (this.viewMode !== 'preview') this.helpers.forEach((x) => hide(x))
+    r.render(this.scene, cam)
+    hidden.forEach((o) => (o.visible = true))
+    cam.aspect = prevAspect
+    cam.updateProjectionMatrix()
+    r.dispose()
+    r.forceContextLoss()
+
+    if (opts.watermark) {
+      const ctx = canvas.getContext('2d')
+      if (ctx) {
+        const fs = Math.max(12, Math.round(h * 0.026))
+        ctx.font = `600 ${fs}px Consolas, "Microsoft YaHei"`
+        const tw = ctx.measureText(opts.watermark).width
+        const pad = Math.round(fs * 0.55)
+        ctx.fillStyle = 'rgba(0,0,0,0.55)'
+        ctx.fillRect(pad, pad, tw + pad * 2, fs + pad * 2)
+        ctx.fillStyle = '#fff'
+        ctx.textBaseline = 'top'
+        ctx.fillText(opts.watermark, pad * 2, pad * 2)
+      }
+    }
+    return canvas.toDataURL('image/png')
+  }
+
+  /** 导出场景 OBJ（几何 + 顶点色） */
+  exportObjText(): string {
+    const hidden: THREE.Object3D[] = []
+    const hide = (o: THREE.Object3D | null | undefined): void => {
+      if (o && o.visible) {
+        o.visible = false
+        hidden.push(o)
+      }
+    }
+    hide(this.grid)
+    hide(this.transform.getHelper())
+    this.helpers.forEach((x) => hide(x))
+    let text = ''
+    try {
+      text = new OBJExporter().parse(this.scene)
+    } finally {
+      hidden.forEach((o) => (o.visible = true))
+    }
+    return text
+  }
+
+  /** 实时录制画布（优先 MP4/H.264，退回 WebM），返回 Blob */
+  recordVideo(seconds: number, cameraId?: string | null): Promise<{ blob: Blob; ext: string }> {
+    return new Promise((resolve) => {
+      if (cameraId) this.viewThrough(cameraId)
+      const stream = this.renderer.domElement.captureStream(30)
+      const candidates = [
+        'video/mp4;codecs=avc1.42E01E',
+        'video/mp4',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm'
+      ]
+      const mime = candidates.find((m) => {
+        try {
+          return MediaRecorder.isTypeSupported(m)
+        } catch {
+          return false
+        }
+      })
+      const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8_000_000 } : undefined)
+      const chunks: Blob[] = []
+      rec.ondataavailable = (e) => {
+        if (e.data && e.data.size) chunks.push(e.data)
+      }
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop())
+        resolve({ blob: new Blob(chunks, { type: mime ?? 'video/webm' }), ext: (mime ?? '').includes('mp4') ? 'mp4' : 'webm' })
+      }
+      rec.start(250)
+      window.setTimeout(() => {
+        try {
+          rec.stop()
+        } catch {
+          /* already stopped */
+        }
+      }, Math.max(600, Math.round(seconds * 1000)))
+    })
   }
 
   /** 让机位朝向某个对象（注视目标） */
