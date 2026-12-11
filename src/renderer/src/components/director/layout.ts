@@ -350,11 +350,14 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
 
   // ④ 场地：南侧留机位走廊，其余从北往南铺行
   const lane = clamp(D * 0.3, 0.95, 1.7)
-  const zoneMinZ = -halfD + 0.35
+  // 北侧留出讲台/黑板前的过道，否则老师会被夹在课桌北沿、和黑板贴死
+  const zoneMinZ = -halfD + 0.85
   const zoneMaxZ = halfD - lane
 
   const deskSlots = floorSlots.filter((s) => s.role === 'desk' || s.role === 'bed' || s.role === 'prop')
   const seatSlots = floorSlots.filter((s) => s.role === 'seat')
+  /** 椅子 → 它所挨桌面的高度与中心（人趴/躺时要落到桌面上，不能悬在椅子上） */
+  const seatTop = new Map<string, { x: number; y: number; z: number }>()
 
   // 行顺序：北组 → 侧组 → 中组 → 南组
   const rowOrder: Array<Slot['group']> = ['n', 'e', 'w', 'c', 's']
@@ -420,7 +423,7 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
       usedDesk.add(desk.id)
       const towardRoom = desk.position[2] > 0 ? -1 : 1 // 椅子放桌子靠房间中央的一侧
       const z = desk.position[2] + towardRoom * (desk.size[2] / 2 + s.size[2] / 2 + 0.1)
-      push({
+      const seatObj = push({
         id: String(items[s.idx]?.id ?? ''),
         name: s.name,
         role: 'seat',
@@ -430,6 +433,8 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
         yaw: towardRoom < 0 ? 0 : Math.PI,
         color: s.color
       })
+      // 记下这把椅子挨着的桌子高度：人趴下/躺下时要抬到桌面，不能趴在地板上
+      seatTop.set(seatObj.id, { x: desk.position[0], y: desk.size[1], z: desk.position[2] })
     } else {
       // 配不上桌子的椅子排在场地最后一行，横向错开，绝不推进机位走廊
       const spread = Math.min(0.9, (W - 1.2) / Math.max(1, seatSlots.length))
@@ -527,12 +532,24 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
     if (a.yaw !== undefined && Number.isFinite(Number(a.yaw)) && !seat) yaw = (Number(a.yaw) * Math.PI) / 180
     charPositions.push([x, z])
 
+    // 趴/躺：身体要落在桌面或床面上，不能埋在 y=0 的地板里
+    let baseY = 0
+    if (seat && (poseName === 'prone' || poseName === 'supine')) {
+      const top = seatTop.get(seat.id)
+      if (top) {
+        // 趴/躺的人要明显高过桌面，否则会被桌子自己挡住
+        baseY = top.y + 0.05
+        x = top.x
+        z = top.z
+      }
+    }
+
     objects.push({
       id: uid(String(a.id ?? ''), 'char'),
       type: 'character',
       name,
       color: a.color && /^#[0-9a-f]{6}$/i.test(a.color) ? a.color : '#4f8ef7',
-      position: [Number(x.toFixed(2)), 0, Number(z.toFixed(2))],
+      position: [Number(x.toFixed(2)), Number(baseY.toFixed(2)), Number(z.toFixed(2))],
       rotation: [0, Number(yaw.toFixed(3)), 0],
       scale: [1, 1, 1],
       shushuPoseName: poseName,
@@ -546,7 +563,8 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
   const anySit = objects.some((o) => o.type === 'character' && o.shushuPoseName && o.shushuPoseName !== 'stand')
 
   const southMost = placed.reduce((m, p) => Math.max(m, p.position[2] + p.size[2] / 2), -halfD)
-  const camZ = Math.min(Math.max(southMost + 1.35, halfD - 0.55), halfD - 0.3)
+  // 允许机位退到南墙外（破墙机位）：南墙在镜头背后，且自由视角下会自动剔透，不会挡取景
+  const camZ = Math.min(Math.max(southMost + 2.2, halfD + 0.3), halfD + 1.2)
   const focusY = anySit ? 1.05 : 1.28
 
   const cams: SemanticCamera[] = (raw.cameras ?? []).slice(0, 4)
@@ -564,8 +582,9 @@ export function buildSceneFromSemantic(raw: SemanticScene): { state: DirectorSta
     const shot = String(c.shot ?? 'medium').toLowerCase()
     const angle = String(c.angle ?? 'eye').toLowerCase()
     const camY = angle === 'low' ? 0.62 : angle === 'high' ? 2.3 : angle === 'top' ? 2.7 : 1.45
-    // 机位不跟着人物跑（人贴墙时跟着跑会全挤在墙角），按房间宽度分三档：中、左、右
-    const slots = [0, -W * 0.3, W * 0.3]
+    // 机位不跟着人物跑（人贴墙时跟着跑会全挤在墙角），按房间宽度分三档：半侧、左、右
+    // 第一档不放在正中：主体常在 x=0，机位正对就会把几个人压成一条线
+    const slots = [W * 0.18, -W * 0.3, W * 0.3]
     let camX = clamp((slots[i] ?? 0) + (i === 0 ? fx * 0.3 : 0), -halfW + 0.5, halfW - 0.5)
     if (camXs.some((u) => Math.abs(u - camX) < 0.6)) {
       camX = clamp(camX + (camX >= 0 ? -W * 0.28 : W * 0.28), -halfW + 0.5, halfW - 0.5)

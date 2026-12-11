@@ -222,7 +222,65 @@ export class DirectorScene {
     this.build()
     this.setLighting(this.state.lighting ?? { ambient: 1.1, key: 1.5, shadow: 0.6 })
     this.resize()
+    this.fitViewToScene()
     this.tick()
+  }
+
+  /**
+   * 自由视角默认机位在外面时会被南墙糊满整屏（用户看到的就是"一堵墙挡死"），
+   * 所以按场景实际占地把相机搬进房间内侧，斜俯视看向主体。
+   */
+  fitViewToScene(): void {
+    let W = 0
+    let D = 0
+    let topY = 2.4
+    for (const o of this.state.objects) {
+      if (o.type !== 'prop') continue
+      const sh = o.shushuShape ?? ''
+      if (sh === 'floor' || sh === 'plane' || /地面/.test(o.name)) {
+        W = Math.max(W, Math.abs(o.scale[0]) * 2)
+        D = Math.max(D, Math.abs(o.scale[2]) * 2)
+      }
+      topY = Math.max(topY, o.position[1] + Math.abs(o.scale[1]) * 0.5)
+    }
+    if (W < 0.6 || D < 0.6) {
+      this.camera.position.set(3.6, 2.6, 6.4)
+      this.orbit.target.set(0, 1, 0)
+      this.camera.lookAt(this.orbit.target)
+      this.orbit.update()
+      return
+    }
+    // 鸟瞰：从南侧上方斜看整个房间（白模审布局的视角），配合下面自动剔透前墙
+    const hx = W / 2
+    const hz = D / 2
+    this.camera.position.set(hx * 0.5, topY + 1.5, hz + Math.max(2.6, D * 0.5))
+    this.orbit.target.set(0, 0.9, 0)
+    this.camera.lookAt(this.orbit.target)
+    this.orbit.update()
+    this.applyFrontWallCut()
+  }
+
+  /** 相机在房间南侧外时，把南墙做成半透明，否则一进导演台就是"一堵灰墙糊满屏" */
+  private applyFrontWallCut(): void {
+    let hz = 0
+    for (const o of this.state.objects) {
+      if ((o.shushuShape ?? '') === 'floor') hz = Math.max(hz, Math.abs(o.scale[2]))
+    }
+    if (!hz) return
+    const southSide = this.camera.position.z > 0
+    for (const [id, obj] of this.objects) {
+      const rec = this.state.objects.find((o) => o.id === id)
+      if (!rec || rec.shushuShape !== 'wall') continue
+      const mesh = obj as THREE.Mesh
+      if (Array.isArray(mesh.material)) continue
+      const mat = mesh.material as THREE.MeshStandardMaterial
+      // 只有离相机最近的那道长墙（南墙）需要剔透
+      const front = southSide && rec.position[2] > hz * 0.5
+      mat.transparent = front
+      mat.opacity = front ? 0.14 : 1
+      mat.depthWrite = !front
+      mat.needsUpdate = true
+    }
   }
 
   private build(): void {
@@ -294,6 +352,11 @@ export class DirectorScene {
             geo = new THREE.BoxGeometry(1, 1, 1)
         }
         const mesh = new THREE.Mesh(geo, mat)
+        // prop 必须自己落位：不设 position/scale 的话所有家具都堆在原点、按 1 米见方渲染，
+        // 表现就是"摆件全叠在一起、跟地面糊成一片"
+        mesh.position.fromArray(obj.position)
+        mesh.rotation.fromArray(obj.rotation as [number, number, number])
+        mesh.scale.fromArray(obj.scale)
         mesh.castShadow = true
         mesh.receiveShadow = true
         const label = makeLabel(obj.name)
@@ -304,7 +367,7 @@ export class DirectorScene {
         this.objects.set(obj.id, mesh)
       } else if (obj.type === 'camera') {
         // 机位用一个小方块表示，视锥自绘（见 makeFrustum）
-        const cam = new THREE.PerspectiveCamera(this.state.fov, 16 / 9, 0.1, 60)
+        const cam = new THREE.PerspectiveCamera(obj.shushuFov ?? this.state.fov, 16 / 9, 0.1, 60)
         cam.position.fromArray(obj.position)
         cam.rotation.fromArray(obj.rotation as [number, number, number])
         this.cameras.set(obj.id, cam)
@@ -343,7 +406,8 @@ export class DirectorScene {
     if (!proxy || !cam) return
     cam.position.copy(proxy.position)
     cam.rotation.copy(proxy.rotation)
-    cam.fov = this.state.fov
+    const own = this.state.objects.find((o) => o.id === id)
+    cam.fov = own?.shushuFov ?? this.state.fov
     cam.updateProjectionMatrix()
   }
 
@@ -435,11 +499,10 @@ export class DirectorScene {
     if (this.transform) this.transform.getHelper().visible = showGuides
 
     if (!id) {
-      this.camera.position.set(3.6, 2.6, 6.4)
-      this.orbit.target.set(0, 1, 0)
       this.orbit.enabled = true
       this.camera.fov = 45
       this.camera.updateProjectionMatrix()
+      this.fitViewToScene()
       return
     }
     const cam = this.cameras.get(id)
@@ -449,6 +512,8 @@ export class DirectorScene {
     this.camera.fov = cam.fov
     this.camera.updateProjectionMatrix()
     this.orbit.enabled = false
+    // 机位在墙外（破墙机位）时同样要剔透南墙，否则取景画面被墙整片糊住
+    this.applyFrontWallCut()
   }
 
   /** 应用骨骼姿势（关节欧拉角，弧度） */
@@ -463,6 +528,14 @@ export class DirectorScene {
     for (const [name, rot] of Object.entries(pose)) {
       const j = rig.joints[name]
       if (j) j.rotation.set(rot[0], rot[1], rot[2])
+    }
+    // 趴下/躺下：光靠关节摆不出躺姿，得把整个上半身以骨盆为轴放平，否则永远是站着蹲一下
+    if (poseName === 'prone' || poseName === 'supine') {
+      const pelvis = rig.joints.pelvis
+      if (pelvis) {
+        pelvis.rotation.x = poseName === 'prone' ? -Math.PI / 2 : Math.PI / 2
+        pelvis.position.y = 0.2
+      }
     }
   }
 
@@ -608,6 +681,7 @@ export class DirectorScene {
     this.helpers = []
     this.state = JSON.parse(JSON.stringify(next))
     this.build()
+    this.fitViewToScene()
     this.onChange(this.state)
   }
 
