@@ -246,7 +246,7 @@ export function TelaParams({
             onClick={() => setOpen((v) => !v)}
             title="配方（Tela /api/recipes）"
           >
-            <span className="max-w-[120px] truncate">{recipe ? recipe.name : '采样配方'}</span>
+            <span className="max-w-[120px] truncate">{recipe ? recipe.name : gen.recipeId ? '已选配方' : '采样配方'}</span>
             <span className="text-[9px] text-white/35">{open ? '▲' : '▼'}</span>
           </button>
         )}

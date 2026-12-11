@@ -14,11 +14,15 @@ export interface RefBundle {
  * 没选配方时，LoRA 不该再带上任何配方的痕迹。
  * 历史画布里存过「取消配方但 lora 残留」的节点，这类跨线组合会被 Tela 的防呆直接拦下，
  * 整个任务失败；这里按当前路线摘掉明显跨线的残留，任务照常跑。
+ *
+ * 注意：`auto_pika` / `auto_lightx2v` 这类别名是**配方本体**要用的值，交给 Tela 按底座路线解析，
+ * 不能当残留摘掉 —— 摘了会回落成默认 8 步 LoRA，与配方的采样档对不上。
  */
-function stripStaleLora(lora: string, submode?: string): string {
+function stripStaleLora(lora: string, submode: string | undefined, fromRecipe: boolean): string {
   if (!lora) return ''
+  if (fromRecipe) return lora
   // 没选配方时，只有用户在专家面板手选的权重文件名才该留下；
-  // auto_xxx 这类别名只可能来自配方「自动 LoRA」，属于取消后的残留。
+  // auto_xxx 这类别名只可能来自配方，属于取消后的残留。
   if (!/\.(safetensors|ckpt|pt|pth|bin)$/i.test(lora)) return ''
   const route = String(submode ?? '')
   const low = lora.toLowerCase()
@@ -28,9 +32,9 @@ function stripStaleLora(lora: string, submode?: string): string {
 }
 
 const withCommon = (gen: NodeGen): Partial<TelaVideoRequest> => {
-  // 一律按路线过滤：跨线 LoRA 组合后端一定拦下，整个任务作废，
-  // 前端各入口（取消配方 / 换底座 / 历史画布）都可能留下这种值。
-  const lora = stripStaleLora(gen.lora ?? '', gen.submode)
+  // 选了配方就原样交给后端解析；没选配方才按路线过滤跨线残留
+  const fromRecipe = !!gen.recipeId
+  const lora = stripStaleLora(gen.lora ?? '', gen.submode, fromRecipe)
   return {
     sampler: gen.sampler || 'auto',
     steps: Number.isFinite(gen.steps) ? gen.steps : 0,
@@ -101,7 +105,7 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
   }
   // 第二个 LoRA 走同一条规则，别让跨线组合把任务打挂
   if (typeof out.lora2 === 'string') {
-    out.lora2 = stripStaleLora(out.lora2, gen.submode)
+    out.lora2 = stripStaleLora(out.lora2, gen.submode, !!gen.recipeId)
     if (!out.lora2) {
       delete out.lora2
       delete out.lora2_strength
