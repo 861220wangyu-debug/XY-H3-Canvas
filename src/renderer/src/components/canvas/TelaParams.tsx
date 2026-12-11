@@ -217,14 +217,17 @@ export function TelaParams({
             </option>
           ))}
         </select>
-        <button
-          className="ml-auto flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-white/55 hover:bg-white/8 hover:text-white"
-          onClick={() => setOpen((v) => !v)}
-          title="配方（Tela /api/recipes）"
-        >
-          <span className="max-w-[120px] truncate">{recipe ? recipe.name : '采样配方'}</span>
-          <span className="text-[9px] text-white/35">{open ? '▲' : '▼'}</span>
-        </button>
+        {/* 采样配方来自 Tela 内置方案，当前全部是视频向（FL2VA / 长视频窗口 / Spark），图片节点不展示 */}
+        {isVideo && (
+          <button
+            className="ml-auto flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-white/55 hover:bg-white/8 hover:text-white"
+            onClick={() => setOpen((v) => !v)}
+            title="配方（Tela /api/recipes）"
+          >
+            <span className="max-w-[120px] truncate">{recipe ? recipe.name : '采样配方'}</span>
+            <span className="text-[9px] text-white/35">{open ? '▲' : '▼'}</span>
+          </button>
+        )}
       </div>
       {(samplerBlockedNow || (!isVideo && samplerVal !== 'auto')) && (
         <div className={`px-0.5 text-[10px] leading-tight ${samplerBlockedNow ? 'text-rose-300/85' : 'text-white/35'}`}>
@@ -233,7 +236,7 @@ export function TelaParams({
             : `已覆盖底座的自动采样：图片底座默认走内建 6 步 PDD，手动指定采样器后需自己配步数/CFG`}
         </div>
       )}
-      {open && (
+      {isVideo && open && (
         <div className="max-h-40 space-y-0.5 overflow-auto rounded-md bg-black/30 p-1">
           <button
             className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[11px] ${
