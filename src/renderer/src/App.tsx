@@ -4,6 +4,7 @@ import { Toaster } from './components/ui'
 import { useApp } from './lib/store'
 import Home from './pages/Home'
 import Workspace from './pages/Workspace'
+import { primeModelScan } from './pages/SettingsTelaExtras'
 import Settings from './pages/Settings'
 
 export type View = 'home' | 'canvas' | 'settings'
@@ -69,7 +70,11 @@ export default function App(): JSX.Element {
 
   useEffect(() => {
     init()
-      .then(() => setReady(true))
+      .then(() => {
+        setReady(true)
+        // 模型清单只在启动时探测这一次，之后进设置页不再自动重扫
+        primeModelScan()
+      })
       .catch((e) => {
         setError(e instanceof Error ? e.message : String(e))
         setReady(true)
@@ -77,11 +82,24 @@ export default function App(): JSX.Element {
   }, [init])
 
   useEffect(() => {
+    // 只在启动时探测后端状态：init 已经问过一次，这里仅在后端还没起来时补几次，之后不再主动探测
+    // （/api/status 会扫一遍模型目录，几秒一次没必要）
     const setTelaStatus = useApp.getState().setTelaStatus
-    const tick = async (): Promise<void> => setTelaStatus(await window.api.tela.status())
-    void tick()
-    const t = setInterval(() => void tick(), 15000)
-    return () => clearInterval(t)
+    let stop = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let tries = 0
+    const tick = async (): Promise<void> => {
+      const s = await window.api.tela.status().catch(() => null)
+      if (stop || !s) return
+      setTelaStatus(s)
+      tries += 1
+      if (!s.online && tries < 6) timer = setTimeout(() => void tick(), 4000)
+    }
+    if (!useApp.getState().tela?.online) void tick()
+    return () => {
+      stop = true
+      if (timer) clearTimeout(timer)
+    }
   }, [])
 
   useEffect(() => {

@@ -51,8 +51,11 @@ export function TelaTab(): JSX.Element {
 
   useEffect(() => {
     void probe()
-    const t = setInterval(() => void probe(), 10_000)
-    return () => clearInterval(t)
+    // 不再每 10 秒主动扫一遍模型目录：只在任务真的开始/结束（或有事件）时刷新一次，其余靠「刷新」按钮
+    const off = window.api.tela.on((e) => {
+      if (e.type === 'queued' || e.type === 'succeeded' || e.type === 'failed' || e.type === 'canceled') void probe()
+    })
+    return off
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

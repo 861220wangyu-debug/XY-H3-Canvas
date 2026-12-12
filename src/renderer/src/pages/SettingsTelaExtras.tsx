@@ -45,6 +45,23 @@ const fmtEta = (sec: number): string => {
 /** 上一次扫描结果：切回这个页面时先显示旧数据，避免空白等 3 秒磁盘扫描 */
 let cachedScan: TelaScan | null = null
 
+/** 启动时只探测一次模型清单；之后进设置页直接用缓存，不再自动重扫（要新数据点「刷新清单」） */
+export function primeModelScan(): void {
+  if (cachedScan) return
+  void window.api.tela
+    .models()
+    .then((s) => {
+      cachedScan = s
+    })
+    .catch(() => undefined)
+}
+
+/** 下载状态轮询的唤醒口：只有点了下载/取消才需要重新探测，平时不主动轮询 */
+const dlBus = new EventTarget()
+const pokeDownload = (): void => {
+  dlBus.dispatchEvent(new Event('poke'))
+}
+
 /** 设置页 · 模型管家：Tela 官方模型清单 + 下载 + 一键配齐 */
 export function ModelsTab(): JSX.Element {
   const toast = useApp((s) => s.toast)
@@ -71,7 +88,8 @@ export function ModelsTab(): JSX.Element {
   }
 
   useEffect(() => {
-    void load()
+    // 启动时已探测过一次；只有那时失败了（没有缓存）才补扫一次，其余情况等用户点「刷新清单」
+    if (!cachedScan) void load()
   }, [])
 
   const groups = useMemo(() => {
@@ -98,6 +116,7 @@ export function ModelsTab(): JSX.Element {
       await window.api.tela.downloadModels([...selected])
       toast(`已提交 ${selected.size} 个模型下载任务（Tela 队列）`, 'ok')
       setSelected(new Set())
+      pokeDownload()
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
@@ -109,6 +128,7 @@ export function ModelsTab(): JSX.Element {
       const r = await window.api.tela.fastDownload({ ids: [...selected], modelsDir: scan?.models_dir })
       toast(`极速下载已启动：${r.total} 项（16 线程分段，不走 Tela 队列）`, 'ok')
       setSelected(new Set())
+      pokeDownload()
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
@@ -267,6 +287,7 @@ function DownloadStatusCard({
   useEffect(() => {
     let stop = false
     let timer: ReturnType<typeof setTimeout> | null = null
+    let awake = false
     // IPC 每次都是新对象，内容没变直接跳过 setState，省掉无意义的重渲染
     const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
 
@@ -285,13 +306,27 @@ function DownloadStatusCard({
       onReady(ff?.aria2 !== false)
       onItem(dd?.active ? dd.itemName ?? '' : '')
       const busy = Boolean((t as TelaTaskState | null)?.running) || Boolean(ff?.active)
-      // 空闲时没必要 1.5 秒一轮，降到 5 秒，新任务照样能在一轮内看到
-      timer = setTimeout(() => void tick(), busy ? 1500 : 5000)
+      // 没有下载/任务在跑就彻底停掉轮询；有下载时按 1.5 秒跟进度
+      if (!busy) {
+        awake = false
+        return
+      }
+      timer = setTimeout(() => void tick(), 1500)
     }
+    /** 有下载动作时才重新开始探测（点下载、取消下载，或进页面时发现还在下载） */
+    const wake = (): void => {
+      if (stop || awake) return
+      awake = true
+      if (timer) clearTimeout(timer)
+      void tick()
+    }
+    awake = true
     void tick()
+    dlBus.addEventListener('poke', wake)
     return () => {
       stop = true
       if (timer) clearTimeout(timer)
+      dlBus.removeEventListener('poke', wake)
     }
   }, [])
 
@@ -300,6 +335,7 @@ function DownloadStatusCard({
       .taskCancel()
       .catch((e: unknown) => ({ ok: false, message: e instanceof Error ? e.message : String(e) }))
     toast(r.ok ? '已中止当前任务' : `取消失败：${r.message ?? '未知原因'}`, r.ok ? 'ok' : 'error')
+    pokeDownload()
     void reload()
   }
 
@@ -331,7 +367,10 @@ function DownloadStatusCard({
           <span>{fast.message}</span>
           <button
             className="text-rose-300 hover:text-rose-200"
-            onClick={() => void window.api.tela.fastDownloadCancel().then(() => void reload())}
+            onClick={() => {
+              pokeDownload()
+              void window.api.tela.fastDownloadCancel().then(() => void reload())
+            }}
           >
             取消
           </button>
