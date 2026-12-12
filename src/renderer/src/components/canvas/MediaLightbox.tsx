@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Icon } from '../Icon'
+import { OverlayCloseButton } from '../ui'
 import { assetUrl } from '../../lib/store'
 import { VIDEO_EXT, aspectOf, probeMediaSize } from '../../lib/media'
 
@@ -128,6 +128,13 @@ export function MediaLightbox({
     }, 260)
   }
 
+  /** 视频全屏：只有点在画面外的空白处才退出（点画面本身是播放/暂停 + 原生控件） */
+  const onStageClick = (e: React.MouseEvent<HTMLDivElement>): void => {
+    if (!isVideo) return
+    if ((e.target as HTMLElement).closest('video')) return
+    onClose()
+  }
+
   useEffect(
     () => () => {
       if (clickTimer.current) window.clearTimeout(clickTimer.current)
@@ -170,13 +177,10 @@ export function MediaLightbox({
             <span className="ml-1 text-[10.5px] text-white/25">滚轮缩放 · 拖动移动 · 单击关闭</span>
           </span>
         )}
-        <button
-          onClick={onClose}
-          className="ml-auto flex h-8 items-center gap-1.5 rounded-lg bg-white/10 px-3 text-[12px] text-white/80 hover:bg-white/16"
-        >
-          <Icon name="minimize" size={12} />
-          关闭
-        </button>
+        {isVideo && (
+          <span className="rounded-md bg-white/8 px-2 py-0.5 text-[10.5px] text-white/45">点空白处 / Esc 退出全屏</span>
+        )}
+        <OverlayCloseButton className="ml-auto" onClick={onClose} hint="Esc" />
       </div>
       <div
         ref={stageRef}
@@ -187,6 +191,7 @@ export function MediaLightbox({
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onClick={onStageClick}
       >
         {isVideo ? (
           <video

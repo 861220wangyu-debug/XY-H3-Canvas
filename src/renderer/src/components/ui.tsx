@@ -299,6 +299,30 @@ export function Modal({
   )
 }
 
+/** 全屏观看/编辑层的关闭按钮：全屏底色是黑的，透明按钮看不见，这里走实心白底高对比 */
+export function OverlayCloseButton({
+  onClick,
+  label = '关闭',
+  hint,
+  className = ''
+}: {
+  onClick: () => void
+  label?: string
+  hint?: string
+  className?: string
+}): JSX.Element {
+  return (
+    <button
+      onClick={onClick}
+      className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-white px-3.5 text-[12.5px] font-medium text-black shadow-[0_2px_12px_rgba(0,0,0,0.45)] ring-1 ring-white/40 transition-colors hover:bg-white/85 ${className}`}
+    >
+      <Icon name="x" size={13} />
+      {label}
+      {hint && <span className="ml-1 text-[10.5px] font-normal text-black/45">{hint}</span>}
+    </button>
+  )
+}
+
 export function Spinner({ size = 14 }: { size?: number }): JSX.Element {
   return (
     <span

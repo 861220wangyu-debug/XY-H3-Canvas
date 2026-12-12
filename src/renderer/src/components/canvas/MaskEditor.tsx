@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Icon } from '../Icon'
+import { OverlayCloseButton } from '../ui'
 import { assetUrl } from '../../lib/store'
 
 type Stroke = { erase: boolean; size: number; pts: { x: number; y: number }[] }
@@ -34,6 +35,15 @@ export function MaskEditor({
   const [err, setErr] = useState('')
   const drawing = useRef<Stroke | null>(null)
   const [, forceTick] = useState(0)
+
+  // Esc 退出：全屏层统一的口径（关闭按钮上标的也是它）
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
 
   /** 把当前 strokes 画到任意 canvas 上（按给定像素尺寸等比换算） */
   const paint = useCallback(
@@ -160,9 +170,7 @@ export function MaskEditor({
         <span className="text-[11px] text-white/35">
           {isVid ? '白色区域会被重新生成（遮罩对整段视频生效），其余保持不变' : '白色区域会被重新生成，其余保持不变'}
         </span>
-        <button className="ml-auto flex h-7 w-7 items-center justify-center rounded-lg text-white/45 hover:bg-white/10 hover:text-white" onClick={onClose}>
-          <Icon name="x" size={14} />
-        </button>
+        <OverlayCloseButton className="ml-auto" onClick={onClose} hint="Esc" />
       </div>
 
       <div className="flex min-h-0 flex-1 items-center justify-center p-4">
