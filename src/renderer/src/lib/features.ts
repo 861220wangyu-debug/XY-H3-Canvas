@@ -9,3 +9,10 @@
  * 需要恢复时把这里改成 true 即可。
  */
 export const CONFIG_NODE_ENABLED = false
+
+/**
+ * 时间线剪辑器：功能未完善，暂不对外开放。
+ * 关掉后：画布顶部「剪辑 / 导出」按钮、全部功能里的「时间线剪辑」、添加节点里的「剪辑器」都不再露出。
+ * 代码与已有剪辑节点保留，老项目里已经摆好的剪辑器节点不受影响；恢复时改成 true。
+ */
+export const EDITOR_ENABLED = false

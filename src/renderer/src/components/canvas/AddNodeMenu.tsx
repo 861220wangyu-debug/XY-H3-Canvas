@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from '../Icon'
-import { CONFIG_NODE_ENABLED } from '../../lib/features'
+import { CONFIG_NODE_ENABLED, EDITOR_ENABLED } from '../../lib/features'
 
 export type AddableKind =
   | 'text'
@@ -18,7 +18,8 @@ const ITEMS: Array<{ kind: AddableKind; icon: string; label: string; badge?: str
   { kind: 'image', icon: 'image', label: '图片' },
   { kind: 'video', icon: 'video', label: '视频', badge: 'New 本地 H3', badgeTone: 'h3' },
   { kind: 'upscale', icon: 'maximize', label: '超分', badge: 'NEW', badgeTone: 'new' },
-  { kind: 'editor', icon: 'scissors', label: '剪辑器' },
+  // 剪辑器未完善，入口随 EDITOR_ENABLED 隐藏
+  ...(EDITOR_ENABLED ? [{ kind: 'editor' as AddableKind, icon: 'scissors', label: '剪辑器' }] : []),
   { kind: 'audio', icon: 'audio', label: '音频' },
   // 生成配置（枢纽）受 CONFIG_NODE_ENABLED 控制，停用时不进列表
   ...(CONFIG_NODE_ENABLED

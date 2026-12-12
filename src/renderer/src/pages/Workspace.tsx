@@ -16,7 +16,7 @@ import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
 import { MediaLightbox } from '../components/canvas/MediaLightbox'
-import { CONFIG_NODE_ENABLED } from '../lib/features'
+import { CONFIG_NODE_ENABLED, EDITOR_ENABLED } from '../lib/features'
 import { IMAGE_EXT, VIDEO_EXT, aspectOf, fitNodeSize, probeMediaSize } from '../lib/media'
 import { assetUrl, useApp } from '../lib/store'
 import { suggestBeats } from '../lib/prompt-segments'
@@ -1759,7 +1759,7 @@ export default function Workspace({
           toast('先选中一个节点再连线', 'warn')
           return
         }
-        const next: NodeKind = n.kind === 'image' ? 'video' : n.kind === 'video' ? 'editor' : 'image'
+        const next: NodeKind = n.kind === 'image' ? 'video' : n.kind === 'video' ? (EDITOR_ENABLED ? 'editor' : 'image') : 'image'
         spawn(next, { x: n.x + n.w + 90, y: n.y }, { from: n.id, side: 'right' })
         return
       }
@@ -1947,12 +1947,16 @@ export default function Workspace({
               <Icon name="list" size={13} />
               队列
             </button>
-            <Button icon="scissors" onClick={() => setEditorOpen(true)}>
-              剪辑
-            </Button>
-            <Button variant="primary" onClick={() => setEditorOpen(true)}>
-              导出
-            </Button>
+            {EDITOR_ENABLED && (
+              <>
+                <Button icon="scissors" onClick={() => setEditorOpen(true)}>
+                  剪辑
+                </Button>
+                <Button variant="primary" onClick={() => setEditorOpen(true)}>
+                  导出
+                </Button>
+              </>
+            )}
           </div>
         </div>
 
@@ -2399,7 +2403,8 @@ export default function Workspace({
               {rail === 'all' && (
                 <div className="space-y-0.5">
                   {[
-                    { icon: 'scissors', label: '时间线剪辑', action: () => setEditorOpen(true) },
+                    // 剪辑器未完善，入口整体隐藏（EDITOR_ENABLED 开关控制）
+                    ...(EDITOR_ENABLED ? [{ icon: 'scissors', label: '时间线剪辑', action: () => setEditorOpen(true) }] : []),
                     { icon: 'settings', label: '设置', action: onSettings },
                     { icon: 'folder', label: '打开数据目录', action: () => void window.api.system.info().then((i) => void window.api.system.open(i.dataRoot)) },
                     { icon: 'home', label: '返回首页', action: onExit }
