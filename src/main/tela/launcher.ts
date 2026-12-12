@@ -95,8 +95,8 @@ export class TelaLauncher {
 
   /** 把用户选的模型目录写进内置 Tela 的 studio_config.json（服务没起也能生效） */
   private applyModelsDir(root: string): void {
-    const dir = (this.modelsDir() ?? '').trim()
-    if (!dir) return
+    // 用户没选过就落到随包模型目录（绝对路径，省得相对路径在别人机器上解析错位）
+    const dir = (this.modelsDir() ?? '').trim() || path.join(root, 'models')
     const cfgPath = path.join(root, 'studio_config.json')
     try {
       const cfg = fs.existsSync(cfgPath) ? (JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
@@ -167,6 +167,9 @@ export class TelaLauncher {
   private pythonCandidates(root: string): Array<{ cmd: string; args: string[] }> {
     this.repairBundledVenv(root)
     const out: Array<{ cmd: string; args: string[] }> = []
+    // 随包解释器优先：绿色包把 python 放在 tela\runtime\python，site-packages 直接装在该解释器下，不依赖 .venv
+    const bundled = path.join(root, 'runtime', 'python', 'python.exe')
+    if (fs.existsSync(bundled)) out.push({ cmd: bundled, args: [] })
     const venv = path.join(root, '.venv', 'Scripts', 'python.exe')
     if (fs.existsSync(venv)) {
       try {
