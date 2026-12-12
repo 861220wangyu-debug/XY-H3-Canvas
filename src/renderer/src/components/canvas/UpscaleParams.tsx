@@ -24,12 +24,15 @@ export function UpscaleParams({
   node,
   onPatch,
   onRun,
+  onCancel,
   onClose,
   upstreamNodes
 }: {
   node: CanvasNodeData
   onPatch: (patch: Partial<CanvasNodeData>) => void
   onRun: () => void
+  /** 超分进行中点同一个按钮 → 中止任务 */
+  onCancel?: () => void
   onClose: () => void
   upstreamNodes?: CanvasNodeData[]
 }): JSX.Element {
@@ -177,14 +180,17 @@ export function UpscaleParams({
       {/* 运行 */}
       <div className="flex items-center gap-1.5">
         <button
-          onClick={onRun}
-          disabled={running}
-          className={`flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12px] ${
-            running ? 'bg-white/8 text-white/40' : 'bg-[#13d5ff] text-black hover:bg-[#3fe0ff]'
+          onClick={running ? onCancel : onRun}
+          disabled={running && !onCancel}
+          title={running ? '点一下中止这次超分' : undefined}
+          className={`group flex h-7 items-center gap-1.5 rounded-lg px-3 text-[12px] transition-colors ${
+            running
+              ? 'border border-white/15 bg-white/[0.06] text-white/70 hover:border-rose-400/50 hover:bg-rose-500/[0.12] hover:text-rose-200'
+              : 'bg-[#13d5ff] text-black hover:bg-[#3fe0ff]'
           }`}
         >
           <Icon name={running ? 'clock' : 'play'} size={12} />
-          {running ? `超分中 ${Math.round((node.progress ?? 0) * 100)}%` : '开始超分'}
+          {running ? `超分中 ${Math.round((node.progress ?? 0) * 100)}% · 取消` : '开始超分'}
         </button>
         {node.error && <span className="truncate text-[11px] text-rose-400">{node.error}</span>}
         <button

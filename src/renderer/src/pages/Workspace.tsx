@@ -471,7 +471,15 @@ export default function Workspace({
           return next
         })
         void refreshAssets()
-      } else if (e.type === 'failed' || e.type === 'canceled') {
+      } else if (e.type === 'canceled') {
+        // 主动取消不是失败：回到空闲态，别在节点上留一条红字
+        patchNode(nodeId, { status: 'idle', progress: 0, error: undefined })
+        setPreviews((prev) => {
+          const next = { ...prev }
+          delete next[nodeId]
+          return next
+        })
+      } else if (e.type === 'failed') {
         patchNode(nodeId, { status: 'error', error: e.error ?? '任务失败' })
         setPreviews((prev) => {
           const next = { ...prev }

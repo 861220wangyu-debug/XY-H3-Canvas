@@ -98,6 +98,18 @@ function MotionPill({ value, onPick }: { value?: string; onPick: (v: string | un
   )
 }
 
+/** 取消该节点正在跑的任务：Tela 按 job 取消，只影响自己这一单 */
+function cancelJobOf(node: CanvasNodeData, toast: (text: string, kind?: 'ok' | 'error' | 'warn' | 'info') => void): void {
+  const id = node.jobId
+  if (!id) {
+    toast('任务还没拿到 id，稍等一秒再取消', 'warn')
+    return
+  }
+  void window.api.tela.cancel(id).then((r) => {
+    if (!r.ok) toast(`取消失败：${r.reason ?? '未知原因'}`, 'error')
+  })
+}
+
 /** 节点控制面板：不参与画布缩放，固定像素渲染，保证文字清晰 */
 function NodePanelInner({
   node,
@@ -126,6 +138,7 @@ function NodePanelInner({
   /** 「素材导入 → 本地文件」：打开系统选文件并存为节点内容 */
   onImportLocal?: () => void
 }): JSX.Element {
+  const toast = useApp((s) => s.toast)
   return (
     <div
       data-panel="node"
@@ -159,7 +172,14 @@ function NodePanelInner({
           onImportLocal={onImportLocal}
         />
       ) : node.kind === 'upscale' ? (
-        <UpscaleParams node={node} onPatch={onPatch} onRun={onRun} onClose={onClose} upstreamNodes={upstreamNodes} />
+        <UpscaleParams
+          node={node}
+          onPatch={onPatch}
+          onRun={onRun}
+          onCancel={node.status === 'running' ? () => cancelJobOf(node, toast) : undefined}
+          onClose={onClose}
+          upstreamNodes={upstreamNodes}
+        />
       ) : node.kind === 'asset' ? (
         <AssetNodePanel node={node} onPatch={onPatch} onDelete={onDelete} onClose={onClose} />
       ) : node.kind === 'config' ? (
@@ -537,6 +557,8 @@ function GeneratePanel({
   const isVideo = node.kind === 'video'
   const toast = useApp((s) => s.toast)
   const assets = useApp((s) => s.assets)
+  /** 生成中再点一次生成按钮 = 中止这个任务（Tela 按 job 取消，只影响本节点这一单） */
+  const cancelRun = (): void => cancelJobOf(node, toast)
   const comfyMode = (useApp((s) => s.config)?.gen.backend ?? 'tela') === 'comfy'
   const [pickerOpen, setPickerOpen] = useState(false)
   /** 提示词叠层大编辑器（长文本时从「编辑」按钮进入） */
@@ -768,7 +790,12 @@ function GeneratePanel({
               涂抹遮罩
             </button>
           )}
-          <GenerateButton running={node.status === 'running'} progress={node.progress ?? 0} onClick={onRun} />
+          <GenerateButton
+            running={node.status === 'running'}
+            progress={node.progress ?? 0}
+            onClick={onRun}
+            onCancel={cancelRun}
+          />
         </div>
       </div>
 

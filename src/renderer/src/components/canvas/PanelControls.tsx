@@ -206,32 +206,63 @@ export function MiniSelect({
 }
 
 /* ---------- 生成按钮 ---------- */
+const RING_R = 6.5
+const RING_LEN = 2 * Math.PI * RING_R
+
+/**
+ * 生成 / 取消二合一：点「生成」后原地变成「取消」，
+ * 左边一圈进度环跟着任务走，点一下就把当前任务中止。
+ */
 export function GenerateButton({
   running,
   progress,
-  onClick
+  onClick,
+  onCancel
 }: {
   running: boolean
   progress: number
   onClick: () => void
+  onCancel?: () => void
 }): JSX.Element {
+  if (running) {
+    const pct = Math.max(0, Math.min(1, progress))
+    return (
+      <button
+        onClick={onCancel}
+        disabled={!onCancel}
+        title="点一下中止这个任务"
+        className="group flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/15 bg-white/[0.06] px-2 text-[12.5px] font-medium text-white/75 transition-colors hover:border-rose-400/50 hover:bg-rose-500/[0.12] hover:text-rose-200 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <span className="relative grid h-3.5 w-3.5 shrink-0 place-items-center">
+          <svg viewBox="0 0 16 16" className="absolute inset-0 -rotate-90">
+            <circle cx="8" cy="8" r={RING_R} fill="none" stroke="currentColor" strokeOpacity={0.18} strokeWidth={2} />
+            <circle
+              cx="8"
+              cy="8"
+              r={RING_R}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeDasharray={RING_LEN}
+              strokeDashoffset={RING_LEN * (1 - pct)}
+              className="transition-[stroke-dashoffset] duration-500 ease-out"
+            />
+          </svg>
+          <span className="h-1 w-1 rounded-[1px] bg-current" />
+        </span>
+        <span className="tabular-nums">{Math.round(pct * 100)}%</span>
+        <span className="text-white/45 transition-colors group-hover:text-rose-200">取消</span>
+      </button>
+    )
+  }
   return (
     <button
       onClick={onClick}
-      disabled={running}
-      className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-white px-2.5 text-[12.5px] font-medium text-black transition-colors hover:bg-white/90 disabled:bg-white/20 disabled:text-white/60"
+      className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-white px-2.5 text-[12.5px] font-medium text-black transition-colors hover:bg-white/90"
     >
-      {running ? (
-        <>
-          <span className="inline-block h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-black/25 border-t-black" />
-          {Math.round(progress * 100)}%
-        </>
-      ) : (
-        <>
-          <Icon name="bolt" size={11} />
-          生成
-        </>
-      )}
+      <Icon name="bolt" size={11} />
+      生成
     </button>
   )
 }
