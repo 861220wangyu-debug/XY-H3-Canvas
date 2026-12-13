@@ -728,6 +728,14 @@ function registerIpc(): void {
   })
   ipcMain.handle(IPC.jobList, (_e, projectId?: string) => repo.listJobs(projectId))
 
+  // 提示词历史（项目级，上限 9999）
+  ipcMain.handle(IPC.promptHistoryList, (_e, projectId: string) => repo.listPromptHistory(projectId))
+  ipcMain.handle(IPC.promptHistoryAdd, (_e, projectId: string, entry: { text: string; nodeId?: string; kind?: string }) =>
+    repo.addPromptHistory(projectId, entry)
+  )
+  ipcMain.handle(IPC.promptHistoryRemove, (_e, projectId: string, ids: string[]) => repo.removePromptHistory(projectId, ids))
+  ipcMain.handle(IPC.promptHistoryClear, (_e, projectId: string) => repo.clearPromptHistory(projectId))
+
   // ---------- 系统 ----------
   ipcMain.handle(IPC.shellOpen, async (_e, target: string) => {
     await shell.openPath(target)

@@ -7,8 +7,8 @@ import type { NodeGen } from '@shared/types'
 const SEL = 'h-6 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
 const NUM = `${SEL} w-14 tabular-nums`
 
-/** Tela 引擎原生支持的超分模型（--upscaler 取值） */
-const UPSCALERS: Array<{ id: string; label: string; hint: string; seedvr?: boolean }> = [
+/** Tela 引擎原生支持的超分模型（--upscaler 取值）；生成后超分也用这份清单 */
+export const UPSCALERS: Array<{ id: string; label: string; hint: string; seedvr?: boolean }> = [
   { id: 'relayvsr', label: 'RelayVSR 2×', hint: '时序超分，速度快、显存友好，图片视频都吃' },
   { id: 'relayvsr-x2', label: 'RelayVSR 2×（强化）', hint: '同一模型，细节重建更激进' },
   { id: 'seedvr2-3b', label: 'SeedVR2 3B', hint: '扩散式超分，画质更好，速度慢、吃显存', seedvr: true },

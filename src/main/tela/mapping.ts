@@ -55,10 +55,11 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
     }
   }
 
-  // 结构控制：素材直接用节点已连入的参考图 / 视频（它们本来就已上传到 Tela）
+  // 结构控制：control_mode 决定素材来源，面板显示什么就发什么（custom=面板单独选的引导素材）
   const cnMode = gen.controlnetMode ?? 'off'
   if (cnMode !== 'off' && (gen.controlnetFile ?? '').trim()) {
-    const media = cnMode === 'video' ? refs.video : refs.images[0]
+    const media =
+      cnMode === 'custom' ? (gen.controlnetMedia ?? '').trim() : cnMode === 'video' ? refs.video : refs.images[0]
     if (media) {
       out.controlnet = (gen.controlnetFile ?? '').trim()
       out.control_media = media
@@ -66,6 +67,17 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
       out.controlnet_start = Number.isFinite(gen.controlnetStart) ? gen.controlnetStart : 0
       out.controlnet_end = Number.isFinite(gen.controlnetEnd) ? gen.controlnetEnd : 1
     }
+  }
+
+  // 生成后像素超分（视频/图片通用）：面板勾了就把整套 --upscaler 参数发出去
+  const up = (gen.upscaler ?? '').trim()
+  if (gen.postUpscale && up && up !== 'off') {
+    out.upscaler = up
+    out.upscaler_scale = Number.isFinite(gen.upscalerScale) ? gen.upscalerScale : 2
+    out.upscaler_quant = (gen.upscalerQuant ?? '').trim() || 'int8'
+    out.upscaler_detail = Number.isFinite(gen.upscalerDetail) ? gen.upscalerDetail : 1
+    out.upscaler_interval = Number.isFinite(gen.upscalerInterval) ? gen.upscalerInterval : 15
+    if (Number.isFinite(gen.upscalerTile) && Number(gen.upscalerTile) > 0) out.upscaler_tile = gen.upscalerTile
   }
 
   // 转向向量：一行一条，原样交给 Tela 解析 "<file>[:strength[:hold]]"
@@ -223,7 +235,10 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   }
   body.video_submode = submode as TelaVideoRequest['video_submode']
 
-  if (refs.audio) {
+  // 音轨模式：面板选了什么就用什么；没选（历史节点）才沿用「连了音频就外部音轨」的老规则
+  const am = gen.audioMode
+  if (am) body.audio_mode = am
+  if (refs.audio && (am === 'custom_file' || !am)) {
     body.audio_file = refs.audio
     body.audio_mode = 'custom_file'
   }

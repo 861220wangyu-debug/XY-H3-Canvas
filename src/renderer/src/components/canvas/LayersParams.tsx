@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Icon } from '../Icon'
 import { useTelaScan } from '../../lib/telaModels'
+import { UPSCALERS } from './UpscaleParams'
 import type { NodeGen } from '@shared/types'
 import type { TelaCaps } from '@shared/tela'
 
@@ -35,20 +36,44 @@ export function LayersParams({
   onChange: (patch: NodeGen) => void
 }): JSX.Element {
   const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
   // 与专家参数共用同一份清单缓存：展开瞬间就有选项，不再等磁盘扫描
   const scan = useTelaScan()
+
+  /** 引导素材：选本地图片/视频 → 上传到 Tela → 存绝对路径（mapping 直接当 control_media 发） */
+  const pickControlMedia = async (): Promise<void> => {
+    const picked = await window.api.system.openFile({
+      filters: [{ name: '图片或视频', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'mp4', 'mov', 'webm', 'mkv'] }]
+    })
+    const p = (picked ?? [])[0]
+    if (!p) return
+    setBusy(true)
+    try {
+      const up = await window.api.tela.upload(p)
+      if (up?.ok && up.path) {
+        // 选了独立素材就把模式切到 custom：否则面板看着有素材、mapping 按 ref1/video 取连线，属于隐性不一致
+        onChange({ controlnetMedia: up.path, controlnetMediaName: up.orig_name || up.filename || '引导素材', controlnetMode: 'custom' })
+      }
+    } catch {
+      /* 上传失败保持原值：静默失败比清空更安全 */
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const luOn = (gen.latentUpscaler ?? '') !== '' && gen.latentUpscaler !== 'off'
   const extraCount = (gen.extraLoras ?? []).filter((l) => l?.file).length
   const cnOn = (gen.controlnetMode ?? 'off') !== 'off'
   const sizeOn = Number(gen.sizeW ?? 0) >= 256 && Number(gen.sizeH ?? 0) >= 256
   const dialCount = (gen.dials ?? '').split(/[\n,]/).filter((s) => s.trim()).length
+  const postOn = !!gen.postUpscale && (gen.upscaler ?? 'off') !== 'off'
 
   // 一行摘要：收起时也知道自己开了什么，不用每次展开确认
   const summary = [
     luOn ? `潜放大 ${gen.latentUpscaler}` : '',
     extraCount ? `+${extraCount} LoRA` : '',
     cnOn ? '结构控制' : '',
+    postOn ? `生成后超分 ${gen.upscaler || 'relayvsr'} ×${gen.upscalerScale ?? 2}` : '',
     sizeOn ? `${Math.round(Number(gen.sizeW) / 32) * 32}×${Math.round(Number(gen.sizeH) / 32) * 32}` : '',
     dialCount ? `转向 ${dialCount}` : ''
   ]
@@ -226,6 +251,25 @@ export function LayersParams({
                     ))}
                   </select>
                 </label>
+                {/* 引导素材：面板里单独挑一张图 / 一段视频，优先于连入的参考素材 */}
+                <div className="col-span-4 flex items-center gap-1">
+                  <button
+                    className="h-6 flex-1 truncate rounded bg-white/[0.06] px-1.5 text-[10.5px] text-white/55 hover:bg-white/12 hover:text-white"
+                    onClick={() => void pickControlMedia()}
+                    title="单独选引导图/视频（不依赖节点连线）；会和强度/起止一起发给引擎"
+                  >
+                    {busy ? '上传中…' : gen.controlnetMediaName ? `引导素材：${gen.controlnetMediaName}` : '选择引导视频或图片'}
+                  </button>
+                  {gen.controlnetMedia ? (
+                    <button
+                      className="h-6 w-6 rounded bg-white/[0.06] text-[10.5px] text-white/40 hover:bg-white/12 hover:text-white"
+                      onClick={() => onChange({ controlnetMedia: '', controlnetMediaName: '' })}
+                      title="清除引导素材，改用节点连入的素材"
+                    >
+                      ×
+                    </button>
+                  ) : null}
+                </div>
                 <label className={LABEL}>
                   控制素材
                   <select
@@ -235,6 +279,9 @@ export function LayersParams({
                   >
                     <option value="ref1">第 1 张参考图{hasRefImage ? '' : '（未连入）'}</option>
                     <option value="video">连入视频{hasRefVideo ? '' : '（未连入）'}</option>
+                    {(gen.controlnetMedia ?? '').trim() ? (
+                      <option value="custom">自定义：{gen.controlnetMediaName || '已选素材'}</option>
+                    ) : null}
                   </select>
                 </label>
                 <label className={LABEL}>
@@ -276,6 +323,92 @@ export function LayersParams({
               </div>
             </section>
           )}
+
+          {/* 生成后像素超分：视频 / 图片都吃，勾上就和生成走同一条任务，直接出放大结果 */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">生成后像素超分</span>
+              {caps?.upscaler === false ? (
+                <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.19+</span>
+              ) : null}
+              <span className="ml-auto text-[9px] text-white/25">--upscaler</span>
+            </div>
+            <div className="mb-1 grid grid-cols-2 gap-1">
+              <button
+                className={`h-6 rounded-md text-[10.5px] ${
+                  postOn ? 'bg-white/[0.06] text-white/45 hover:bg-white/10' : 'bg-white/[0.08] text-white'
+                }`}
+                onClick={() => onChange({ postUpscale: false })}
+              >
+                关闭
+              </button>
+              <button
+                className={`h-6 rounded-md text-[10.5px] ${
+                  postOn ? 'bg-emerald-500/25 text-emerald-100' : 'bg-white/[0.06] text-white/60 hover:bg-white/10'
+                }`}
+                onClick={() => onChange({ postUpscale: true, upscaler: gen.upscaler && gen.upscaler !== 'off' ? gen.upscaler : 'relayvsr' })}
+              >
+                开启像素超分
+              </button>
+            </div>
+            <div className={`grid grid-cols-4 gap-1.5 ${postOn ? '' : 'pointer-events-none opacity-40'}`}>
+              <label className={LABEL + ' col-span-2'}>
+                超分引擎
+                <select className={SEL} value={gen.upscaler && gen.upscaler !== 'off' ? gen.upscaler : 'relayvsr'} onChange={(e) => onChange({ upscaler: e.target.value })}>
+                  {UPSCALERS.map((u) => (
+                    <option key={u.id} value={u.id} title={u.hint}>
+                      {u.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={LABEL}>
+                放大倍率
+                <select className={SEL} value={String(gen.upscalerScale ?? 2)} onChange={(e) => onChange({ upscalerScale: Number(e.target.value) })}>
+                  {[2, 1.5, 3, 4].map((n) => (
+                    <option key={n} value={n}>
+                      ×{n}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={LABEL}>
+                权重精度
+                <select className={SEL} value={gen.upscalerQuant ?? 'int8'} onChange={(e) => onChange({ upscalerQuant: e.target.value })}>
+                  <option value="int8">INT8 / 自动 ConvRot</option>
+                  <option value="bf16">BF16</option>
+                </select>
+              </label>
+              <label className={LABEL}>
+                锐度细节
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={1}
+                  value={gen.upscalerDetail ?? 1}
+                  onChange={(e) => onChange({ upscalerDetail: Number(e.target.value) })}
+                />
+              </label>
+              <label className={LABEL}>
+                关键帧间隔（帧）
+                <input
+                  className={NUM}
+                  type="number"
+                  step={1}
+                  min={1}
+                  value={gen.upscalerInterval ?? 15}
+                  onChange={(e) => onChange({ upscalerInterval: Number(e.target.value) })}
+                />
+              </label>
+            </div>
+            {postOn && (
+              <div className="mt-1 text-[9.5px] leading-relaxed text-white/28">
+                超分在同一条任务里接着跑，耗时与显存都会明显上升；SeedVR2 两档更吃显存，12G 卡建议先试 RelayVSR。
+              </div>
+            )}
+          </section>
 
           {/* 分镜：逐镜重抽 + 拆段导出 */}
           {gen.submode === 'shots' && (

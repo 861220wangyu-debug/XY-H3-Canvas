@@ -104,6 +104,17 @@ export interface TelaConfig {
   launchOnStart?: boolean
 }
 
+/** 提示词历史条目（节点设置卡「历史提示词」用） */
+export interface PromptHistoryEntry {
+  id: string
+  text: string
+  /** 毫秒时间戳 */
+  at: number
+  nodeId?: string
+  /** image / video，仅用于列表分组显示 */
+  kind?: string
+}
+
 export type TelaVideoSubmode = 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots'
 export type TelaImageSubmode = 'standard' | 'inpaint'
 export type SeedMode = 'random' | 'increment' | 'same'
@@ -137,6 +148,13 @@ export interface NodeGen {
   upscalerInterval?: number
   upscalerColorFix?: string
   upscalerTile?: number
+  /** 生成后像素超分：视频/图片节点勾上就把 upscaler* 一起发给后端（生成完直接出放大结果） */
+  postUpscale?: boolean
+  /** 音轨模式（仅视频）：generate=AI 生成 32kHz 立体声 / forced=继承参考视频原声 / custom_file=外部音轨 / none=静音 */
+  audioMode?: 'generate' | 'forced' | 'custom_file' | 'none'
+  /** 结构控制引导素材（已上传到 Tela 的绝对路径）：空 = 用节点连入的首张参考图 / 视频 */
+  controlnetMedia?: string
+  controlnetMediaName?: string
   /** 局部重绘遮罩微调（像素） */
   maskGrow?: number
   maskFeather?: number
@@ -153,7 +171,7 @@ export interface NodeGen {
   latentUpscalerDenoise?: number
   latentUpscalerScale?: number
   /** 结构控制：off | ref1（用第 1 张参考图）| video（用连入视频） */
-  controlnetMode?: 'off' | 'ref1' | 'video'
+  controlnetMode?: 'off' | 'ref1' | 'video' | 'custom'
   controlnetFile?: string
   controlnetStrength?: number
   controlnetStart?: number
@@ -193,6 +211,10 @@ export interface GenDefaults
       | 'upscalerInterval'
       | 'upscalerColorFix'
       | 'upscalerTile'
+      | 'postUpscale'
+      | 'audioMode'
+      | 'controlnetMedia'
+      | 'controlnetMediaName'
       | 'maskGrow'
       | 'maskFeather'
       | 'maskInvert'

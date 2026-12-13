@@ -1098,6 +1098,8 @@ export default function Workspace({
             ? stripPlaceholders(node.video?.prompt ?? '')
             : (node.text ?? '')
       if (!rawPrompt.trim()) return toast('请填写提示词', 'warn')
+      // 历史提示词：按项目留一份（上限 9999），面板右上角「历史提示词」可填回
+      void window.api.promptHistory.add(projectId, { text: rawPrompt, nodeId: node.id, kind }).catch(() => undefined)
       // 长视频：单窗约 8.7s、硬上限 22.1s。Tela 引擎自己不认 `||`（--prompt 原样进模型），
       // 真正决定分窗的是 --window-frames，所以这里只做提示，绝不改写用户提示词。
       let finalPrompt = rawPrompt.replace(/\s*\|\|\s*/g, ' ').trim()

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app, nativeImage } from 'electron'
-import type { Asset, AssetKind, Job, Project } from '@shared/types'
+import type { Asset, AssetKind, Job, Project, PromptHistoryEntry } from '@shared/types'
 
 const crypto = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
 
@@ -92,6 +92,38 @@ export class Repo {
 
   loadTimeline(id: string): unknown {
     return this.readJson<unknown>(path.join(this.projectDir(id), 'timeline.json'), null)
+  }
+
+  // ---------- 提示词历史 ----------
+  private historyFile(id: string): string {
+    return path.join(this.projectDir(id), 'prompt-history.json')
+  }
+
+  listPromptHistory(id: string): PromptHistoryEntry[] {
+    return this.readJson<PromptHistoryEntry[]>(this.historyFile(id), [])
+  }
+
+  /** 按项目留一份历史：同一段文本只保留最新一条，上限 9999 */
+  addPromptHistory(id: string, entry: { text: string; nodeId?: string; kind?: string }): PromptHistoryEntry[] {
+    const text = String(entry.text ?? '').trim()
+    if (!text) return this.listPromptHistory(id)
+    const list = this.listPromptHistory(id).filter((e) => e.text !== text)
+    list.unshift({ id: `h_${crypto()}`, text, at: Date.now(), nodeId: entry.nodeId, kind: entry.kind })
+    const trimmed = list.slice(0, 9999)
+    this.writeJson(this.historyFile(id), trimmed)
+    return trimmed
+  }
+
+  removePromptHistory(id: string, ids: string[]): PromptHistoryEntry[] {
+    const drop = new Set(ids)
+    const list = this.listPromptHistory(id).filter((e) => !drop.has(e.id))
+    this.writeJson(this.historyFile(id), list)
+    return list
+  }
+
+  clearPromptHistory(id: string): PromptHistoryEntry[] {
+    this.writeJson(this.historyFile(id), [])
+    return []
   }
 
   // ---------- 资产 ----------

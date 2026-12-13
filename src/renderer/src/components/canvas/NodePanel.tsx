@@ -28,6 +28,7 @@ import { collectRefs, llmMissingHint, llmReady, optimizeNodePrompt, stripThink, 
 import { clearRecipePatch } from '../../lib/recipe'
 import { H3_MODE_LABEL, resolveH3Mode } from '@shared/h3'
 import type { CanvasNodeData, NodeKind } from './CanvasNode'
+import type { PromptHistoryEntry } from '@shared/types'
 
 /** 运镜选择（视频节点主面板常驻）：左列 20 预设 + 右侧悬停视频预览，选中即生成时附加摄影提示词 */
 function MotionPill({ value, onPick }: { value?: string; onPick: (v: string | undefined) => void }): JSX.Element {
@@ -612,6 +613,43 @@ function GeneratePanel({
     onPatch({ vision: { ...(node.vision ?? {}), [key]: v } })
   }
 
+  /** 历史提示词（项目级，上限 9999）：点一次生成就落一条，可单删 / 批量删 / 一键填回 */
+  const [histOpen, setHistOpen] = useState(false)
+  const [hist, setHist] = useState<PromptHistoryEntry[]>([])
+  const [histSel, setHistSel] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    if (!histOpen || !projectId) return
+    let alive = true
+    void window.api.promptHistory.list(projectId).then((list) => {
+      if (alive) setHist(list)
+    })
+    return () => {
+      alive = false
+    }
+  }, [histOpen, projectId])
+  const histToggle = (id: string): void =>
+    setHistSel((s) => {
+      const next = new Set(s)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  const histDelete = async (): Promise<void> => {
+    if (!projectId || histSel.size === 0) return
+    setHist(await window.api.promptHistory.remove(projectId, [...histSel]))
+    setHistSel(new Set())
+  }
+  const histClear = async (): Promise<void> => {
+    if (!projectId) return
+    setHist(await window.api.promptHistory.clear(projectId))
+    setHistSel(new Set())
+    toast('历史提示词已清空', 'ok')
+  }
+  const applyHistory = (text: string): void => {
+    setPrompt(text, [])
+    setHistOpen(false)
+  }
+
 
   /** @ 引用候选（合并列表，用户口径）：① 上游连线节点内容/refs ② 本节点内容/refs ③ 项目素材库；已在上面的来源进「已引用」组 */
   const atCandidates = useMemo<MentionCandidate[]>(() => {
@@ -681,7 +719,14 @@ function GeneratePanel({
             onClick={() => onPatch({ showParams: !node.showParams })}
             title="参数"
           >
-            <Icon name="list" size={12} />
+            <Icon name="grid" size={12} />
+          </button>
+          <button
+            className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white"
+            onClick={() => setHistOpen(true)}
+            title="历史提示词"
+          >
+            <Icon name="clock" size={12} />
           </button>
           <button
             className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white"
@@ -913,6 +958,84 @@ function GeneratePanel({
               toast('遮罩已存好，点运行就只重画涂抹区域', 'ok')
             }}
           />,
+          document.body
+        )}
+
+      {histOpen &&
+        createPortal(
+          <div className="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-8" onClick={() => setHistOpen(false)}>
+            <div
+              className="flex h-[68vh] w-[620px] flex-col rounded-xl border border-white/10 bg-[#1b1b1b] p-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onWheel={(e) => e.stopPropagation()}
+            >
+              <div className="mb-2 flex items-center gap-2">
+                <Icon name="clock" size={13} className="shrink-0 text-[#13d5ff]" />
+                <span className="text-[12.5px] text-white/80">历史提示词</span>
+                <span className="text-[10.5px] text-white/30">{hist.length} / 9999</span>
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-white/45 hover:bg-white/8 hover:text-white"
+                    onClick={() => setHistSel(new Set(hist.map((h) => h.id)))}
+                  >
+                    全选
+                  </button>
+                  <button
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-white/45 hover:bg-white/8 hover:text-white disabled:opacity-35"
+                    disabled={histSel.size === 0}
+                    onClick={() => setHistSel(new Set())}
+                  >
+                    取消
+                  </button>
+                  <button
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-[#ff8a8a] hover:bg-[#ff8a8a]/12 disabled:opacity-35"
+                    disabled={histSel.size === 0}
+                    onClick={() => void histDelete()}
+                  >
+                    删除选中{histSel.size > 0 ? ` ${histSel.size}` : ''}
+                  </button>
+                  <button
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] text-white/35 hover:bg-white/8 hover:text-[#ff8a8a]"
+                    onClick={() => void histClear()}
+                  >
+                    清空
+                  </button>
+                  <button className="ml-1 text-white/40 hover:text-white" onClick={() => setHistOpen(false)} title="关闭">
+                    <Icon name="x" size={13} />
+                  </button>
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 space-y-1 overflow-auto pr-0.5">
+                {hist.map((h) => (
+                  <div key={h.id} className="flex items-start gap-2 rounded-lg bg-white/[0.035] px-2 py-1.5 hover:bg-white/[0.07]">
+                    <input
+                      type="checkbox"
+                      className="mt-1 shrink-0 accent-[#13d5ff]"
+                      checked={histSel.has(h.id)}
+                      onChange={() => histToggle(h.id)}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="line-clamp-3 whitespace-pre-wrap text-[11.5px] leading-[1.6] text-white/75">{h.text}</div>
+                      <div className="mt-0.5 text-[10px] text-white/28">
+                        {new Date(h.at).toLocaleString()} · {h.kind === 'video' ? '视频' : '图片'}
+                      </div>
+                    </div>
+                    <button
+                      className="shrink-0 rounded-md bg-white/8 px-1.5 py-0.5 text-[10.5px] text-white/70 hover:bg-[#13d5ff]/20 hover:text-white"
+                      onClick={() => applyHistory(h.text)}
+                      title="填回这个节点的提示词"
+                    >
+                      填入
+                    </button>
+                  </div>
+                ))}
+                {hist.length === 0 && (
+                  <div className="py-12 text-center text-[12px] text-white/30">还没有历史提示词：点一次生成就会自动记一条</div>
+                )}
+              </div>
+            </div>
+          </div>,
           document.body
         )}
     </div>

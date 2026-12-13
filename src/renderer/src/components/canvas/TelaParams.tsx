@@ -214,6 +214,22 @@ export function TelaParams({
             ))}
           </select>
         )}
+        {isVideo && (
+          <label className="flex items-center gap-1 text-[10.5px] text-white/40">
+            音轨
+            <select
+              className={SEL}
+              value={gen.audioMode ?? 'generate'}
+              title="AI 生成=引擎合成 32kHz 立体声；继承原声=用参考视频的音轨；外部音轨=用连入的音频素材；静音=不保留音轨"
+              onChange={(e) => set({ audioMode: e.target.value as NodeGen['audioMode'] })}
+            >
+              <option value="generate">AI 生成 32kHz 立体声</option>
+              <option value="forced">继承参考视频原声</option>
+              <option value="custom_file">上传外部音轨驱动</option>
+              <option value="none">静音输出</option>
+            </select>
+          </label>
+        )}
         <label className="flex items-center gap-1 text-[10.5px] text-white/40">
           采样
           <select

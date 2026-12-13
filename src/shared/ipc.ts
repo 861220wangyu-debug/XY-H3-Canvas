@@ -92,6 +92,12 @@ export const IPC = {
   assetDelete: 'asset:delete',
   jobList: 'job:list',
 
+  // 提示词历史（每个项目一份，上限 9999 条）
+  promptHistoryList: 'promptHistory:list',
+  promptHistoryAdd: 'promptHistory:add',
+  promptHistoryRemove: 'promptHistory:remove',
+  promptHistoryClear: 'promptHistory:clear',
+
   // 系统
   shellOpen: 'shell:open',
   shellShowItem: 'shell:showItem',

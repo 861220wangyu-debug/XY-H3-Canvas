@@ -12,6 +12,7 @@ import type {
   LlmCompleteArgs,
   LlmResult,
   Project,
+  PromptHistoryEntry,
   Provider
 } from '@shared/types'
 import type { TelaQueueSnapshot, TelaRecipe, TelaTask, TelaUploadResponse } from '@shared/tela'
@@ -170,6 +171,14 @@ const api = {
   },
   job: {
     list: (projectId?: string): Promise<Job[]> => ipcRenderer.invoke(IPC.jobList, projectId)
+  },
+  promptHistory: {
+    list: (projectId: string): Promise<PromptHistoryEntry[]> => ipcRenderer.invoke(IPC.promptHistoryList, projectId),
+    add: (projectId: string, entry: { text: string; nodeId?: string; kind?: string }): Promise<PromptHistoryEntry[]> =>
+      ipcRenderer.invoke(IPC.promptHistoryAdd, projectId, entry),
+    remove: (projectId: string, ids: string[]): Promise<PromptHistoryEntry[]> =>
+      ipcRenderer.invoke(IPC.promptHistoryRemove, projectId, ids),
+    clear: (projectId: string): Promise<PromptHistoryEntry[]> => ipcRenderer.invoke(IPC.promptHistoryClear, projectId)
   },
   system: {
     open: (target: string): Promise<boolean> => ipcRenderer.invoke(IPC.shellOpen, target),
