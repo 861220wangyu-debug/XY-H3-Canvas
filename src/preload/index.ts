@@ -76,7 +76,7 @@ const api = {
     generate: (args: TelaGenerateArgs): Promise<Job> => ipcRenderer.invoke(IPC.telaGenerate, args),
     cancel: (jobId: string): Promise<{ ok: boolean; reason?: string }> => ipcRenderer.invoke(IPC.telaCancel, jobId),
     upload: (filePath: string): Promise<TelaUploadResponse> => ipcRenderer.invoke(IPC.telaUpload, filePath),
-    saveSettings: (body: { models_dir?: string; gpu_device?: number; vram_budget_mode?: string }): Promise<BackendStatus> =>
+    saveSettings: (body: import('@shared/tela').TelaSettingsBody): Promise<BackendStatus> =>
       ipcRenderer.invoke(IPC.telaSettings, body),
     launch: (): Promise<{ ok: boolean; message: string; root?: string; lifecycle?: { root: string | null; running: boolean } }> =>
       ipcRenderer.invoke(IPC.telaLaunch),

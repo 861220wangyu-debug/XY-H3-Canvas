@@ -15,6 +15,20 @@ const ENDPOINTS: Array<[string, string]> = [
   ['POST /api/upload', '参考素材落盘，返回绝对路径']
 ]
 
+const SELC = 'h-8 w-full rounded-lg border border-white/8 bg-[#16161b] px-2 text-[12px] text-white/85 outline-none'
+
+interface PerfDraft {
+  gpu: number
+  policy: string
+  budget: string
+  vramGb: number
+  ramMode: string
+  ramGb: number
+  spill: string
+  textQuant: string
+  gpuLimit: number
+}
+
 /** 设置页 · Tela 后端：连接、队列、配方。 */
 export function TelaTab(): JSX.Element {
   const config = useApp((s) => s.config)
@@ -29,6 +43,28 @@ export function TelaTab(): JSX.Element {
   const [modelsDir, setModelsDir] = useState('')
   const [lifecycle, setLifecycle] = useState<{ root: string | null; running: boolean } | null>(null)
   const [launching, setLaunching] = useState(false)
+  /** 引擎性能草稿：来自 /api/status config，改动后一次性 POST /api/settings */
+  const [perf, setPerf] = useState<PerfDraft | null>(null)
+  const [perfBusy, setPerfBusy] = useState(false)
+
+  const cfgRaw = tela?.config ?? {}
+  const cfgKey = JSON.stringify(cfgRaw)
+  useEffect(() => {
+    const c = cfgRaw as Record<string, unknown>
+    if (!Object.keys(c).length) return
+    setPerf({
+      gpu: Number(c['gpu_device'] ?? 0),
+      policy: String(c['vram_policy'] ?? 'auto'),
+      budget: String(c['vram_budget_mode'] ?? 'recommended'),
+      vramGb: Number(c['vram_budget_custom_gb'] ?? 0),
+      ramMode: String(c['ram_budget_mode'] ?? 'auto'),
+      ramGb: Number(c['ram_budget_custom_gb'] ?? 0),
+      spill: String(c['spill_dir'] ?? ''),
+      textQuant: String(c['text_quant'] ?? 'auto'),
+      gpuLimit: Number(c['gpu_limit'] ?? 0)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfgKey])
 
   useEffect(() => setUrl(config?.tela.baseUrl ?? ''), [config?.tela.baseUrl])
   useEffect(() => {
@@ -72,6 +108,21 @@ export function TelaTab(): JSX.Element {
   const t = config!.tela
   const set = (patch: Partial<typeof t>): void => void patchConfig({ tela: { ...t, ...patch } })
 
+  // 性能卡片用到的实测值：显卡清单、显存预设、doctor 内存
+  const gpus = tela?.env?.gpus ?? []
+  const presets = tela?.env?.vram_presets
+  const doctor = tela?.env?.doctor
+  const ramTotal = Number(doctor?.ram_total_gb ?? 0)
+  const ramAvail = Number(doctor?.ram_avail_gb ?? 0)
+  const ramMax = ramTotal > 0 ? Math.max(128, Math.round(ramTotal * 2)) : 1024
+  const gbText = (v?: number): string => (v ? `（${v}GB）` : '')
+  const gpuHint = doctor?.gpu_cc ? `算力 CC ${doctor.gpu_cc}` : undefined
+  const vramHint = presets?.vram_total_gb
+    ? `总 ${presets.vram_total_gb}GB · 安全线 ${presets.safe_vram_gb ?? '?'}GB`
+    : undefined
+  const rangeHint = `范围 ${presets?.min_custom_gb ?? '?'} ~ ${presets?.max_custom_gb ?? '?'} GB`
+  const ramHint = ramTotal ? `本机 ${ramTotal}GB · 可用 ${ramAvail}GB` : undefined
+
   const pickModelsDir = async (): Promise<void> => {
     const dir = await window.api.system.pickDirectory()
     if (!dir) return
@@ -92,8 +143,57 @@ export function TelaTab(): JSX.Element {
     }
   }
 
+  /**
+   * 引擎性能与显存调度：字段和后端 SettingsReq 一一对应。
+   * custom 档位提交前先按 doctor 实测范围在本地拦一遍，避免后端 400 把整次保存打回。
+   */
+  const savePerf = async (): Promise<void> => {
+    if (!perf) return
+    const p = tela?.env?.vram_presets
+    if (perf.budget === 'custom') {
+      const min = Number(p?.min_custom_gb ?? 0)
+      const max = Number(p?.max_custom_gb ?? 0)
+      if (!perf.vramGb) {
+        toast('手动显存预算要填具体 GB 数', 'warn')
+        return
+      }
+      if ((min > 0 && perf.vramGb < min) || (max > 0 && perf.vramGb > max)) {
+        toast(`手动显存预算要在 ${min || '?'} ~ ${max || '?'} GB 之间`, 'warn')
+        return
+      }
+    }
+    if (perf.ramMode === 'custom') {
+      const tot = Number(tela?.env?.doctor?.ram_total_gb ?? 0)
+      const max = tot > 0 ? Math.max(128, Math.round(tot * 2)) : 1024
+      if (perf.ramGb < 4 || perf.ramGb > max) {
+        toast(`手动系统内存上限要在 4 ~ ${max} GB 之间`, 'warn')
+        return
+      }
+    }
+    setPerfBusy(true)
+    try {
+      const s = await window.api.tela.saveSettings({
+        gpu_device: perf.gpu,
+        vram_policy: perf.policy as 'auto' | 'quality' | 'speed' | 'low_vram',
+        vram_budget_mode: perf.budget as 'recommended' | 'low' | 'high' | 'custom',
+        vram_budget_custom_gb: perf.vramGb,
+        ram_budget_mode: perf.ramMode as 'auto' | 'custom',
+        ram_budget_custom_gb: perf.ramGb,
+        spill_dir: perf.spill.trim(),
+        text_quant: perf.textQuant as 'auto' | 'w4a8' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8',
+        gpu_limit: perf.gpuLimit
+      })
+      setTelaStatus(s)
+      toast('引擎性能设置已写入 Tela', 'ok')
+      await probe()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setPerfBusy(false)
+    }
+  }
+
   const launchTela = async (): Promise<void> => {
-    setLaunching(true)
     try {
       const r = await window.api.tela.launch()
       toast(r.message, r.ok ? 'ok' : 'error')
@@ -217,6 +317,146 @@ export function TelaTab(): JSX.Element {
         <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
           目录里需要有 diffusion_models / text_encoders / vae / loras 子目录；Tela 会在缺目录时自动补建。模型文件仍按 Tela 的模型管家规则加载，本应用不复制模型。
         </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="text-[12.5px] font-medium">引擎性能 · 显存与内存调度</div>
+          <span className="text-[10.5px] text-white/35">写入 Tela 全局配置，下一次生成生效</span>
+        </div>
+        {!perf ? (
+          <div className="rounded-lg border border-dashed border-white/8 px-3 py-6 text-center text-[11.5px] text-white/30">
+            连上 Tela 服务后才能读到当前配置
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-3 gap-3">
+              <Field label="运行显卡" hint={gpuHint}>
+                <select
+                  className={SELC}
+                  value={perf.gpu}
+                  onChange={(e) => setPerf({ ...perf, gpu: Number(e.target.value) })}
+                >
+                  {(gpus.length ? gpus : [{ index: 0, name: '显卡 0' }]).map((g) => (
+                    <option key={g.index} value={g.index}>
+                      {`${g.name}${g.vram_total_gb ? ` · ${g.vram_total_gb}G` : ''}`}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="默认显存调度策略" hint="画质优先：24G+ 启用 FP16 VAE 与 Dense；极速优先：开 Spark 稀疏加速">
+                <select className={SELC} value={perf.policy} onChange={(e) => setPerf({ ...perf, policy: e.target.value })}>
+                  <option value="auto">auto 自动按显卡容积（推荐）</option>
+                  <option value="speed">speed 极速优先（Spark 加速）</option>
+                  <option value="quality">quality 画质优先（FP16 VAE）</option>
+                  <option value="low_vram">low_vram 低显存极限保护</option>
+                </select>
+              </Field>
+              <Field label="GPU 算力温控上限">
+                <select
+                  className={SELC}
+                  value={perf.gpuLimit}
+                  onChange={(e) => setPerf({ ...perf, gpuLimit: Number(e.target.value) })}
+                >
+                  <option value={0}>0 关闭（100% 满速）</option>
+                  <option value={90}>90% 轻微降噪省电</option>
+                  <option value={80}>80% 安静低发热</option>
+                  <option value={70}>70% 长跑护卡</option>
+                  <option value={60}>60% 夜间低功耗</option>
+                </select>
+              </Field>
+            </div>
+
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <Field label="显存流式安全线" hint={vramHint}>
+                <select className={SELC} value={perf.budget} onChange={(e) => setPerf({ ...perf, budget: e.target.value })}>
+                  <option value="low">{`low 最低保守·后台多开最稳${gbText(presets?.low_gb)}`}</option>
+                  <option value="recommended">{`recommended 推荐安全·默认防撞共享${gbText(presets?.recommended_gb)}`}</option>
+                  <option value="high">{`high 最高激进·清后台冲极速${gbText(presets?.high_gb)}`}</option>
+                  <option value="custom">custom 手动自定义·精准微调上限</option>
+                </select>
+              </Field>
+              <Field label="手动预算（GB）" hint={perf.budget === 'custom' ? rangeHint : 'custom 档位才生效'}>
+                <Input
+                  type="number"
+                  step={0.5}
+                  value={perf.vramGb}
+                  disabled={perf.budget !== 'custom'}
+                  onChange={(e) => setPerf({ ...perf, vramGb: Number(e.target.value) })}
+                  className="mono"
+                />
+              </Field>
+              <Field label="系统内存上限" hint={ramHint}>
+                <select className={SELC} value={perf.ramMode} onChange={(e) => setPerf({ ...perf, ramMode: e.target.value })}>
+                  <option value="auto">auto 自动自适应系统内存</option>
+                  <option value="custom">custom 手动限制系统内存</option>
+                </select>
+              </Field>
+            </div>
+
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <Field label="手动内存上限（GB）" hint={perf.ramMode === 'custom' ? `4 ~ ${ramMax} GB` : 'custom 档位才生效'}>
+                <Input
+                  type="number"
+                  step={1}
+                  value={perf.ramGb}
+                  disabled={perf.ramMode !== 'custom'}
+                  onChange={(e) => setPerf({ ...perf, ramGb: Number(e.target.value) })}
+                  className="mono"
+                />
+              </Field>
+              <div className="col-span-2 flex items-end gap-2">
+                <Field
+                  label="NVMe 溢出目录"
+                  hint="显存/内存不够时的流式落盘位置，留空用系统临时目录"
+                  className="flex-1"
+                >
+                  <Input
+                    value={perf.spill}
+                    onChange={(e) => setPerf({ ...perf, spill: e.target.value })}
+                    placeholder="留空 = 系统临时目录"
+                    className="mono !text-[11px]"
+                  />
+                </Field>
+                <Button
+                  icon="folder"
+                  onClick={() =>
+                    void window.api.system.pickDirectory().then((dir) => {
+                      if (dir) setPerf({ ...perf, spill: dir })
+                    })
+                  }
+                >
+                  选择目录
+                </Button>
+              </div>
+            </div>
+
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <Field label="Qwen3-VL 文本编码精度" hint="省显存优先 int4；50 系可用 nvfp4" className="col-span-2">
+                <select
+                  className={SELC}
+                  value={perf.textQuant}
+                  onChange={(e) => setPerf({ ...perf, textQuant: e.target.value })}
+                >
+                  <option value="auto">auto (自动识别 NVFP4/W4A8/INT8)</option>
+                  <option value="w4a8">w4a8 (14.7G INT4 原生编码器 · 通用)</option>
+                  <option value="int4">int4 (27G INT8 加载压缩 · 省内存)</option>
+                  <option value="nvfp4a8">nvfp4a8 (RTX 50系 极速编码)</option>
+                  <option value="nvfp4">nvfp4 (50系 / 30·40系需 v0.5.11+)</option>
+                  <option value="int8">int8 (全精度 ConvRot)</option>
+                </select>
+              </Field>
+              <div className="flex items-end">
+                <Button variant="primary" loading={perfBusy} onClick={() => void savePerf()}>
+                  保存引擎设置
+                </Button>
+              </div>
+            </div>
+            <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
+              显存/内存档位由 Tela 的 doctor 实测值算出；改了显卡或安全线后，正在跑的任务不会中断，下一单才用新预算。
+            </div>
+          </>
+        )}
       </div>
 
       <div className="card p-4">

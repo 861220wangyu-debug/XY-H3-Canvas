@@ -224,6 +224,34 @@ export interface TelaCaps {
   [k: string]: unknown
 }
 
+/** 显存流式安全线预设（/api/status env.vram_presets，由 doctor 实测总/空闲显存算出） */
+export interface TelaVramPresets {
+  vram_total_gb?: number
+  safe_vram_gb?: number
+  low_gb?: number
+  low_flag?: string
+  recommended_gb?: number
+  recommended_flag?: string
+  high_gb?: number
+  high_flag?: string
+  min_custom_gb?: number
+  max_custom_gb?: number
+}
+
+/** POST /api/settings 可写字段（与后端 SettingsReq 对齐，只传需要改的项） */
+export interface TelaSettingsBody {
+  models_dir?: string
+  gpu_device?: number
+  vram_policy?: 'auto' | 'quality' | 'speed' | 'low_vram'
+  vram_budget_mode?: 'recommended' | 'low' | 'high' | 'custom'
+  vram_budget_custom_gb?: number
+  ram_budget_mode?: 'auto' | 'custom'
+  ram_budget_custom_gb?: number
+  spill_dir?: string
+  text_quant?: 'auto' | 'w4a8' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8'
+  gpu_limit?: number
+}
+
 export interface TelaStatusResponse {
   version: string
   config?: Record<string, unknown>
@@ -235,7 +263,15 @@ export interface TelaStatusResponse {
     ffmpeg_path?: string
     gpus?: Array<{ index: number; name: string; vram_total_gb?: number }>
     active_gpu_device?: number
-    doctor?: { tela_caps?: TelaCaps } & Record<string, unknown>
+    vram_presets?: TelaVramPresets
+    doctor?: {
+      tela_caps?: TelaCaps
+      ram_total_gb?: number
+      ram_avail_gb?: number
+      vram_total_gb?: number
+      vram_free_gb?: number
+      gpu_cc?: number
+    } & Record<string, unknown>
   }
   models?: unknown
   queue?: TelaQueueSnapshot

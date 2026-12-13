@@ -17,6 +17,7 @@ import {
 } from 'electron'
 import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs } from '@shared/ipc'
 import type { Asset, AppConfig, ChatRequest, GenerationImageRequest, LlmCompleteArgs, Provider } from '@shared/types'
+import type { TelaSettingsBody } from '@shared/tela'
 import { Store } from './store'
 import { Repo } from './repo'
 import { ComfyClient } from './comfy/client'
@@ -351,7 +352,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaGenerate, async (_e, args: TelaGenerateArgs) => telaService.submit(args))
   ipcMain.handle(IPC.telaCancel, async (_e, jobId: string) => telaService.cancel(jobId))
   ipcMain.handle(IPC.telaUpload, async (_e, filePath: string) => telaClient.upload(filePath))
-  ipcMain.handle(IPC.telaSettings, async (_e, body: { models_dir?: string; gpu_device?: number; vram_budget_mode?: string }) => {
+  ipcMain.handle(IPC.telaSettings, async (_e, body: TelaSettingsBody) => {
     await telaClient.saveSettings(body)
     if (typeof body.models_dir === 'string') store.patch({ tela: { ...store.all().tela, modelsDir: body.models_dir } })
     return telaService.status()

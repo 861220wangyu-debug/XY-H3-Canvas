@@ -183,6 +183,10 @@ export interface BackendStatus {
   error?: string
   /** Tela 当前生效的模型目录（来自 /api/status config.models_dir） */
   modelsDir?: string
+  /** Tela 原始配置（/api/status config）：显存策略 / 预算档位 / 文本精度 / 温控等，设置页直接回显 */
+  config?: Record<string, unknown>
+  /** Tela 环境信息（/api/status env）：显卡清单、显存预设、doctor 实测内存 */
+  env?: import('./tela').TelaStatusResponse['env']
   /** 引擎真实能力位（env.doctor.tela_caps）；version 是 Studio 版本，别混用 */
   caps?: import('./tela').TelaCaps
   queue?: { pending: number; active: string }

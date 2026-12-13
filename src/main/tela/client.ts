@@ -11,6 +11,7 @@ import type {
   TelaRecipe,
   TelaRecipesResponse,
   TelaScan,
+  TelaSettingsBody,
   TelaStatusResponse,
   TelaSwapRequest,
   TelaTask,
@@ -165,12 +166,8 @@ export class TelaClient {
     return requestJson<TelaQueueSnapshot>(this.u('/api/queue'), { timeoutMs: 10_000 })
   }
 
-  /** 写 Tela 配置（模型目录 / GPU / 显存策略）；空 models_dir 表示保持 Tela 现有配置 */
-  saveSettings(body: {
-    models_dir?: string
-    gpu_device?: number
-    vram_budget_mode?: string
-  }): Promise<Record<string, unknown>> {
+  /** 写 Tela 配置（模型目录 / GPU / 显存与内存预算 / 文本编码 / 温控）；空 models_dir 表示保持 Tela 现有配置 */
+  saveSettings(body: TelaSettingsBody): Promise<Record<string, unknown>> {
     return requestJson<Record<string, unknown>>(this.u('/api/settings'), {
       method: 'POST',
       headers: JSON_HEADER,

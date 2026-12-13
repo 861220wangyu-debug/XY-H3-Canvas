@@ -85,9 +85,16 @@ export function TelaExpert({
 
       {open && (
         <div className="mt-1.5 grid grid-cols-4 gap-1.5">
-          <label className={label}>
+          {/* 模型文件名普遍 30+ 字符，原生下拉展开面板宽度 = 控件宽度，
+              挤在 1/4 格里必然截断，所以长名字段单独占整行 */}
+          <label className={label + ' col-span-4'}>
             主模型
-            <select className={SEL} value={str('checkpoint')} onChange={(e) => set('checkpoint', e.target.value)}>
+            <select
+              className={SEL}
+              value={str('checkpoint')}
+              title={str('checkpoint') || 'auto'}
+              onChange={(e) => set('checkpoint', e.target.value)}
+            >
               <option value="">auto</option>
               {(scan?.available_dit ?? []).map((v, i) => (
                 <option key={i} value={v}>
@@ -96,9 +103,14 @@ export function TelaExpert({
               ))}
             </select>
           </label>
-          <label className={label}>
+          <label className={label + ' col-span-3'}>
             LoRA
-            <select className={SEL} value={gen.lora ?? ''} onChange={(e) => onChange({ lora: e.target.value })}>
+            <select
+              className={SEL}
+              value={gen.lora ?? ''}
+              title={gen.lora || '不套 LoRA'}
+              onChange={(e) => onChange({ lora: e.target.value })}
+            >
               <option value="">不套 LoRA</option>
               {/* 配方下发的是别名（auto_pika / auto_lightx2v …），不在文件列表里，
                   不补这一项下拉就会显示成「不套 LoRA」，看着像配方没生效 */}
@@ -122,9 +134,14 @@ export function TelaExpert({
               onChange={(e) => onChange({ loraStrength: Number(e.target.value) })}
             />
           </label>
-          <label className={label}>
+          <label className={label + ' col-span-4'}>
             文本编码器
-            <select className={SEL} value={str('text_encoder')} onChange={(e) => set('text_encoder', e.target.value)}>
+            <select
+              className={SEL}
+              value={str('text_encoder')}
+              title={str('text_encoder') || 'auto'}
+              onChange={(e) => set('text_encoder', e.target.value)}
+            >
               <option value="">auto</option>
               {(scan?.available_text_encoders ?? []).map((v, i) => (
                 <option key={i} value={v}>
@@ -158,9 +175,14 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
-              <label className={label}>
+              <label className={label + ' col-span-2'}>
                 第二个 LoRA
-                <select className={SEL} value={str('lora2')} onChange={(e) => set('lora2', e.target.value)}>
+                <select
+                  className={SEL}
+                  value={str('lora2')}
+                  title={str('lora2') || '无'}
+                  onChange={(e) => set('lora2', e.target.value)}
+                >
                   <option value="">无</option>
                   {(scan?.available_loras ?? []).map((v, i) => (
                     <option key={i} value={v}>
@@ -324,6 +346,65 @@ export function TelaExpert({
             </>
           ) : (
             <>
+              <label className={label + ' col-span-3'}>
+                副 LoRA
+                <select
+                  className={SEL}
+                  value={str('lora2')}
+                  title={str('lora2') || '不使用副 LoRA'}
+                  onChange={(e) => set('lora2', e.target.value)}
+                >
+                  <option value="">不使用副 LoRA</option>
+                  {str('lora2') && !(scan?.available_loras ?? []).includes(str('lora2')) ? (
+                    <option value={str('lora2')}>{str('lora2')}（配方）</option>
+                  ) : null}
+                  {(scan?.available_loras ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label}>
+                副 LoRA 强度
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={num('lora2_strength') || '1'}
+                  onChange={(e) => set('lora2_strength', Number(e.target.value))}
+                />
+              </label>
+              <label className={label + ' col-span-4'} title="pi-H3 DWD 适配器：低比特分支的蒸馏权重，选了就走 DWD 推理链路">
+                DWD 适配器
+                <select
+                  className={SEL}
+                  value={str('dwd_adapter')}
+                  title={str('dwd_adapter') || '不使用 DWD'}
+                  onChange={(e) => set('dwd_adapter', e.target.value)}
+                >
+                  <option value="">不使用 DWD</option>
+                  {str('dwd_adapter') && !(scan?.available_dwd_adapters ?? []).includes(str('dwd_adapter')) ? (
+                    <option value={str('dwd_adapter')}>{str('dwd_adapter')}（配方）</option>
+                  ) : null}
+                  {(scan?.available_dwd_adapters ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className={label}>
+                LoRA 挂载模式
+                <select className={SEL} value={str('lora_mode') || 'auto'} onChange={(e) => set('lora_mode', e.target.value)}>
+                  {LORA_MODE.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <label className={label}>
                 DiT 量化
                 <select className={SEL} value={str('dit_quant') || 'auto'} onChange={(e) => set('dit_quant', e.target.value)}>
@@ -337,21 +418,18 @@ export function TelaExpert({
               <label className={label}>
                 VAE 编码
                 <select className={SEL} value={str('vae_enc_quant') || 'auto'} onChange={(e) => set('vae_enc_quant', e.target.value)}>
-                  {['auto', 'fp16', 'bf16', 'int8'].map((v) => (
-                    <option key={String(v)} value={v}>
-                      {v}
-                    </option>
-                  ))}
+                  <option value="auto">auto（默认 int8）</option>
+                  <option value="int8">int8</option>
+                  <option value="fp16">fp16</option>
                 </select>
               </label>
               <label className={label}>
                 VAE 解码
                 <select className={SEL} value={str('vae_dec_quant') || 'auto'} onChange={(e) => set('vae_dec_quant', e.target.value)}>
-                  {['auto', 'fp16', 'bf16', 'int8'].map((v) => (
-                    <option key={String(v)} value={v}>
-                      {v}
-                    </option>
-                  ))}
+                  <option value="auto">auto（默认 int8）</option>
+                  <option value="int8">int8（默认无缝羽化）</option>
+                  <option value="int8:bf16">int8:bf16（BF16 高画质）</option>
+                  <option value="int4">int4（仅 30 系省显存）</option>
                 </select>
               </label>
               <label className={label}>

@@ -97,6 +97,8 @@ export class TelaService {
         version: s.version,
         detail: detail || 'Tela 服务在线',
         modelsDir: typeof s.config?.['models_dir'] === 'string' ? (s.config['models_dir'] as string) : undefined,
+        config: s.config,
+        env: s.env,
         caps: s.env?.doctor?.tela_caps,
         queue: {
           pending: s.queue?.pending_count ?? 0,

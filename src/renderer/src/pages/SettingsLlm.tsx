@@ -112,11 +112,14 @@ export function LlmTab(): JSX.Element {
               <select
                 value={draft.model}
                 onChange={(e) => set({ model: e.target.value })}
+                title={draft.model || '选择模型'}
                 className="mono h-8 w-full rounded-md bg-white/[0.06] px-2 text-[12px] text-white/85 outline-none"
               >
                 <option value="">选择模型</option>
+                {/* 展开面板沿用 styles.css 的白底深字规则；不要再给 option 加深色背景，
+                    否则深字压深底，拉取模型后整个列表看不清 */}
                 {models.map((m) => (
-                  <option key={m} value={m} className="bg-[#1f1f1f]">
+                  <option key={m} value={m}>
                     {m}
                   </option>
                 ))}
