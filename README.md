@@ -14,7 +14,9 @@
 
 ## 下载即用
 
-不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下 **H3-Canvas-v1.0.0-windows-x64.zip**，解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.1.0），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+
+每个版本都在 Release 页留了更新日志，想回退旧版直接下历史版本即可。
 
 - 包里已带本地引擎、CUDA 运行库、ffmpeg 和 Python 运行环境，换电脑整个文件夹拷走即可
 - 模型权重不打包：打开后到 **设置 → 模型管家** 里挑要用的模型下载，或把自己的模型文件放进 `tela\models`
