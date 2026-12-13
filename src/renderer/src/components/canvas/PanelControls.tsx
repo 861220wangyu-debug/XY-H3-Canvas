@@ -101,19 +101,20 @@ export function PillSelect({
     <div className="relative min-w-0 flex-1">
       <button
         onClick={() => setOpen(true)}
-        className={`flex h-12 w-full items-center gap-2 rounded-[24px] px-2 text-[14px] transition-colors ${
-          value ? 'bg-white/[0.12] text-white' : 'bg-white/[0.05] text-white/85 hover:bg-white/[0.09]'
+        title={value || label}
+        className={`flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-[11.5px] transition-colors ${
+          value ? 'bg-white/[0.12] text-white' : 'bg-white/[0.04] text-white/65 hover:bg-white/[0.08] hover:text-white/90'
         }`}
       >
         {current ? (
-          <EffectThumb item={current} size="sm" className="h-8 w-8 shrink-0" />
+          <EffectThumb item={current} size="sm" className="h-5 w-5 shrink-0 rounded-[4px]" />
         ) : (
-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] text-white/60">
-            <Icon name={icon} size={14} />
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-white/[0.06] text-white/45">
+            <Icon name={icon} size={11} />
           </span>
         )}
         <span className="truncate">{value || label}</span>
-        <Icon name="chevron" size={11} className="ml-auto shrink-0 rotate-90 text-white/35" />
+        <Icon name="chevron" size={9} className="ml-auto shrink-0 rotate-90 text-white/25" />
       </button>
       {/*
         点击胶囊不再弹小下拉，改为 LibTV 风格页那种聚光灯轮播：

@@ -39,15 +39,16 @@ function MotionPill({ value, onPick }: { value?: string; onPick: (v: string | un
     <div className="relative min-w-0 flex-1">
       <button
         onClick={() => setOpen((v) => !v)}
-        className={`flex h-12 w-full items-center gap-2 rounded-[24px] px-2 text-[14px] transition-colors ${
-          value ? 'bg-white/[0.12] text-white' : 'bg-white/[0.05] text-white/85 hover:bg-white/[0.09]'
+        title={current ? current.name : '运镜'}
+        className={`flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-[11.5px] transition-colors ${
+          value ? 'bg-white/[0.12] text-white' : 'bg-white/[0.04] text-white/65 hover:bg-white/[0.08] hover:text-white/90'
         }`}
       >
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.08] text-white/60">
-          <Icon name="film" size={14} />
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] bg-white/[0.06] text-white/45">
+          <Icon name="film" size={11} />
         </span>
         <span className="truncate">{current ? current.name : '运镜'}</span>
-        <Icon name="chevron" size={11} className="ml-auto shrink-0 rotate-90 text-white/35" />
+        <Icon name="chevron" size={9} className="ml-auto shrink-0 rotate-90 text-white/25" />
       </button>
       <Popover open={open} onClose={() => setOpen(false)} width={360}>
         <div className="flex gap-2">
@@ -565,6 +566,36 @@ function GeneratePanel({
   const [promptOverlay, setPromptOverlay] = useState(false)
   /** 局部重绘遮罩编辑器 */
   const [maskOpen, setMaskOpen] = useState(false)
+  /** 画面辅助（风格/构图/光影…）折叠：记住上次选择，默认展开 */
+  const [visionOpen, setVisionOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('h3.visionStrip') !== '0'
+    } catch {
+      return true
+    }
+  })
+  const toggleVision = (): void => {
+    const next = !visionOpen
+    setVisionOpen(next)
+    try {
+      localStorage.setItem('h3.visionStrip', next ? '1' : '0')
+    } catch {
+      /* 本地存储被禁用时忽略 */
+    }
+  }
+  /** 折起来时这一行显示已经选了什么，不用展开也能一眼看到 */
+  const visionPicks = [
+    node.vision?.style,
+    node.vision?.color,
+    node.vision?.composition,
+    node.vision?.rhythm,
+    node.vision?.camera,
+    node.vision?.fx,
+    node.vision?.shotSize,
+    node.vision?.cameraAngle,
+    node.vision?.lighting,
+    node.kind === 'video' ? node.video?.motion : undefined
+  ].filter((v): v is string => !!v)
   /** 上游素材拖拽排序：正在拖的那一格下标 */
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const projectId = useApp((s) => s.currentProjectId)
@@ -662,25 +693,49 @@ function GeneratePanel({
         </div>
       </div>
 
-      {/* 素材条（LibTV 图1）：风格 / 配色 / 构图 / 节奏 / 相机 / 特效 / 运镜 */}
-      <div className="grid grid-cols-3 gap-2">
-        <PillSelect icon="image" label="风格" options={GROUP_STYLE} value={node.vision?.style} onPick={(v) => setVision('style', v)} />
-        <PillSelect icon="sparkle" label="配色" options={GROUP_COLOR} value={node.vision?.color} onPick={(v) => setVision('color', v)} />
-        <PillSelect icon="grid" label="构图" options={GROUP_COMP} value={node.vision?.composition} onPick={(v) => setVision('composition', v)} />
-        {isVideo && <PillSelect icon="film" label="节奏" options={GROUP_RHYTHM} value={node.vision?.rhythm} onPick={(v) => setVision('rhythm', v)} />}
-        {isVideo && <PillSelect icon="eye" label="相机" options={CAMERA_ITEMS} value={node.vision?.camera} onPick={(v) => setVision('camera', v)} />}
-        <PillSelect icon="wand" label="特效" options={GROUP_FX} value={node.vision?.fx} onPick={(v) => setVision('fx', v)} />
-        {/* LibTV 对齐全的三组：景别 / 角度 / 光影 */}
-        <PillSelect icon="maximize" label="景别" options={SHOT_SIZE_ITEMS} value={node.vision?.shotSize} onPick={(v) => setVision('shotSize', v)} />
-        <PillSelect icon="eye" label="角度" options={CAMERA_ANGLE_ITEMS} value={node.vision?.cameraAngle} onPick={(v) => setVision('cameraAngle', v)} />
-        <PillSelect icon="sparkle" label="光影" options={LIGHTING_ITEMS} value={node.vision?.lighting} onPick={(v) => setVision('lighting', v)} />
-        {isVideo && (
-          <MotionPill
-            value={node.video?.motion}
-            onPick={(v) => onPatch({ video: { ...node.video!, motion: v } })}
-          />
-        )}
+      {/* 素材条（LibTV 图1）：风格 / 配色 / 构图 / 节奏 / 相机 / 特效 / 运镜
+          默认紧凑排布，可整块折叠成一行，折起后只显示已选项，省出下半屏 */}
+      <div className="flex items-center gap-1">
+        <button
+          onClick={toggleVision}
+          title={visionOpen ? '收起画面辅助' : '展开画面辅助'}
+          className="flex h-6 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-[11px] text-white/40 transition-colors hover:bg-white/[0.05] hover:text-white/75"
+        >
+          <Icon name="wand" size={11} className="shrink-0 opacity-70" />
+          <span className="shrink-0 text-white/55">画面辅助</span>
+          {visionOpen ? (
+            <span className="truncate text-white/25">{isVideo ? '风格 · 构图 · 光影 · 运镜' : '风格 · 构图 · 光影'}</span>
+          ) : visionPicks.length > 0 ? (
+            <span className="truncate text-white/35">
+              {visionPicks.slice(0, 3).join(' · ')}
+              {visionPicks.length > 3 ? ` +${visionPicks.length - 3}` : ''}
+            </span>
+          ) : (
+            <span className="truncate text-white/20">未选</span>
+          )}
+          <Icon name="chevron" size={10} className={`ml-auto shrink-0 text-white/25 ${visionOpen ? '-rotate-90' : 'rotate-90'}`} />
+        </button>
       </div>
+      {visionOpen && (
+        <div className="grid grid-cols-3 gap-1.5">
+          <PillSelect icon="image" label="风格" options={GROUP_STYLE} value={node.vision?.style} onPick={(v) => setVision('style', v)} />
+          <PillSelect icon="sparkle" label="配色" options={GROUP_COLOR} value={node.vision?.color} onPick={(v) => setVision('color', v)} />
+          <PillSelect icon="grid" label="构图" options={GROUP_COMP} value={node.vision?.composition} onPick={(v) => setVision('composition', v)} />
+          {isVideo && <PillSelect icon="film" label="节奏" options={GROUP_RHYTHM} value={node.vision?.rhythm} onPick={(v) => setVision('rhythm', v)} />}
+          {isVideo && <PillSelect icon="eye" label="相机" options={CAMERA_ITEMS} value={node.vision?.camera} onPick={(v) => setVision('camera', v)} />}
+          <PillSelect icon="wand" label="特效" options={GROUP_FX} value={node.vision?.fx} onPick={(v) => setVision('fx', v)} />
+          {/* LibTV 对齐全的三组：景别 / 角度 / 光影 */}
+          <PillSelect icon="maximize" label="景别" options={SHOT_SIZE_ITEMS} value={node.vision?.shotSize} onPick={(v) => setVision('shotSize', v)} />
+          <PillSelect icon="eye" label="角度" options={CAMERA_ANGLE_ITEMS} value={node.vision?.cameraAngle} onPick={(v) => setVision('cameraAngle', v)} />
+          <PillSelect icon="sparkle" label="光影" options={LIGHTING_ITEMS} value={node.vision?.lighting} onPick={(v) => setVision('lighting', v)} />
+          {isVideo && (
+            <MotionPill
+              value={node.video?.motion}
+              onPick={(v) => onPatch({ video: { ...node.video!, motion: v } })}
+            />
+          )}
+        </div>
+      )}
 
       <PromptEditor
         value={prompt}
