@@ -143,6 +143,38 @@ export interface NodeGen {
   maskInvert?: boolean
   /** 局部重绘的遮罩 PNG 绝对路径（节点上一次涂抹保存的结果） */
   maskPath?: string
+
+  // ── tela v0.5.20 新增能力（节点级，选中即透传）──
+  /** 潜空间放大：off | <权重文件名> | selflift */
+  latentUpscaler?: string
+  latentUpscalerMode?: 'split' | 'refine' | 'upscale_only'
+  latentUpscalerS1?: number
+  latentUpscalerS2?: number
+  latentUpscalerDenoise?: number
+  latentUpscalerScale?: number
+  /** 结构控制：off | ref1（用第 1 张参考图）| video（用连入视频） */
+  controlnetMode?: 'off' | 'ref1' | 'video'
+  controlnetFile?: string
+  controlnetStrength?: number
+  controlnetStart?: number
+  controlnetEnd?: number
+  /** 转向向量，一行一条 "<file>[:strength[:hold]]" */
+  dials?: string
+  /** 无限多 LoRA 叠加 */
+  extraLoras?: Array<{ file: string; strength: number }>
+  /** Spark block 复用：on/off（空 = 交给引擎自动） */
+  sparkReblockReuse?: 'on' | 'off'
+  /** 色彩迁移：off | reinhard */
+  colorMatch?: 'off' | 'reinhard'
+  /** 自定义输出尺寸（留空 = 用画幅 + 像素档） */
+  sizeW?: number
+  sizeH?: number
+  /** 分镜渲染后按镜头拆成多段 */
+  shotsSplitExport?: boolean
+  /** 分镜只重跑第 N 镜（0 = 全部） */
+  shotOnly?: number
+  /** 分镜计划（秒/镜），由「检测切镜」写入；提示词仍按 || 逐镜拆分 */
+  shotsPlan?: Array<{ seconds: number }>
 }
 
 /** 设置页「生成默认值」 */
@@ -165,6 +197,27 @@ export interface GenDefaults
       | 'maskFeather'
       | 'maskInvert'
       | 'maskPath'
+      // v0.5.20 新能力的开关也是节点级选择，不进全局默认
+      | 'latentUpscaler'
+      | 'latentUpscalerMode'
+      | 'latentUpscalerS1'
+      | 'latentUpscalerS2'
+      | 'latentUpscalerDenoise'
+      | 'latentUpscalerScale'
+      | 'controlnetMode'
+      | 'controlnetFile'
+      | 'controlnetStrength'
+      | 'controlnetStart'
+      | 'controlnetEnd'
+      | 'dials'
+      | 'extraLoras'
+      | 'sparkReblockReuse'
+      | 'colorMatch'
+      | 'sizeW'
+      | 'sizeH'
+      | 'shotsSplitExport'
+      | 'shotOnly'
+      | 'shotsPlan'
     >
   > {
   backend: BackendId

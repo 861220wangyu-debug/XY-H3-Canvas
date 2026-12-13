@@ -45,6 +45,30 @@ export interface TelaVideoRequest {
   denoise?: number
   crf?: number
   gpu_limit?: number
+  /** 自定义输出尺寸：aspect 置 custom 才生效（"WxH"，32 对齐） */
+  size?: string
+  /** 分镜渲染后按镜头的帧边界拆成多个片段（+ .meta.json） */
+  shots_split_export?: boolean
+  /** 潜空间放大（SelfLift / H3 3D-Conv），tela v0.5.20+ */
+  latent_upscaler?: string
+  latent_upscaler_mode?: 'split' | 'refine' | 'upscale_only'
+  latent_upscaler_s1?: number
+  latent_upscaler_s2?: number
+  latent_upscaler_split_sigma?: number
+  latent_upscaler_denoise?: number
+  latent_upscaler_scale?: number
+  /** ControlNet-Union v2：结构控制 */
+  controlnet?: string
+  control_media?: string
+  controlnet_strength?: number
+  controlnet_start?: number
+  controlnet_end?: number
+  /** 转向向量（Steering Vectors）：每项 "<file|path>[:strength[:hold]]" */
+  dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
+  /** 无限多 LoRA 叠加（Tela 自动折入 lora2 并去重） */
+  extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
+  spark_reblock_reuse?: 'on' | 'off'
+  color_match?: 'off' | 'reinhard'
 }
 
 export interface TelaImageRequest {
@@ -94,6 +118,11 @@ export interface TelaImageRequest {
   expert_override?: boolean
   out_name?: string
   gpu_limit?: number
+  /** 自定义尺寸（aspect 置 custom） */
+  size?: string
+  dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
+  extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
+  color_match?: 'off' | 'reinhard'
 }
 
 export interface TelaSwapRequest {
@@ -113,6 +142,24 @@ export interface TelaSwapRequest {
   seed?: number
   batch_count?: number
   out_name?: string
+  extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
+  dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
+  latent_upscaler?: string
+  latent_upscaler_mode?: 'split' | 'refine' | 'upscale_only'
+  latent_upscaler_s1?: number
+  latent_upscaler_s2?: number
+  latent_upscaler_denoise?: number
+  latent_upscaler_scale?: number
+  controlnet?: string
+  control_media?: string
+  controlnet_strength?: number
+  controlnet_start?: number
+  controlnet_end?: number
+  color_match?: 'off' | 'reinhard'
+  /** 换人只看前 N 秒："preview_5s" 现在等于 5.18s / 124 帧，裁回 5.00s */
+  start_sec?: number
+  /** 自定义尺寸（aspect 置 custom） */
+  size?: string
 }
 
 /** 独立超分（POST /api/generate/upscale）：对已有图片/视频放大，不注入 checkpoint/prompt */
@@ -218,6 +265,18 @@ export interface TelaCaps {
   gpu_limit?: boolean
   text_4bit?: boolean
   doctor_abi_v5?: boolean
+  /** tela v0.5.20 起才有位：relayvsr x4 / 潜空间放大 / SelfLift / ControlNet / Dial / :match :max / :prompt / spark-reblock-reuse */
+  relayvsr_x4?: boolean
+  latent_upscaler?: boolean
+  selflift?: boolean
+  controlnet?: boolean
+  dial?: boolean
+  ref_match_max?: boolean
+  ref_prompt_only?: boolean
+  spark_reblock_reuse?: boolean
+  turing_sm75?: boolean
+  shots_upscaler_fixed?: boolean
+  attn_fp4?: boolean
   best_version?: string
   recommended_version?: string
   needs_upgrade?: boolean
@@ -241,6 +300,8 @@ export interface TelaVramPresets {
 /** POST /api/settings 可写字段（与后端 SettingsReq 对齐，只传需要改的项） */
 export interface TelaSettingsBody {
   models_dir?: string
+  /** tela v0.4.12+：额外（只读）模型根目录，多盘 / 外部目录一起扫 */
+  extra_models_dirs?: string[]
   gpu_device?: number
   vram_policy?: 'auto' | 'quality' | 'speed' | 'low_vram'
   vram_budget_mode?: 'recommended' | 'low' | 'high' | 'custom'
@@ -362,10 +423,47 @@ export interface TelaScan {
   available_text_encoders: string[]
   available_image_vaes: string[]
   available_refmods?: string[]
+  /** tela v0.5.20：超分 / 潜空间放大 / ControlNet / 转向向量 可用权重 */
+  available_upscalers?: string[]
+  available_latent_upscalers?: string[]
+  available_controlnets?: string[]
+  available_dials?: string[]
+  ready_for_upscale?: boolean
+  ready_for_latent_upscaler?: boolean
+  ready_for_controlnet?: boolean
+  search_roots?: Array<{ path?: string; exists?: boolean }>
   core_ready?: boolean
   ready_for_video?: boolean
   ready_for_image?: boolean
   ready_for_swap?: boolean
+}
+
+/** POST /api/video/detect-cuts：硬切镜检测 */
+export interface TelaCutDetectResult {
+  ok: boolean
+  duration: number
+  fps: number
+  cuts: number[]
+  segments: Array<{ start: number; end: number; seconds?: number; index?: number }>
+}
+
+/** POST /api/swap/watch-prompt：看片写词（参考图 + 视频帧网格 → 提示词） */
+export interface TelaWatchPromptResult {
+  ok?: boolean
+  prompt?: string
+  text?: string
+  [k: string]: unknown
+}
+
+/** POST /api/storyboard/concat：分镜片段无损拼接 */
+export interface TelaConcatResult {
+  ok: boolean
+  path?: string
+  url?: string
+  output_url?: string
+  output_path?: string
+  reencoded?: boolean
+  [k: string]: unknown
 }
 
 export interface TelaTaskState {

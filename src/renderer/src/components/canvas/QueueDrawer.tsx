@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Icon } from '../Icon'
+import { useApp } from '../../lib/store'
 import type { TelaQueueSnapshot } from '@shared/tela'
 
 /**
@@ -10,6 +11,16 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
   const [snap, setSnap] = useState<TelaQueueSnapshot | null>(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
+  const jobs = useApp((s) => s.jobs)
+  const projectId = useApp((s) => s.currentProjectId)
+  const refreshAssets = useApp((s) => s.refreshAssets)
+  const toast = useApp((s) => s.toast)
+  /** 分镜拼接：勾选已完成的视频片段 */
+  const [sel, setSel] = useState<string[]>([])
+  const [concatOpen, setConcatOpen] = useState(false)
+  const clips = jobs
+    .filter((j) => j.status === 'succeeded' && /tela-(video|swap)/.test(j.kind) && (j.resultPaths?.length ?? 0) > 0)
+    .slice(0, 14)
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -37,6 +48,24 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
     } finally {
       setBusy(false)
       void refresh()
+    }
+  }
+
+  const doConcat = async (): Promise<void> => {
+    if (sel.length < 2) return
+    setBusy(true)
+    setErr('')
+    try {
+      const r = await window.api.tela.concat({ clips: sel, projectId: projectId ?? undefined })
+      if (!r.ok) throw new Error('拼接失败')
+      const saved = (r as { assetPath?: string }).assetPath
+      toast(saved ? '已拼接并存入素材库' : '已拼接，但没有存进素材库（检查素材目录）', saved ? 'ok' : 'warn')
+      setSel([])
+      await refreshAssets()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -121,6 +150,55 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
             ))}
           </div>
         </div>
+      </div>
+
+      <div className="shrink-0 border-t border-white/8">
+        <button
+          className="flex w-full items-center gap-1.5 px-3 py-1.5 text-[11px] text-white/45 hover:text-white/75"
+          onClick={() => setConcatOpen((v) => !v)}
+        >
+          <Icon name="chevron" size={10} className={concatOpen ? '' : '-rotate-90'} />
+          分镜拼接
+          <span className="text-[10px] text-white/25">勾选已完成的片段合并成一条</span>
+        </button>
+        {concatOpen && (
+          <div className="max-h-48 space-y-0.5 overflow-y-auto px-2 pb-1">
+            {clips.length === 0 && <div className="px-1 py-1 text-[10.5px] text-white/30">还没有已完成的视频片段</div>}
+            {clips.map((j) => {
+              const p = j.resultPaths?.[0] ?? ''
+              const on = sel.includes(p)
+              return (
+                <button
+                  key={j.id}
+                  className={`flex w-full items-center gap-1.5 rounded px-1 py-1 text-left text-[10.5px] ${
+                    on ? 'bg-[#7c5cff]/20 text-white' : 'text-white/55 hover:bg-white/6'
+                  }`}
+                  onClick={() => setSel((s) => (s.includes(p) ? s.filter((x) => x !== p) : [...s, p]))}
+                  title={j.prompt}
+                >
+                  <span className={`h-3 w-3 shrink-0 rounded border ${on ? 'border-[#7c5cff] bg-[#7c5cff]' : 'border-white/20'}`} />
+                  <span className="min-w-0 flex-1 truncate">{j.prompt || j.id}</span>
+                  <span className="shrink-0 text-[9px] text-white/25">{j.kind === 'tela-swap' ? '换脸' : '视频'}</span>
+                </button>
+              )
+            })}
+            <div className="flex items-center gap-1.5 pt-1">
+              <button
+                className="h-6 flex-1 rounded-md bg-white/8 text-[11px] text-white/80 hover:bg-white/14 disabled:opacity-40"
+                disabled={busy || sel.length < 2}
+                onClick={() => void doConcat()}
+              >
+                {busy ? '拼接中…' : `拼接 ${sel.length} 段`}
+              </button>
+              <button className="h-6 rounded-md px-2 text-[11px] text-white/40 hover:bg-white/8" onClick={() => setSel([])}>
+                清空
+              </button>
+            </div>
+            <div className="px-0.5 text-[9.5px] leading-relaxed text-white/25">
+              无损流拷贝优先，源片段参数不一致时自动重编码；结果进素材库。
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5 border-t border-white/8 p-2">

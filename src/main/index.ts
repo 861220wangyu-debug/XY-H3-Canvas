@@ -376,6 +376,59 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaTask, async () => telaClient.taskState())
   ipcMain.handle(IPC.telaDownloadProgress, async () => telaClient.downloadProgress())
   ipcMain.handle(IPC.telaTaskCancel, async () => telaClient.cancelCurrentTask())
+  // 三个辅助接口（Tela v0.4.12+）：切镜检测 / 看片写词 / 分镜无损拼接
+  // Tela 只认「自己上传过或自己产出过」的文件；画布里的项目素材它没见过，必须先送上去换它的路径。
+  // 同一个文件短时间内反复点工具时走缓存，避免每次重复上传几十兆。
+  const telaPathCache = new Map<string, { p: string; ts: number }>()
+  const ensureTelaPath = async (p: string, force = false): Promise<string> => {
+    if (!p) return p
+    if (!force && !/[^\x00-\x7F]/.test(p)) return p
+    const hit = telaPathCache.get(p)
+    if (hit && Date.now() - hit.ts < 30 * 60_000) return hit.p
+    try {
+      const up = await telaClient.upload(p)
+      if (up.path) {
+        telaPathCache.set(p, { p: up.path, ts: Date.now() })
+        return up.path
+      }
+      return p
+    } catch {
+      return p
+    }
+  }
+  ipcMain.handle(IPC.telaDetectCuts, async (_e, args: { videoPath: string; threshold?: number }) => {
+    const p = await ensureTelaPath(args.videoPath, true)
+    return telaClient.detectCuts(p, args.threshold ?? 0.3)
+  })
+  ipcMain.handle(IPC.telaWatchPrompt, async (_e, args: { videoPath: string; roleImage?: string; swapEngine?: string }) => {
+    const video = await ensureTelaPath(args.videoPath, true)
+    const role = args.roleImage ? await ensureTelaPath(args.roleImage, true) : ''
+    return telaClient.watchPrompt({
+      guide_video: video,
+      role_image: role,
+      swap_engine: args.swapEngine ?? 'ref2va'
+    })
+  })
+  ipcMain.handle(IPC.telaConcat, async (_e, args: { clips: string[]; outName?: string; reencode?: boolean; projectId?: string }) => {
+    const clips: string[] = []
+    for (const c of args.clips ?? []) clips.push(await ensureTelaPath(c, true))
+    const res = await telaClient.concat(clips, args.outName ?? '', !!args.reencode)
+    // 拼接产物落在 Tela 的 outputs 里，画布这边要变成项目资产才能真正用起来
+    const url = res.url || res.output_url || ''
+    if (!args.projectId || !url) return { ...res, assetPath: '' }
+    try {
+      const buf = await telaClient.downloadOutput(url)
+      const asset = repo.saveBuffer(args.projectId, buf, '.mp4', {
+        kind: 'video',
+        source: 'tela',
+        fileNameHint: `storyboard_concat_${Date.now()}.mp4`,
+        meta: { clips: args.clips }
+      })
+      return { ...res, assetPath: asset.filePath, assetId: asset.id }
+    } catch (e) {
+      return { ...res, assetPath: '', saveError: e instanceof Error ? e.message : String(e) }
+    }
+  })
   // 极速下载：多线程分段，不走 Tela 队列（单连接实测只有 0.85 MB/s）
   ipcMain.handle(IPC.telaFastDownload, async (_e, args: { ids: string[]; modelsDir?: string }) => {
     const aria = resolveDownloader(app.getAppPath())

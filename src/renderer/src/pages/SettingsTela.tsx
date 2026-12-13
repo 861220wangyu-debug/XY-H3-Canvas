@@ -41,6 +41,8 @@ export function TelaTab(): JSX.Element {
   const [recipes, setRecipes] = useState<TelaRecipe[]>([])
   const [queue, setQueue] = useState<TelaQueueSnapshot | null>(null)
   const [modelsDir, setModelsDir] = useState('')
+  /** 附加模型目录（extra_models_dirs）：多目录挂载，来源配置 */
+  const [extraDirs, setExtraDirs] = useState<string[]>([])
   const [lifecycle, setLifecycle] = useState<{ root: string | null; running: boolean } | null>(null)
   const [launching, setLaunching] = useState(false)
   /** 引擎性能草稿：来自 /api/status config，改动后一次性 POST /api/settings */
@@ -70,6 +72,11 @@ export function TelaTab(): JSX.Element {
   useEffect(() => {
     if (tela?.modelsDir) setModelsDir(tela.modelsDir)
   }, [tela?.modelsDir])
+  useEffect(() => {
+    const raw = (cfgRaw as Record<string, unknown>)['extra_models_dirs']
+    if (Array.isArray(raw)) setExtraDirs(raw.map((x) => String(x ?? '')).filter(Boolean))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cfgKey])
   useEffect(() => {
     void window.api.tela.lifecycle().then(setLifecycle)
   }, [])
@@ -305,6 +312,70 @@ export function TelaTab(): JSX.Element {
           >
             保存路径
           </Button>
+        </div>
+        <div className="mt-3 rounded-lg border border-white/8 bg-white/[0.02] p-2.5">
+          <div className="mb-1.5 flex items-center gap-2">
+            <span className="text-[11.5px] text-white/70">附加模型目录</span>
+            <span className="text-[10px] text-white/30">额外挂载，已有的 ComfyUI 权重可直接复用</span>
+            <button
+              className="ml-auto rounded-md bg-white/8 px-2 py-0.5 text-[10.5px] text-white/75 hover:bg-white/14"
+              onClick={() => setExtraDirs((d) => [...d, ''])}
+            >
+              + 添加
+            </button>
+          </div>
+          {extraDirs.length === 0 && <div className="text-[10.5px] text-white/30">未挂载附加目录</div>}
+          {extraDirs.map((d, i) => (
+            <div key={i} className="mb-1 flex items-center gap-1.5">
+              <Input
+                value={d}
+                onChange={(e) => setExtraDirs((prev) => prev.map((x, k) => (k === i ? e.target.value : x)))}
+                placeholder="D:\ComfyUI\models"
+                className="mono !text-[11px]"
+              />
+              <Button
+                variant="ghost"
+                onClick={() =>
+                  void (async () => {
+                    const dir = await window.api.system.pickDirectory()
+                    if (dir) setExtraDirs((prev) => prev.map((x, k) => (k === i ? dir : x)))
+                  })()
+                }
+              >
+                选择
+              </Button>
+              <button
+                className="rounded px-1.5 py-0.5 text-[10.5px] text-white/40 hover:bg-rose-500/15 hover:text-rose-200"
+                onClick={() => setExtraDirs((prev) => prev.filter((_, k) => k !== i))}
+              >
+                移除
+              </button>
+            </div>
+          ))}
+          <div className="mt-1 flex items-center gap-2">
+            <Button
+              variant="ghost"
+              onClick={() =>
+                void (async () => {
+                  try {
+                    const s = await window.api.tela.saveSettings({
+                      extra_models_dirs: extraDirs.map((x) => x.trim()).filter(Boolean)
+                    })
+                    setTelaStatus(s)
+                    toast('附加模型目录已写入 Tela', 'ok')
+                    await probe()
+                  } catch (e) {
+                    toast(e instanceof Error ? e.message : String(e), 'error')
+                  }
+                })()
+              }
+            >
+              保存附加目录
+            </Button>
+            <span className="text-[10px] leading-tight text-white/28">
+              只影响引擎扫描范围，不改主模型目录；多个目录按列表顺序生效。
+            </span>
+          </div>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <Button variant="primary" loading={launching} onClick={() => void launchTela()}>

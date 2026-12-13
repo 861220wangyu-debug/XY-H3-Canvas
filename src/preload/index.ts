@@ -112,6 +112,12 @@ const api = {
     /** 保存局部重绘遮罩（dataURL → 项目内 PNG），返回绝对路径 */
     saveMask: (args: { projectId: string; dataUrl: string }): Promise<{ ok: boolean; path: string }> =>
       ipcRenderer.invoke(IPC.telaSaveMask, args),
+    detectCuts: (args: { videoPath: string; threshold?: number }) =>
+      ipcRenderer.invoke(IPC.telaDetectCuts, args) as Promise<import('@shared/tela').TelaCutDetectResult>,
+    watchPrompt: (args: { videoPath: string; roleImage?: string; swapEngine?: string }) =>
+      ipcRenderer.invoke(IPC.telaWatchPrompt, args) as Promise<import('@shared/tela').TelaWatchPromptResult>,
+    concat: (args: { clips: string[]; outName?: string; reencode?: boolean; projectId?: string }) =>
+      ipcRenderer.invoke(IPC.telaConcat, args) as Promise<import('@shared/tela').TelaConcatResult>,
     logsFull: (): Promise<{ lines: string[] }> => ipcRenderer.invoke(IPC.telaLogsFull),
     logsStart: (): Promise<boolean> => ipcRenderer.invoke(IPC.telaLogsStart),
     logsStop: (): Promise<boolean> => ipcRenderer.invoke(IPC.telaLogsStop),

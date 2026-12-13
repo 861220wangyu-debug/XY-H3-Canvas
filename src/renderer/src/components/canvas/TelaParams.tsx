@@ -13,6 +13,7 @@ import type { CanvasNodeData } from './CanvasNode'
 import type { NodeGen } from '@shared/types'
 import type { TelaRecipe } from '@shared/tela'
 import { TelaExpert } from './TelaExpert'
+import { LayersParams } from './LayersParams'
 import { clearRecipePatch } from '../../lib/recipe'
 
 const SEL = 'h-6 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
@@ -25,11 +26,15 @@ const SEL = 'h-6 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[1
 export function TelaParams({
   node,
   isVideo,
-  onPatch
+  onPatch,
+  hasRefImage,
+  hasRefVideo
 }: {
   node: CanvasNodeData
   isVideo: boolean
   onPatch: (patch: Partial<CanvasNodeData>) => void
+  hasRefImage?: boolean
+  hasRefVideo?: boolean
 }): JSX.Element | null {
   const config = useApp((s) => s.config)
   const [recipes, setRecipes] = useState<TelaRecipe[]>([])
@@ -287,6 +292,15 @@ export function TelaParams({
           )}
         </div>
       )}
+      {/* 增强层：潜空间放大 / 多 LoRA / 结构控制 / 无级尺寸 / 转向向量 */}
+      <LayersParams
+        gen={gen}
+        kind={isVideo ? 'video' : 'image'}
+        hasRefImage={hasRefImage}
+        hasRefVideo={hasRefVideo}
+        caps={caps}
+        onChange={set}
+      />
       {config?.gen.expertMode && <TelaExpert gen={gen} kind={isVideo ? 'video' : 'image'} onChange={set} />}
     </div>
   )

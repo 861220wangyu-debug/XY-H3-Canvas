@@ -6,6 +6,8 @@ import { request, requestJson } from '../http'
 import type {
   TelaGenerateResponse,
   TelaDownloadProgress,
+  TelaCutDetectResult,
+  TelaConcatResult,
   TelaImageRequest,
   TelaQueueSnapshot,
   TelaRecipe,
@@ -19,7 +21,8 @@ import type {
   TelaUpdateStatus,
   TelaUploadResponse,
   TelaUpscaleRequest,
-  TelaVideoRequest
+  TelaVideoRequest,
+  TelaWatchPromptResult
 } from '@shared/tela'
 
 const JSON_HEADER: Record<string, string> = { 'Content-Type': 'application/json' }
@@ -341,8 +344,49 @@ export class TelaClient {
       available_loras: names(raw.available_loras),
       available_dwd_adapters: names(raw.available_dwd_adapters),
       available_text_encoders: names(raw.available_text_encoders),
-      available_image_vaes: names(raw.available_image_vaes)
+      available_image_vaes: names(raw.available_image_vaes),
+      available_refmods: names(raw.available_refmods),
+      available_upscalers: names(raw.available_upscalers),
+      available_latent_upscalers: names(raw.available_latent_upscalers),
+      available_controlnets: names(raw.available_controlnets),
+      available_dials: names(raw.available_dials)
     }
+  }
+
+  /** 硬切镜检测（POST /api/video/detect-cuts）：返回切点秒与分段 */
+  detectCuts(videoPath: string, threshold = 0.3): Promise<TelaCutDetectResult> {
+    return requestJson<TelaCutDetectResult>(this.u('/api/video/detect-cuts'), {
+      method: 'POST',
+      headers: JSON_HEADER,
+      body: JSON.stringify({ video_path: videoPath, threshold }),
+      timeoutMs: 180_000
+    })
+  }
+
+  /** 看片写词（POST /api/swap/watch-prompt）：参考图 + 视频帧网格 → 一段可直接用的提示词 */
+  watchPrompt(body: {
+    guide_video: string
+    role_image?: string
+    extra_images?: string[]
+    swap_engine?: string
+    prompt_style?: string
+  }): Promise<TelaWatchPromptResult> {
+    return requestJson<TelaWatchPromptResult>(this.u('/api/swap/watch-prompt'), {
+      method: 'POST',
+      headers: JSON_HEADER,
+      body: JSON.stringify(body),
+      timeoutMs: 180_000
+    })
+  }
+
+  /** 分镜无损拼接（POST /api/storyboard/concat）：流拷贝，失败自动重编码 */
+  concat(clips: string[], outName = '', reencode = false): Promise<TelaConcatResult> {
+    return requestJson<TelaConcatResult>(this.u('/api/storyboard/concat'), {
+      method: 'POST',
+      headers: JSON_HEADER,
+      body: JSON.stringify({ clips, out_name: outName, reencode }),
+      timeoutMs: 600_000
+    })
   }
 
   downloadModels(modelIds: string[]): Promise<{ ok: boolean }> {

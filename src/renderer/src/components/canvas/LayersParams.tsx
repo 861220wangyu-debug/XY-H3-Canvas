@@ -1,0 +1,426 @@
+import React, { useEffect, useState } from 'react'
+import { Icon } from '../Icon'
+import type { NodeGen } from '@shared/types'
+import type { TelaCaps, TelaScan } from '@shared/tela'
+
+const SEL =
+  'h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
+const NUM = SEL + ' tabular-nums'
+const LABEL = 'space-y-0.5 text-[10px] text-white/40'
+
+/** 未装权重时的统一说法：说清「去哪装」，不让控件点了没反应 */
+function missingHint(what: string, where: string): string {
+  return `${what}未安装：把权重放到 ${where}（或到设置页的模型管家下载），选中后即可用。`
+}
+
+/**
+ * 增强层参数（tela v0.5.20 能力）：潜空间放大 / 多 LoRA / 结构控制 / 转向向量 / 无级尺寸。
+ * 这些位不是每个人都会用，但必须「在」——默认全部关闭，开着才有键发给后端。
+ * 每项都带可用性标识：引擎没有这个位、或者本机没装权重，都会直接写在控件旁边。
+ */
+export function LayersParams({
+  gen,
+  kind,
+  hasRefImage,
+  hasRefVideo,
+  caps,
+  onChange
+}: {
+  gen: NodeGen
+  kind: 'video' | 'image' | 'swap'
+  hasRefImage?: boolean
+  hasRefVideo?: boolean
+  caps?: TelaCaps
+  onChange: (patch: NodeGen) => void
+}): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [scan, setScan] = useState<TelaScan | null>(null)
+
+  useEffect(() => {
+    if (!open || scan) return
+    void window.api.tela
+      .models()
+      .then(setScan)
+      .catch(() => setScan(null))
+  }, [open, scan])
+
+  const luOn = (gen.latentUpscaler ?? '') !== '' && gen.latentUpscaler !== 'off'
+  const extraCount = (gen.extraLoras ?? []).filter((l) => l?.file).length
+  const cnOn = (gen.controlnetMode ?? 'off') !== 'off'
+  const sizeOn = Number(gen.sizeW ?? 0) >= 256 && Number(gen.sizeH ?? 0) >= 256
+  const dialCount = (gen.dials ?? '').split(/[\n,]/).filter((s) => s.trim()).length
+
+  // 一行摘要：收起时也知道自己开了什么，不用每次展开确认
+  const summary = [
+    luOn ? `潜放大 ${gen.latentUpscaler}` : '',
+    extraCount ? `+${extraCount} LoRA` : '',
+    cnOn ? '结构控制' : '',
+    sizeOn ? `${Math.round(Number(gen.sizeW) / 32) * 32}×${Math.round(Number(gen.sizeH) / 32) * 32}` : '',
+    dialCount ? `转向 ${dialCount}` : ''
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  const canLatent = kind !== 'image'
+  const canControl = kind !== 'image'
+  const canSpark = kind !== 'image'
+
+  return (
+    <div className="rounded-lg border border-white/8 bg-black/20 px-2 py-1.5">
+      <button
+        data-nodrag
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation()
+          setOpen((v) => !v)
+        }}
+        className="flex w-full items-center gap-2 text-left text-[10.5px] text-white/50 hover:text-white/75"
+      >
+        <Icon name="chevron" size={11} className={`transition-transform ${open ? '' : '-rotate-90'}`} />
+        增强层
+        <span className="truncate text-[10px] font-normal text-white/30">{summary || '潜空间放大 / 多 LoRA / 结构控制 / 无级尺寸'}</span>
+      </button>
+
+      {open && (
+        <div className="mt-1.5 space-y-2">
+          {/* 潜空间放大 */}
+          {canLatent && (
+            <section className="rounded-md bg-white/[0.03] p-1.5">
+              <div className="mb-1 flex items-center gap-1.5">
+                <span className="text-[10.5px] text-white/60">潜空间放大</span>
+                {caps?.latent_upscaler === false ? (
+                  <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.20+</span>
+                ) : (
+                  <span className="rounded bg-[#4df2c8]/12 px-1 text-[9px] text-[#4df2c8]/80">引擎已支持</span>
+                )}
+                <span className="ml-auto text-[9px] text-white/25">比像素超分更保细节，默认关</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                <label className={LABEL + ' col-span-2'}>
+                  权重
+                  <select
+                    className={SEL}
+                    value={luOn ? (gen.latentUpscaler as string) : ''}
+                    title={gen.latentUpscaler || '关闭'}
+                    onChange={(e) => setGen({ latentUpscaler: e.target.value })}
+                  >
+                    <option value="">关闭</option>
+                    {(scan?.available_latent_upscalers ?? []).map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className={LABEL}>
+                  模式
+                  <select
+                    className={SEL}
+                    value={gen.latentUpscalerMode ?? 'split'}
+                    onChange={(e) => setGen({ latentUpscalerMode: e.target.value as NodeGen['latentUpscalerMode'] })}
+                  >
+                    <option value="split">split 二采</option>
+                    <option value="refine">refine 同模型</option>
+                    <option value="upscale_only">纯放大</option>
+                  </select>
+                </label>
+                <label className={LABEL}>
+                  重绘 denoise
+                  <input
+                    className={NUM}
+                    type="number"
+                    step={0.05}
+                    value={gen.latentUpscalerDenoise ?? 0.45}
+                    onChange={(e) => setGen({ latentUpscalerDenoise: Number(e.target.value) })}
+                  />
+                </label>
+                <div className="col-span-4 text-[9.5px] leading-relaxed text-white/28">
+                  {scan && (scan.available_latent_upscalers ?? []).length === 0
+                    ? missingHint('潜空间放大权重', 'models/latent_upscale_models')
+                    : 'split 会在后半程换模型二采（引擎自动按 4→3+1 / 6→4+2 拆步）；已经开像素超分时两段会串联，显存不够先关一个。'}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* 多 LoRA */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">追加 LoRA</span>
+              <span className="text-[9px] text-white/25">可无限叠加，后端自动去重并与主 LoRA 合并</span>
+              <button
+                className="ml-auto rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/14"
+                onClick={() => setGen({ extraLoras: [...(gen.extraLoras ?? []), { file: '', strength: 1 }] })}
+              >
+                + 追加
+              </button>
+            </div>
+            {(gen.extraLoras ?? []).map((l, i) => (
+              <div key={i} className="mb-1 grid grid-cols-6 items-center gap-1">
+                <select
+                  className={SEL + ' col-span-4'}
+                  value={l.file}
+                  onChange={(e) => {
+                    const next = [...(gen.extraLoras ?? [])]
+                    next[i] = { ...next[i], file: e.target.value }
+                    setGen({ extraLoras: next })
+                  }}
+                >
+                  <option value="">选择 LoRA 文件</option>
+                  {(scan?.available_loras ?? []).map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={l.strength}
+                  onChange={(e) => {
+                    const next = [...(gen.extraLoras ?? [])]
+                    next[i] = { ...next[i], strength: Number(e.target.value) }
+                    setGen({ extraLoras: next })
+                  }}
+                />
+                <button
+                  className="h-6 rounded bg-white/8 text-[10px] text-white/50 hover:bg-rose-500/20 hover:text-rose-200"
+                  onClick={() => setGen({ extraLoras: (gen.extraLoras ?? []).filter((_, k) => k !== i) })}
+                >
+                  移除
+                </button>
+              </div>
+            ))}
+            {(gen.extraLoras ?? []).length > 1 && (
+              <div className="text-[9.5px] text-amber-200/70">
+                叠了两个以上加速 LoRA 或折叠在量化 DiT 上时，越多条越容易画质塌陷；一条加速 + 一条风格是稳的组合。
+              </div>
+            )}
+          </section>
+
+          {/* 结构控制 */}
+          {canControl && (
+            <section className="rounded-md bg-white/[0.03] p-1.5">
+              <div className="mb-1 flex items-center gap-1.5">
+                <span className="text-[10.5px] text-white/60">结构控制</span>
+                {caps?.controlnet === false ? (
+                  <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.20+</span>
+                ) : null}
+                <span className="ml-auto text-[9px] text-white/25">ControlNet-Union v2</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                <label className={LABEL + ' col-span-2'}>
+                  权重文件
+                  <select
+                    className={SEL}
+                    value={gen.controlnetFile ?? ''}
+                    onChange={(e) => setGen({ controlnetFile: e.target.value, controlnetMode: e.target.value ? gen.controlnetMode ?? 'ref1' : 'off' })}
+                  >
+                    <option value="">未启用</option>
+                    {(scan?.available_controlnets ?? []).map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className={LABEL}>
+                  控制素材
+                  <select
+                    className={SEL}
+                    value={gen.controlnetMode ?? 'ref1'}
+                    onChange={(e) => setGen({ controlnetMode: e.target.value as NodeGen['controlnetMode'] })}
+                  >
+                    <option value="ref1">第 1 张参考图{hasRefImage ? '' : '（未连入）'}</option>
+                    <option value="video">连入视频{hasRefVideo ? '' : '（未连入）'}</option>
+                  </select>
+                </label>
+                <label className={LABEL}>
+                  强度
+                  <input
+                    className={NUM}
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={2}
+                    value={gen.controlnetStrength ?? 1}
+                    onChange={(e) => setGen({ controlnetStrength: Number(e.target.value) })}
+                  />
+                </label>
+                <label className={LABEL}>
+                  起止
+                  <span className="flex gap-1">
+                    <input
+                      className={NUM}
+                      type="number"
+                      step={0.05}
+                      value={gen.controlnetStart ?? 0}
+                      onChange={(e) => setGen({ controlnetStart: Number(e.target.value) })}
+                    />
+                    <input
+                      className={NUM}
+                      type="number"
+                      step={0.05}
+                      value={gen.controlnetEnd ?? 1}
+                      onChange={(e) => setGen({ controlnetEnd: Number(e.target.value) })}
+                    />
+                  </span>
+                </label>
+                <div className="col-span-4 text-[9.5px] leading-relaxed text-white/28">
+                  {scan && (scan.available_controlnets ?? []).length === 0
+                    ? missingHint('ControlNet-Union 权重', 'models/controlnet')
+                    : '与 NVFP4 / Remake / StepCache 互斥：同时开会直接被后端拦下。'}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* 分镜：逐镜重抽 + 拆段导出 */}
+          {gen.submode === 'shots' && (
+            <section className="rounded-md bg-white/[0.03] p-1.5">
+              <div className="mb-1 flex items-center gap-1.5">
+                <span className="text-[10.5px] text-white/60">分镜</span>
+                <span className="text-[9px] text-white/25">
+                  提示词用 || 或换行分镜；检测切镜写入的镜头长度会按秒逐镜生效
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                <label className={LABEL + ' col-span-2'}>
+                  只重抽第几镜
+                  <select
+                    className={SEL}
+                    value={Number(gen.shotOnly ?? 0)}
+                    onChange={(e) => setGen({ shotOnly: Number(e.target.value) })}
+                  >
+                    <option value={0}>全部（整段）</option>
+                    {shotIndexList().map((n) => (
+                      <option key={n} value={n}>
+                        第 {n} 镜
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="col-span-2 mt-3 flex items-center gap-1.5 text-[10.5px] text-white/60">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 rounded border border-white/20 bg-white/[0.06] accent-[#7c5cff]"
+                    checked={!!gen.shotsSplitExport}
+                    onChange={(e) => setGen({ shotsSplitExport: e.target.checked })}
+                  />
+                  按镜拆成多段导出
+                </label>
+              </div>
+              {(gen.shotsPlan?.length ?? 0) > 1 && (
+                <div className="mt-1 text-[9.5px] text-white/30">
+                  {`当前镜头表：${(gen.shotsPlan ?? []).map((s, i) => `#${i + 1} ${s.seconds}s`).join(' · ')}`}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 无级尺寸 + 附加开关 */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="grid grid-cols-4 gap-1.5">
+              <label className={LABEL}>
+                宽 W
+                <input
+                  className={NUM}
+                  type="number"
+                  step={32}
+                  value={gen.sizeW ?? ''}
+                  placeholder="auto"
+                  onChange={(e) => setGen({ sizeW: Number(e.target.value) || undefined })}
+                />
+              </label>
+              <label className={LABEL}>
+                高 H
+                <input
+                  className={NUM}
+                  type="number"
+                  step={32}
+                  value={gen.sizeH ?? ''}
+                  placeholder="auto"
+                  onChange={(e) => setGen({ sizeH: Number(e.target.value) || undefined })}
+                />
+              </label>
+              <button
+                className="mt-3 h-6 rounded bg-white/8 text-[10.5px] text-white/65 hover:bg-white/14"
+                onClick={() => setGen({ sizeW: gen.sizeH, sizeH: gen.sizeW })}
+                title="横竖互换"
+              >
+                ⇄ 互换
+              </button>
+              <button
+                className="mt-3 h-6 rounded bg-white/8 text-[10.5px] text-white/50 hover:bg-white/14"
+                onClick={() => setGen({ sizeW: undefined, sizeH: undefined })}
+              >
+                清空
+              </button>
+
+              {canSpark && (
+                <label className={LABEL + ' col-span-2'} title="Spark 带权 block 复用，省时间；个别画面会轻微变化，默认交给引擎自动">
+                  Spark 复用
+                  <select
+                    className={SEL}
+                    value={gen.sparkReblockReuse ?? ''}
+                    onChange={(e) => setGen({ sparkReblockReuse: (e.target.value || undefined) as NodeGen['sparkReblockReuse'] })}
+                  >
+                    <option value="">auto</option>
+                    <option value="on">on</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
+              )}
+              <label className={LABEL + (canSpark ? ' col-span-2' : ' col-span-4')} title="画质贴近参考图的色彩分布，减轻偏色">
+                色彩迁移
+                <select
+                  className={SEL}
+                  value={gen.colorMatch ?? 'off'}
+                  onChange={(e) => setGen({ colorMatch: e.target.value as NodeGen['colorMatch'] })}
+                >
+                  <option value="off">off</option>
+                  <option value="reinhard">reinhard</option>
+                </select>
+              </label>
+            </div>
+            <div className="mt-1 text-[9.5px] leading-relaxed text-white/28">
+              填了 W/H 就以它为准（自动 32 对齐、上限 2560；图片 6144），画幅与像素档不再生效。
+            </div>
+          </section>
+
+          {/* 转向向量 */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">转向向量 Dial</span>
+              {caps?.dial === false ? (
+                <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.20+</span>
+              ) : null}
+              <span className="ml-auto text-[9px] text-white/25">一行一条 name[:strength[:hold]]</span>
+            </div>
+            <textarea
+              className="h-12 w-full resize-y rounded-md border border-white/8 bg-black/40 px-1.5 py-1 font-mono text-[10.5px] text-white/75 outline-none"
+              value={gen.dials ?? ''}
+              placeholder="例：cinematic:0.8&#10;例：warm_tone:1:hold"
+              onChange={(e) => setGen({ dials: e.target.value })}
+            />
+            {(scan?.available_dials ?? []).length === 0 && (
+              <div className="mt-0.5 text-[9.5px] text-white/28">{missingHint('转向向量文件', 'models/dials')}</div>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
+  )
+
+  /** 只负责增强层字段，上层把 patch 合进 node.tela */
+  function setGen(patch: NodeGen): void {
+    onChange(patch)
+  }
+
+  /** 可选的镜号：有镜头表按表长度，否则给 1–8 兜底（后端按提示词实际段数取） */
+  function shotIndexList(): number[] {
+    const n = gen.shotsPlan?.length || 8
+    return Array.from({ length: Math.min(20, n) }, (_, i) => i + 1)
+  }
+}

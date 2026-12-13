@@ -769,7 +769,21 @@ function GeneratePanel({
       )}
 
       {/* Tela 通道参数条：子模式/画幅/像素档/时长/采样/种子/批量/配方 */}
-      <TelaParams node={node} isVideo={isVideo} onPatch={onPatch} />
+      <TelaParams
+        node={node}
+        isVideo={isVideo}
+        onPatch={onPatch}
+        hasRefImage={META_IMG.test((node.video?.refImages ?? [])[0] ?? node.refs?.[0] ?? '')}
+        hasRefVideo={!!upVideoOf(node, upstreamNodes)}
+      />
+      {!comfyMode && (
+        <NodeTools
+          node={node}
+          upVideo={upVideoOf(node, upstreamNodes)}
+          toast={toast}
+          onPatch={onPatch}
+        />
+      )}
 
       <div className="flex items-center gap-1 border-t border-white/[0.06] pt-2.5">
         <span className="truncate text-[11px] text-white/35">
@@ -1020,6 +1034,109 @@ function AssetNodePanel({
         onLocalFile={onClose}
         onClose={() => setPickerOpen(false)}
       />
+    </div>
+  )
+}
+
+const VID_EXT = /\.(mp4|mov|webm|mkv|avi)$/i
+const META_IMG = /\.(png|jpe?g|webp|bmp)$/i
+
+/** 找这条节点真正能当「参考视频」用的文件：优先上游连入的视频，其次节点自己已有的产物 */
+function upVideoOf(node: CanvasNodeData, up?: CanvasNodeData[]): string {
+  const hit = (up ?? []).find((u) => u.assetPath && VID_EXT.test(u.assetPath))
+  if (hit?.assetPath) return hit.assetPath
+  return node.assetPath && VID_EXT.test(node.assetPath) ? node.assetPath : ''
+}
+
+/**
+ * 视频工具条：检测切镜 / 看片写词。
+ * 都是「本地能立刻出结果」的活，不占用渲染队列，所以放在参数条下面单独一行。
+ */
+function NodeTools({
+  node,
+  upVideo,
+  toast,
+  onPatch
+}: {
+  node: CanvasNodeData
+  upVideo: string
+  toast: (text: string, kind?: 'ok' | 'error' | 'warn' | 'info') => void
+  onPatch: (patch: Partial<CanvasNodeData>) => void
+}): JSX.Element | null {
+  const [busy, setBusy] = useState<'' | 'cuts' | 'watch'>('')
+  const [tip, setTip] = useState('')
+  if (!upVideo) return null
+  const gen = node.tela ?? {}
+  const roleImage = (node.video?.refImages ?? []).find((p) => META_IMG.test(p)) ?? (node.refs ?? []).find((p) => META_IMG.test(p)) ?? ''
+
+  const detect = async (): Promise<void> => {
+    setBusy('cuts')
+    setTip('')
+    try {
+      const r = await window.api.tela.detectCuts({ videoPath: upVideo })
+      const segs = r.segments ?? []
+      if (!segs.length || segs.length < 2) {
+        setTip('没检测到切点：这条是单镜头，直接按时长生成即可')
+        return
+      }
+      const plan = segs.map((s) => ({ seconds: Math.max(1, Math.round((s.end - s.start) * 100) / 100) }))
+      const total = Math.max(1, Math.round(r.duration || plan.reduce((a, b) => a + b.seconds, 0)))
+      onPatch({ tela: { ...gen, submode: 'shots', seconds: total, shotsPlan: plan } })
+      toast(`切点 ${r.cuts.length} 个，已写成 ${plan.length} 镜的分镜计划（提示词可用 || 逐镜对应）`, 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const watch = async (): Promise<void> => {
+    if (!roleImage) {
+      toast('看片写词需要一张角色参考图：先放一张图再点', 'warn')
+      return
+    }
+    setBusy('watch')
+    setTip('')
+    try {
+      const r = await window.api.tela.watchPrompt({ videoPath: upVideo, roleImage })
+      const p = (r.prompt ?? r.text ?? '').trim()
+      if (!p) {
+        setTip('后端没返回提示词（检查设置页里 LLM 通道是否已配置）')
+        return
+      }
+      onPatch({ text: p })
+      toast('已按参考视频写好提示词', 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return (
+    <div className="space-y-1 rounded-lg border border-white/8 bg-black/20 px-2 py-1.5">
+      <div className="flex items-center gap-1.5">
+        <span className="text-[10.5px] text-white/45">视频工具</span>
+        <button
+          className="ml-auto flex h-6 items-center gap-1 rounded-md bg-white/8 px-2 text-[10.5px] text-white/75 hover:bg-white/14 disabled:opacity-40"
+          disabled={busy !== ''}
+          onClick={() => void detect()}
+          title="按画面变化找切点，一键写成逐镜分镜"
+        >
+          <Icon name="wand" size={10} />
+          {busy === 'cuts' ? '检测中…' : '检测切镜'}
+        </button>
+        <button
+          className="flex h-6 items-center gap-1 rounded-md bg-white/8 px-2 text-[10.5px] text-white/75 hover:bg-white/14 disabled:opacity-40"
+          disabled={busy !== ''}
+          onClick={() => void watch()}
+          title="参考视频 + 角色图 → 生成提示词"
+        >
+          <Icon name="sparkle" size={10} />
+          {busy === 'watch' ? '写词中…' : '看片写词'}
+        </button>
+      </div>
+      {tip && <div className="text-[9.5px] leading-relaxed text-white/35">{tip}</div>}
     </div>
   )
 }

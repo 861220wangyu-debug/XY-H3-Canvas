@@ -58,6 +58,10 @@ export const IPC = {
   telaQueueClear: 'tela:queueClear',
   /** 从视频抽最后一帧（ffmpeg 本地抽取，落项目资产） */
   telaLastFrame: 'tela:lastFrame',
+  /** 硬切镜检测 / 看片写词 / 分镜无损拼接（Tela v0.4.12+ 的辅助接口） */
+  telaDetectCuts: 'tela:detectCuts',
+  telaWatchPrompt: 'tela:watchPrompt',
+  telaConcat: 'tela:concat',
   telaSaveMask: 'tela:saveMask',
   telaLogsStart: 'tela:logsStart',
   telaLogsStop: 'tela:logsStop',

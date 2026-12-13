@@ -31,6 +31,67 @@ function stripStaleLora(lora: string, submode: string | undefined, fromRecipe: b
   return lora
 }
 
+/**
+ * tela v0.5.20 新增的节点级能力：潜空间放大 / 结构控制 / 转向向量 / 多 LoRA / 无级尺寸 / 色彩迁移。
+ * 没开就不带键，避免把「off」当成用户显式要求塞给后端。
+ */
+function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+
+  // 潜空间放大（SelfLift / H3 3D-Conv）：空或 off 都不发
+  const lu = (gen.latentUpscaler ?? '').trim()
+  if (lu && lu !== 'off') {
+    out.latent_upscaler = lu
+    out.latent_upscaler_mode = gen.latentUpscalerMode ?? 'split'
+    if (Number.isFinite(gen.latentUpscalerS1) && Number(gen.latentUpscalerS1) > 0) out.latent_upscaler_s1 = gen.latentUpscalerS1
+    if (Number.isFinite(gen.latentUpscalerS2) && Number(gen.latentUpscalerS2) > 0) out.latent_upscaler_s2 = gen.latentUpscalerS2
+    if (Number.isFinite(gen.latentUpscalerDenoise)) out.latent_upscaler_denoise = gen.latentUpscalerDenoise
+    if (Number.isFinite(gen.latentUpscalerScale) && Number(gen.latentUpscalerScale) > 0) {
+      out.latent_upscaler_scale = gen.latentUpscalerScale
+    }
+  }
+
+  // 结构控制：素材直接用节点已连入的参考图 / 视频（它们本来就已上传到 Tela）
+  const cnMode = gen.controlnetMode ?? 'off'
+  if (cnMode !== 'off' && (gen.controlnetFile ?? '').trim()) {
+    const media = cnMode === 'video' ? refs.video : refs.images[0]
+    if (media) {
+      out.controlnet = (gen.controlnetFile ?? '').trim()
+      out.control_media = media
+      out.controlnet_strength = Number.isFinite(gen.controlnetStrength) ? gen.controlnetStrength : 1
+      out.controlnet_start = Number.isFinite(gen.controlnetStart) ? gen.controlnetStart : 0
+      out.controlnet_end = Number.isFinite(gen.controlnetEnd) ? gen.controlnetEnd : 1
+    }
+  }
+
+  // 转向向量：一行一条，原样交给 Tela 解析 "<file>[:strength[:hold]]"
+  const dialItems = (gen.dials ?? '')
+    .split(/[\n,]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (dialItems.length) out.dials = dialItems
+
+  // 多 LoRA：与主 LoRA 去重交给 Tela，空文件名的行直接丢
+  const extras = (gen.extraLoras ?? [])
+    .filter((l) => l && typeof l.file === 'string' && l.file.trim())
+    .map((l) => ({ file: l.file.trim(), strength: Number.isFinite(l.strength) ? Number(l.strength) : 1 }))
+  if (extras.length) out.extra_loras = extras
+
+  if (gen.sparkReblockReuse === 'on' || gen.sparkReblockReuse === 'off') out.spark_reblock_reuse = gen.sparkReblockReuse
+  if (gen.colorMatch === 'reinhard') out.color_match = 'reinhard'
+
+  // 自定义 W×H：后端只有 aspect=custom（或 mp=custom）时才认 size
+  const w = Number(gen.sizeW ?? 0)
+  const h = Number(gen.sizeH ?? 0)
+  const capMax = kind === 'image' ? 6144 : 2560
+  if (w >= 256 && h >= 256) {
+    const aw = Math.min(capMax, Math.max(256, Math.round(w / 32) * 32))
+    const ah = Math.min(capMax, Math.max(256, Math.round(h / 32) * 32))
+    out.size = `${aw}x${ah}`
+  }
+  return out
+}
+
 const withCommon = (gen: NodeGen): Partial<TelaVideoRequest> => {
   // 选了配方就原样交给后端解析；没选配方才按路线过滤跨线残留
   const fromRecipe = !!gen.recipeId
@@ -92,6 +153,24 @@ const RECIPE_KEYS = [
   'upscaler_interval',
   'upscaler_color_fix',
   'upscaler_tile',
+  'latent_upscaler',
+  'latent_upscaler_mode',
+  'latent_upscaler_s1',
+  'latent_upscaler_s2',
+  'latent_upscaler_split_sigma',
+  'latent_upscaler_denoise',
+  'latent_upscaler_scale',
+  'controlnet',
+  'control_media',
+  'controlnet_strength',
+  'controlnet_start',
+  'controlnet_end',
+  'dials',
+  'extra_loras',
+  'spark_reblock_reuse',
+  'color_match',
+  'size',
+  'shots_split_export',
   'extra_args',
   'expert_override'
 ] as const
@@ -156,8 +235,22 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
       .filter(Boolean)
     const total = Number(gen.seconds) > 0 ? Number(gen.seconds) : 5
     const per = Number((total / Math.max(1, beats.length)).toFixed(2))
-    body.shots = (beats.length ? beats : [prompt]).map((p) => ({ prompt: p, seconds: Math.max(1, per) }))
+    const base = beats.length ? beats : [prompt]
+    // 「检测切镜」写入的 shotsPlan 带真实镜头长度；没有就用均分
+    const plan = Array.isArray(gen.shotsPlan) && gen.shotsPlan.length ? gen.shotsPlan : null
+    const all = plan
+      ? plan.map((s, i) => ({ prompt: base[i] ?? base[0], seconds: Math.max(1, Number(s.seconds) || per) }))
+      : base.map((p) => ({ prompt: p, seconds: Math.max(1, per) }))
+    // 单镜重抽：只把选中的那一镜交给后端（同一条底层链路，不改子模式，避免被当成新序列）
+    const only = Number(gen.shotOnly ?? 0)
+    if (only > 0 && only <= all.length) {
+      body.shots = [all[only - 1]]
+      body.prompt = all[only - 1].prompt
+    } else {
+      body.shots = all
+    }
     body.shots_follow_first = true
+    if (gen.shotsSplitExport) body.shots_split_export = true
   }
   // 局部重绘：原图 + 遮罩（Tela 侧只在 inpaint 子模式生效）
   if (submode === 'inpaint' && refs.canvas) {
@@ -168,6 +261,9 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     body.mask_feather = gen.maskFeather ?? 0
   }
   Object.assign(body, recipeBits(gen))
+  Object.assign(body, proBits(gen, refs, 'video'))
+  // 给了自定义尺寸就必须把画幅切成 custom，否则后端按「画幅 + 像素档」覆盖掉
+  if (body.size) body.aspect = 'custom'
   return body
 }
 
@@ -200,6 +296,8 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     body.mask_feather = gen.maskFeather ?? 0
   }
   Object.assign(body, recipeBits(gen))
+  Object.assign(body, proBits(gen, refs, 'image'))
+  if (body.size) body.aspect = 'custom'
   return body
 }
 
@@ -242,5 +340,7 @@ export function buildSwapRequest(gen: NodeGen, prompt: string, refs: RefBundle):
     batch_count: Math.max(1, Math.min(10, gen.batchCount || 1))
   }
   Object.assign(body, recipeBits(gen))
+  Object.assign(body, proBits(gen, refs, 'swap'))
+  if (body.size) body.aspect = 'custom'
   return body
 }

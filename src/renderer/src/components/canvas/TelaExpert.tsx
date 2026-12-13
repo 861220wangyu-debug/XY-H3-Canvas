@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { Icon } from '../Icon'
+import { useApp } from '../../lib/store'
 import type { NodeGen } from '@shared/types'
 import type { TelaScan } from '@shared/tela'
 
@@ -38,6 +39,8 @@ export function TelaExpert({
   const [open, setOpen] = useState(false)
   const rp = gen.recipeParams ?? {}
   const isImage = kind === 'image'
+  /** 本机算力：给 fp8 / fp4 这类要硬件档位的选项做提示，不让它默默选错 */
+  const gpuCc = Number(useApp((s) => s.tela?.env?.doctor?.gpu_cc ?? 0))
 
   // 默认收缩：展开时才拉一次模型清单
   useEffect(() => {
@@ -221,6 +224,12 @@ export function TelaExpert({
                     </option>
                   ))}
                 </select>
+                {/* fp8 注意力从 3090/4090 那一档（sm_89）才有硬件加速，3060 属于 sm_86，选了不加速还可能报错 */}
+                {gpuCc > 0 && gpuCc < 89 && (str('attn_quant') === 'fp8') && (
+                  <span className="mt-0.5 block text-[9px] leading-tight text-amber-300/80">
+                    本机算力 sm_{gpuCc}：fp8 注意力需 sm_89 及以上，选它会退回普通注意力
+                  </span>
+                )}
               </label>
               <label className={label}>
                 CUDA Graph
