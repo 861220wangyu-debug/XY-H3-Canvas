@@ -545,11 +545,42 @@ function registerIpc(): void {
     telaService.stopLogs()
     return true
   })
-  ipcMain.handle(IPC.telaUpdateStatus, async () => telaClient.updateStatus())
+  ipcMain.handle(IPC.telaUpdateStatus, async () => {
+    const s = await telaClient.updateStatus()
+    // Tela 自报的 supervised 只看环境变量：上次应用退出把 supervisor 杀掉后，
+    // 留下的 worker 仍然自称 supervised，点「重启并应用」就会把自己弄死且没人应用更新。
+    // 这里用「这个进程是不是我们拉起的」覆盖它，界面才不会骗人。
+    const owned = telaLauncher.owns()
+    return { ...s, supervised_reported: s.supervised, supervised: s.supervised && owned, owned }
+  })
   ipcMain.handle(IPC.telaUpdateCheck, async (_e, force?: boolean) => telaClient.updateCheck(!!force))
   ipcMain.handle(IPC.telaUpdatePrepare, async (_e, mirror?: string) => telaClient.updatePrepare(mirror))
-  ipcMain.handle(IPC.telaUpdateRestart, async () => telaClient.updateRestart())
-  ipcMain.handle(IPC.telaUpdateRollback, async (_e, backupName?: string) => telaClient.updateRollback(backupName))
+  ipcMain.handle(IPC.telaUpdateRestart, async () => telaLauncher.applyStudioUpdate())
+  ipcMain.handle(IPC.telaUpdateRollback, async (_e, backupName?: string) => {
+    // 不传就从备份列表里取最新的一个：Studio 的 /api/update/rollback 必须带文件名，
+    // 界面以前不带，按钮点了只会收到「备份文件名无效」。
+    let name = backupName
+    if (!name) {
+      const s = await telaClient.updateStatus().catch(() => null)
+      const cur = s?.current_version ?? ''
+      // Studio 返回的备份是 {name, version, created_at} 对象数组，不是文件名
+      const list = (s?.backups ?? [])
+        .map((b) => (typeof b === 'string' ? { name: b, version: '' } : b))
+        .filter((b) => b && b.name)
+        .sort((a, b) => a.name.localeCompare(b.name))
+      // 取「最新一个、版本号不等于当前版本」的备份，否则可能回滚到同一版
+      const pick = [...list].reverse().find((b) => {
+        const m = /backup_v([0-9]+\.[0-9]+\.[0-9]+)_/.exec(b.name)
+        return m && m[1] !== cur
+      })
+      name = pick?.name || (list.length ? list[list.length - 1].name : '')
+      if (!name) throw new Error('还没有可回滚的历史版本备份')
+    }
+    const r = (await telaClient.updateRollback(name)) as Record<string, unknown>
+    if (r && r['ok'] === false) throw new Error(String(r['error'] || '准备回滚包失败'))
+    // 回滚和更新一样只是「把包暂存好」，必须再走一次应用+重启，否则界面说重启了其实什么都没发生
+    return await telaLauncher.applyStudioUpdate()
+  })
   ipcMain.handle(IPC.telaUpdateSkip, async (_e, version: string) => telaClient.updateSkip(version))
 
   // Tela 引擎（后端 tela.exe + dll）自更新：Tela 自己的 /api/update 只管 studio，管不了引擎
@@ -590,12 +621,28 @@ function registerIpc(): void {
       )
     ])
   })
-  ipcMain.handle(IPC.telaEngineUpdate, async () => {
+  ipcMain.handle(IPC.telaEngineUpdate, async (_e, mirror?: string) => {
     const root = telaLauncher.resolveRoot()
     if (!root) throw new Error('找不到 Tela 运行时目录（tela\\run_tela.py）')
-    const r = await updateEngine(root, store.all().tela.baseUrl, emitEngine)
-    // 引擎换了，状态里的能力位要重新取
-    return { ...r, status: await telaService.status() }
+    // 先问队列：有任务在跑就别动 dll，替换会把正在渲染的任务弄崩
+    const q = await telaClient.queue().catch(() => null)
+    if (q && (q.active || (q.pending_count ?? 0) > 0)) {
+      throw new Error('Tela 还有生成任务在跑，等它跑完再更新引擎（此时替换 dll 会打断渲染）')
+    }
+    // 运行中的服务会用 bin\\tela.exe 和 dll：到替换那一步才停服（下载几分钟到几十分钟，别提前下线）
+    const wasOnline = !!(await telaLauncher.currentVersion())
+    try {
+      const r = await updateEngine(root, store.all().tela.baseUrl, emitEngine, {
+        beforeSwap: wasOnline ? () => telaLauncher.stopForMaintenance() : undefined,
+        mirror: String(mirror ?? '')
+      })
+      return { ...r, status: await telaService.status() }
+    } finally {
+      if (wasOnline) {
+        const started = await telaLauncher.start()
+        if (!started.ok) emitEngine({ phase: 'error', pct: 100, text: `引擎已替换，但服务没起来：${started.message}` })
+      }
+    }
   })
 
   // ---------- 项目 / 资产 ----------

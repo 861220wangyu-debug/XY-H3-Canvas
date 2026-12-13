@@ -125,14 +125,14 @@ const api = {
     updateStatus: (): Promise<import('@shared/tela').TelaUpdateStatus> => ipcRenderer.invoke(IPC.telaUpdateStatus),
     updateCheck: (force?: boolean): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateCheck, force),
     updatePrepare: (mirror?: string): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdatePrepare, mirror),
-    updateRestart: (): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateRestart),
-    updateRollback: (backupName?: string): Promise<Record<string, unknown>> =>
+    updateRestart: (): Promise<import('@shared/tela').TelaStudioApplyResult> => ipcRenderer.invoke(IPC.telaUpdateRestart),
+    updateRollback: (backupName?: string): Promise<import('@shared/tela').TelaStudioApplyResult> =>
       ipcRenderer.invoke(IPC.telaUpdateRollback, backupName),
     updateSkip: (version: string): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateSkip, version),
     /** 引擎（tela.exe + dll）自更新：查最新版 / 下载替换 */
     engineCheck: (): Promise<import('@shared/tela').EngineCheckResult> => ipcRenderer.invoke(IPC.telaEngineCheck),
-    engineUpdate: (): Promise<import('@shared/tela').EngineUpdateResult & { status?: BackendStatus }> =>
-      ipcRenderer.invoke(IPC.telaEngineUpdate),
+    engineUpdate: (mirror?: string): Promise<import('@shared/tela').EngineUpdateResult & { status?: BackendStatus }> =>
+      ipcRenderer.invoke(IPC.telaEngineUpdate, mirror),
     onEngine: (cb: (p: import('@shared/tela').EngineProgress) => void): (() => void) => {
       const handler = (_: unknown, p: import('@shared/tela').EngineProgress): void => cb(p)
       ipcRenderer.on(IPC.telaEngineEvent, handler)

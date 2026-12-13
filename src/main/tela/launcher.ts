@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn, execSync, type ChildProcess } from 'node:child_process'
+import { spawn, execFile, execSync, type ChildProcess } from 'node:child_process'
 import { app } from 'electron'
 
 /**
@@ -23,8 +23,9 @@ export function patchTelaUpdater(root: string): boolean {
     const callMark = `skipped.append(info.filename)  # ${UPDATER_PATCH_MARK}`
     const contMark = `continue  # ${UPDATER_PATCH_MARK}`
     const declMark = `skipped: list[str] = []  # ${UPDATER_PATCH_MARK}`
+    const rollMark = `require_core_files=(action != "rollback")  # ${UPDATER_PATCH_MARK}`
     const has = (m: string): boolean => src.includes(m)
-    if (has(callMark) && has(contMark) && has(declMark)) return false
+    if (has(callMark) && has(contMark) && has(declMark) && has(rollMark)) return false
 
     let next = src
     if (!has(callMark)) {
@@ -40,10 +41,19 @@ export function patchTelaUpdater(root: string): boolean {
       )
     }
     if (!has(declMark)) {
-      // 文件是 CRLF，必须用正则兼容两种换行
+      // 必须接在 entries 声明后面：后面还有 entry_sizes / total_uncompressed 两行，
+      // 早先按「entries 紧跟 total_uncompressed」匹配永远不中，skipped 就没定义，一旦遇到白名单外的文件直接 NameError
       next = next.replace(
-        /(entries: list\[str\] = \[\])(\r?\n)( *)total_uncompressed = 0/,
-        `$1$2$3${declMark}$2$3total_uncompressed = 0`
+        '    entries: list[str] = []',
+        `    entries: list[str] = []\n    ${declMark}`
+      )
+    }
+    if (!has(rollMark)) {
+      // 回滚到旧版时旧备份本来就没有后来新增的核心文件（如 h3_prompt_skill.py），
+      // 官方校验会把它们当「包不完整」拒绝，导致所有历史备份都回滚不了。
+      next = next.replace(
+        'require_core_files=True,',
+        rollMark
       )
     }
     if (next === src) return false
@@ -85,6 +95,15 @@ export function patchTelaCodePage(root: string): boolean {
   }
 }
 
+/** applyStudioUpdate 结果：verified=true 表示已经确认新版本在线 */
+export interface StudioApplyResult {
+  ok: boolean
+  from: string
+  to: string
+  verified: boolean
+  message: string
+}
+
 export class TelaLauncher {
   private child: ChildProcess | null = null
 
@@ -92,6 +111,198 @@ export class TelaLauncher {
     private baseUrl: () => string,
     private modelsDir: () => string | undefined = () => undefined
   ) {}
+
+  /** 当前这个 Tela 服务是不是本应用拉起的（有 supervisor 归我们管） */
+  owns(): boolean {
+    return !!(this.child && !this.child.killed)
+  }
+
+  private portNum(): number {
+    try {
+      return Number(new URL(this.baseUrl()).port || 17860)
+    } catch {
+      return 17860
+    }
+  }
+
+  private listeningPid(port: number): number {
+    if (process.platform !== 'win32') return 0
+    try {
+      const out = execSync('netstat -ano -p tcp', { encoding: 'utf8' })
+      const line = out.split(/\r?\n/).find((l) => new RegExp(`:${port}\\s+\\S+\\s+LISTENING`, 'i').test(l))
+      return line ? Number(line.trim().split(/\s+/).pop()) : 0
+    } catch {
+      return 0
+    }
+  }
+
+  private killTree(pid: number): void {
+    if (!pid) return
+    try {
+      execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore' })
+    } catch {
+      /* 进程可能已经退出 */
+    }
+  }
+
+  async currentVersion(): Promise<string> {
+    try {
+      const res = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
+      if (!res.ok) return ''
+      const j = (await res.json()) as { version?: string }
+      return j.version ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  /**
+   * 把这份 Tela 运行时相关的 python 进程全杀掉。
+   * run_tela.py 是 supervisor + worker 双层，worker 再套一层 venv 的 python 转发进程，
+   * 只按端口杀 listener 会漏掉 supervisor，它会用旧代码把 worker 再拉起来，
+   * 于是「停服」变成「停一秒又活了」，bin 一直被锁、替换必失败。
+   */
+  private killTelaProcesses(root: string): void {
+    if (process.platform !== 'win32') return
+    try {
+      const script = [
+        `$root = '${root.replace(/'/g, "''")}'`,
+        `Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'run_tela\\.py' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null }`
+      ].join('; ')
+      const enc = Buffer.from(script, 'utf16le').toString('base64')
+      execSync(`powershell.exe -NoProfile -NonInteractive -EncodedCommand ${enc}`, {
+        stdio: 'ignore',
+        timeout: 15_000
+      })
+    } catch {
+      /* 杀不干净还有端口那一路兜底 */
+    }
+  }
+
+  /** 等到 bin 里的 exe/dll 能改名，就说明没有进程还握着它们了 */
+  private async waitBinUnlocked(root: string, timeoutMs = 15_000): Promise<boolean> {
+    const names = ['tela.exe', 'tela.dll', 'h3.dll']
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      let free = true
+      for (const n of names) {
+        const f = path.join(root, 'bin', n)
+        if (!fs.existsSync(f)) continue
+        const probe = `${f}.unlock-probe`
+        try {
+          fs.renameSync(f, probe)
+          fs.renameSync(probe, f)
+        } catch {
+          free = false
+          break
+        }
+      }
+      if (free) return true
+      this.killTelaProcesses(root)
+      await new Promise((r) => setTimeout(r, 1500))
+    }
+    return false
+  }
+
+  /** 停服（连 supervisor + worker 一起），更新文件前必须先做，否则 Windows 会锁住 bin\\*.exe */
+  async stopForMaintenance(): Promise<void> {
+    const root = this.resolveRoot()
+    const port = this.portNum()
+    if (this.child) {
+      this.killTree(this.child.pid ?? 0)
+      try {
+        this.child.kill()
+      } catch {
+        /* 已经退出 */
+      }
+      this.child = null
+    }
+    // supervisor 可能是别的进程拉起的（上次退出留下的孤儿），按端口把所有 worker 清掉
+    for (let i = 0; i < 6; i += 1) {
+      const pid = this.listeningPid(port)
+      if (!pid) break
+      this.killTree(pid)
+      await new Promise((r) => setTimeout(r, 800))
+    }
+    // 端口清了不代表没进程：把这份运行时下的 run_tela.py 全收掉，别留 supervisor 复活
+    if (root) {
+      this.killTelaProcesses(root)
+      await this.waitBinUnlocked(root)
+    }
+    const deadline = Date.now() + 15_000
+    while (Date.now() < deadline) {
+      if (!(await this.currentVersion())) return
+      await new Promise((r) => setTimeout(r, 500))
+    }
+  }
+
+  private async waitVersion(before: string, timeoutMs: number): Promise<string> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1200))
+      const v = await this.currentVersion()
+      if (v && v !== before) return v
+    }
+    return ''
+  }
+
+  /**
+   * 应用 Studio 更新包并重启。
+   * 分两条路：
+   *   - 服务是本应用拉起的 → 交给 run_tela.py 的 supervisor（worker 以 42 退出，supervisor 应用后重拉）；
+   *   - 服务是外部/上次遗留的孤儿（supervisor 已死，只有 worker 还带着 TELA_SUPERVISED=1）→
+   *     这种 worker 收到重启只会自己退出、没人应用更新，最后服务彻底消失。这里直接由应用接管：
+   *     停服 → 跑 studio\\updater.py --apply → 重新拉起。
+   */
+  async applyStudioUpdate(): Promise<StudioApplyResult> {
+    const root = this.resolveRoot()
+    const before = await this.currentVersion()
+    if (!root) return { ok: false, from: before, to: before, verified: false, message: '找不到内置 Tela 运行时（tela\\run_tela.py）' }
+
+    if (this.owns()) {
+      try {
+        await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/update/restart`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(15_000)
+        })
+      } catch {
+        /* 服务在读响应前退出是正常现象 */
+      }
+      const after = await this.waitVersion(before, 240_000)
+      if (after) {
+        return {
+          ok: true,
+          from: before,
+          to: after,
+          verified: true,
+          message: `已更新到 v${after}，Tela 已自动重启`
+        }
+      }
+      // 自家 supervisor 也没把新版拉起来（比如 pip 卡住/新版启动就崩），继续走下面的接管流程
+    }
+
+    await this.stopForMaintenance()
+    const py = this.pythonCandidates(root)[0]
+    if (!py) throw new Error('找不到可用的 Python，无法应用更新')
+    await new Promise<void>((resolve, reject) => {
+      execFile(py.cmd, [...py.args, 'studio/updater.py', '--apply', '--root', root], { cwd: root, timeout: 480_000, windowsHide: true }, (err, stdout, stderr) => {
+        if (err) reject(new Error(`应用更新失败：${String(stderr || stdout || err.message).trim().slice(-300)}`))
+        else resolve()
+      })
+    })
+    const started = await this.start()
+    if (!started.ok) return { ok: false, from: before, to: before, verified: false, message: `更新已应用，但服务没起来：${started.message}` }
+    const after = await this.currentVersion()
+    return {
+      ok: true,
+      from: before,
+      to: after,
+      verified: !!after && after !== before,
+      message: after && after !== before ? `已更新到 v${after}` : `更新已应用（当前版本 v${after || '未知'}），服务已重启`
+    }
+  }
 
   /** 把用户选的模型目录写进内置 Tela 的 studio_config.json（服务没起也能生效） */
   private applyModelsDir(root: string): void {

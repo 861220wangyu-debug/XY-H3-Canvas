@@ -3,7 +3,7 @@ import path from 'node:path'
 import https from 'node:https'
 import http from 'node:http'
 import crypto from 'node:crypto'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, execSync, spawn } from 'node:child_process'
 import { dohAgentFor, proxyAgentFor } from '../net/proxy'
 import { requestJson } from '../http'
 import { patchTelaCodePage } from './launcher'
@@ -70,45 +70,398 @@ function httpGetJson(url: string, timeoutMs = 20_000): Promise<Record<string, un
   })
 }
 
-function downloadFile(url: string, dest: string, onProgress: (received: number, total: number) => void): Promise<void> {
+/**
+ * 引擎包 600MB，本机网络到 GitHub 常常只有几十 KB/s 且一断线就得从头下。
+ * 这里做两件事：断点续传（.part + Range）和加速前缀（沿用 Studio 配置里的 update_mirror）。
+ * 传输中途 45 秒没收到字节就报明确错误，别让按钮在那里无声地转半小时。
+ */
+function normalizeMirror(raw: string): string {
+  const v = raw.trim()
+  if (!v) return ''
+  const probe = v.replace('{url}', 'https://github.com/x')
+  if (!probe.startsWith('https://') && !probe.startsWith('http://127.0.0.1') && !probe.startsWith('http://localhost')) return ''
+  return v.includes('{url}') ? v : v.endsWith('/') ? v : `${v}/`
+}
+
+function mirrorPrefix(root: string, override?: string): string {
+  const fromUi = normalizeMirror(String(override ?? ''))
+  if (fromUi) return fromUi
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(root, 'studio_config.json'), 'utf8')) as Record<string, unknown>
+    return normalizeMirror(String(cfg['update_mirror'] ?? ''))
+  } catch {
+    return ''
+  }
+}
+
+function applyMirror(url: string, mirror: string): string {
+  if (!mirror) return url
+  return mirror.includes('{url}') ? mirror.replace('{url}', url) : mirror + url
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * 内置加速前缀。实测本机直连 GitHub 只有 80KB/s 上下（600MB 要两个小时），
+ * 而 GitHub 加速前缀能到 4MB/s 以上。前缀只是传输通道，内容仍按官方 sha256 校验，
+ * 校验不过就删包重来，不存在“镜像给错文件”的风险。
+ */
+const DEFAULT_MIRRORS = [
+  'https://gh-proxy.org/',
+  'https://hk.gh-proxy.com/',
+  'https://gh-proxy.com/',
+  'https://ghproxy.net/'
+]
+
+function mirrorCandidates(root: string, override?: string): string[] {
+  const out: string[] = []
+  const add = (v: string): void => {
+    const m = normalizeMirror(v)
+    if (m && !out.includes(m)) out.push(m)
+  }
+  add(String(override ?? ''))
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(root, 'studio_config.json'), 'utf8')) as Record<string, unknown>
+    add(String(cfg['update_mirror'] ?? ''))
+  } catch {
+    /* 没配置就没有 */
+  }
+  for (const m of DEFAULT_MIRRORS) add(m)
+  return out
+}
+
+function curlExe(): string {
+  if (process.platform !== 'win32') return ''
+  try {
+    const out = execSync('where curl.exe', { encoding: 'utf8', windowsHide: true })
+    return (
+      out
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean) ?? ''
+    )
+  } catch {
+    return ''
+  }
+}
+
+/** 用 curl 试传 1MB 量一下速度（%{speed_download} 是字节/秒） */
+function mirrorSpeed(url: string, seconds = 4): Promise<number> {
+  const curl = curlExe()
+  if (!curl) return Promise.resolve(0)
+  return new Promise((resolve) => {
+    execFile(
+      curl,
+      ['-sSL', '--max-time', String(seconds), '-r', '0-1048575', '-o', 'NUL', '-w', '%{speed_download}', url],
+      { timeout: (seconds + 3) * 1000, windowsHide: true, maxBuffer: 64 * 1024 },
+      (_e, stdout) => {
+        const v = Number(String(stdout).trim())
+        resolve(Number.isFinite(v) && v > 0 ? v : 0)
+      }
+    )
+  })
+}
+
+/**
+ * 单次 curl 下载：-C - 续传，--speed-limit 防止“连着但不给数据”把界面挂在转圈上。
+ * 退出码 33 表示服务端不认 Range（续传的包要作废重下），单独标出来。
+ */
+function curlDownload(
+  url: string,
+  part: string,
+  total: number,
+  onProgress: (received: number, total: number) => void
+): Promise<{ ok: boolean; noResume: boolean; msg: string }> {
+  const curl = curlExe()
+  return new Promise((resolve) => {
+    if (!curl) {
+      resolve({ ok: false, noResume: false, msg: '系统没有 curl' })
+      return
+    }
+    let settled = false
+    const fin = (r: { ok: boolean; noResume: boolean; msg: string }): void => {
+      if (settled) return
+      settled = true
+      resolve(r)
+    }
+    const p = spawn(
+      curl,
+      [
+        '-sSL',
+        '--fail',
+        '--connect-timeout',
+        '25',
+        '--speed-limit',
+        '20480',
+        '--speed-time',
+        '120',
+        '-C',
+        '-',
+        '-o',
+        part,
+        url
+      ],
+      { windowsHide: true }
+    )
+    let errTail = ''
+    p.stderr.on('data', (c: Buffer) => {
+      errTail = (errTail + c.toString('utf8')).slice(-400)
+    })
+    const samples: Array<{ t: number; size: number }> = []
+    const startedAt = Date.now()
+    const tick = setInterval(() => {
+      let size = 0
+      try {
+        size = fs.statSync(part).size
+      } catch {
+        return
+      }
+      onProgress(size, total)
+      const now = Date.now()
+      samples.push({ t: now, size })
+      while (samples.length > 2 && now - samples[0].t > 12_000) samples.shift()
+      // 跑够 20 秒还只有几百 KB/s：这条通道没必要死等，掐掉换下一条（已下的字节保留，能续传）
+      if (now - startedAt < 20_000) return
+      const first = samples[0]
+      const dt = (now - first.t) / 1000
+      if (dt <= 0) return
+      const speed = (size - first.size) / dt
+      if (speed < 500 * 1024) {
+        clearInterval(tick)
+        try {
+          p.kill()
+        } catch {
+          /* 已经退了 */
+        }
+        fin({ ok: false, noResume: false, msg: `这条通道只有 ${(speed / 1024).toFixed(0)}KB/s，换下一条` })
+      }
+    }, 700)
+    p.on('error', (e) => {
+      clearInterval(tick)
+      fin({ ok: false, noResume: false, msg: e.message })
+    })
+    p.on('close', (code) => {
+      clearInterval(tick)
+      const size = fs.existsSync(part) ? fs.statSync(part).size : 0
+      if (code === 0 && (total <= 0 || size >= total)) {
+        fin({ ok: true, noResume: false, msg: '' })
+        return
+      }
+      fin({
+        ok: false,
+        noResume: code === 33,
+        msg: `curl 退出码 ${code}${errTail ? `：${errTail.trim().split(/\r?\n/).pop()}` : ''}`
+      })
+    })
+  })
+}
+
+async function downloadWithResume(
+  assetUrl: string,
+  dest: string,
+  root: string,
+  onProgress: (received: number, total: number) => void,
+  mirrorOverride?: string,
+  total = 0,
+  onSource?: (label: string) => void
+): Promise<void> {
+  const part = `${dest}.part`
+  const curl = curlExe()
+  if (!curl) {
+    // 非 Windows 或没有 curl：退回原来的 Node 下载
+    await downloadWithNodeResume(assetUrl, dest, root, onProgress, mirrorOverride)
+    return
+  }
+
+  const mirrors = mirrorCandidates(root, mirrorOverride)
+  const urls: string[] = []
+  if (mirrors.length) {
+    const probed = await Promise.all(
+      mirrors.map(async (m) => ({ url: applyMirror(assetUrl, m), speed: await mirrorSpeed(applyMirror(assetUrl, m)) }))
+    )
+    probed.sort((a, b) => b.speed - a.speed)
+    const best = probed[0]
+    if (best && best.speed >= 500 * 1024) {
+      urls.push(best.url)
+      const host = (() => {
+        try {
+          return new URL(best.url).host
+        } catch {
+          return '加速通道'
+        }
+      })()
+      onSource?.(`${host}（${(best.speed / 1048576).toFixed(1)}MB/s）`)
+    }
+    // 最快的那个也不给力就再留一条备份通道，最后才是直连
+    for (const p of probed.slice(0, 2)) {
+      if (p.speed > 0 && !urls.includes(p.url)) urls.push(p.url)
+    }
+  }
+  urls.push(assetUrl)
+
+  // 上次已经下满：直接改名交差
+  if (total > 0 && fs.existsSync(part) && fs.statSync(part).size >= total) {
+    fs.rmSync(dest, { force: true })
+    fs.renameSync(part, dest)
+    return
+  }
+
+  let lastErr = ''
+  // 两轮：第一轮按速度挑通道，全都败了再回来重试一轮（此时 part 里已有进度，能续传）
+  for (let round = 0; round < 2; round += 1) {
+    for (const url of urls) {
+      const before = fs.existsSync(part) ? fs.statSync(part).size : 0
+      const r = await curlDownload(url, part, total, onProgress)
+      if (r.ok) {
+        fs.rmSync(dest, { force: true })
+        fs.renameSync(part, dest)
+        return
+      }
+      if (r.noResume) fs.rmSync(part, { force: true })
+      lastErr = r.msg
+      const after = fs.existsSync(part) ? fs.statSync(part).size : 0
+      if (after > before) await sleep(1200)
+    }
+    if (round === 0) await sleep(1500)
+  }
+  const have = fs.existsSync(part) ? fs.statSync(part).size : 0
+  throw new Error(
+    `引擎包下载中断（已下 ${(have / 1048576).toFixed(0)}MB，保留在 ${path.basename(part)}，重试会接着下）：${lastErr}。` +
+      '如果一直卡住，在「GitHub 加速前缀」里填一个能用的通道（如 https://gh-proxy.org/）再试。'
+  )
+}
+
+/** 单次「续传一段」：从 part 现有大小往下写，写完核对总字节数 */
+function downloadOnce(
+  url: string,
+  part: string,
+  onProgress: (received: number, total: number) => void
+): Promise<{ complete: boolean; received: number; total: number; stopped: boolean }> {
   return new Promise((resolve, reject) => {
-    let hops = 0
-    const go = async (u: string): Promise<void> => {
-      // 有代理走代理；无代理时优先用 DoH 解析出的真实 IP 直连（系统 DNS 常被污染）
+    const start = fs.existsSync(part) ? fs.statSync(part).size : 0
+    const go = async (u: string, hops = 0): Promise<void> => {
+      if (hops > 6) return reject(new Error('下载重定向过多'))
       const agent = (await proxyAgentFor(u)) ?? (await dohAgentFor(u))
       const req = https.get(
         u,
-        { agent: agent ?? undefined, headers: { 'User-Agent': 'TWY-Canvas' }, timeout: 60_000 },
+        {
+          agent: agent ?? undefined,
+          headers: {
+            'User-Agent': 'TWY-Canvas',
+            ...(start > 0 ? { Range: `bytes=${start}-` } : {})
+          }
+        },
         (res) => {
           const code = res.statusCode ?? 0
           if (code >= 300 && code < 400 && res.headers.location) {
             res.resume()
-            if (++hops > 6) return reject(new Error('下载重定向过多'))
-            go(new URL(res.headers.location, u).toString()).then(resolve, reject)
+            go(new URL(res.headers.location, u).toString(), hops + 1).then(undefined, reject)
             return
           }
-          if (code !== 200) {
+          if (!(code === 200 || code === 206)) {
             res.resume()
             return reject(new Error(`下载失败 HTTP ${code}`))
           }
-          const total = Number(res.headers['content-length'] ?? 0)
-          let received = 0
-          const out = fs.createWriteStream(dest)
+          // 服务器不认 Range 就重头来
+          let received = code === 206 ? start : 0
+          if (code === 200 && start > 0) {
+            try {
+              fs.rmSync(part, { force: true })
+            } catch {
+              /* 删不掉就让写入失败报出来 */
+            }
+          }
+          const range = /bytes\s+\d+-\d+\/(\d+)/i.exec(String(res.headers['content-range'] ?? ''))
+          const total = range
+            ? Number(range[1])
+            : Number(res.headers['content-length'] ?? 0) + (code === 206 ? start : 0)
+          const out = fs.createWriteStream(part, { flags: code === 206 ? 'a' : 'w' })
+          let lastDataAt = Date.now()
+          let done = false
+          const tick = setInterval(() => {
+            if (done) return
+            if (Date.now() - lastDataAt > 45_000) {
+              clearInterval(tick)
+              req.destroy(new Error('45 秒没有收到数据（GitHub 直连被卡住）'))
+            }
+          }, 5_000)
           res.on('data', (c: Buffer) => {
             received += c.length
+            lastDataAt = Date.now()
             onProgress(received, total)
           })
           res.pipe(out)
-          out.on('finish', () => out.close(() => resolve()))
-          out.on('error', reject)
-          res.on('error', reject)
+          out.on('finish', () => {
+            done = true
+            clearInterval(tick)
+            out.close(() => {
+              const size = fs.existsSync(part) ? fs.statSync(part).size : 0
+              resolve({ complete: total > 0 && size >= total, received: size, total, stopped: false })
+            })
+          })
+          out.on('error', (e) => {
+            done = true
+            clearInterval(tick)
+            reject(e)
+          })
+          res.on('error', (e) => {
+            done = true
+            clearInterval(tick)
+            out.end()
+            reject(e)
+          })
         }
       )
-      req.on('timeout', () => req.destroy(new Error('下载超时（60s 无数据）')))
       req.on('error', reject)
     }
     void go(url).catch(reject)
   })
+}
+
+async function downloadWithNodeResume(
+  assetUrl: string,
+  dest: string,
+  root: string,
+  onProgress: (received: number, total: number) => void,
+  mirrorOverride?: string
+): Promise<void> {
+  const part = `${dest}.part`
+  const mirror = mirrorPrefix(root, mirrorOverride)
+  const candidates = mirror ? [applyMirror(assetUrl, mirror), assetUrl] : [assetUrl]
+  let lastErr = ''
+  let blocked = false
+  for (const url of candidates) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const before = fs.existsSync(part) ? fs.statSync(part).size : 0
+      try {
+        const r = await downloadOnce(url, part, onProgress)
+        if (r.complete) {
+          fs.rmSync(dest, { force: true })
+          fs.renameSync(part, dest)
+          return
+        }
+        lastErr = `只下到 ${(r.received / 1048576).toFixed(0)}MB / ${(r.total / 1048576).toFixed(0)}MB 就停了`
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e)
+        const after = fs.existsSync(part) ? fs.statSync(part).size : 0
+        // 一个字节都没拿到 = 网络这条路径被卡死，换源后仍然没有就整体放弃，别让按钮空转十几分钟
+        if (after === before) {
+          if (attempt === 0) break
+          blocked = true
+          break
+        }
+        // 明确是「没数据」就换下一个源（镜像 / 直连），别再原地重试
+        if (lastErr.includes('45 秒没有收到数据') || lastErr.includes('HTTP 4')) break
+      }
+      await sleep(3000)
+    }
+    if (blocked) break
+  }
+  const have = fs.existsSync(part) ? fs.statSync(part).size : 0
+  throw new Error(
+    `引擎包下载中断（已下 ${(have / 1048576).toFixed(0)}MB，保留在 ${path.basename(part)}，重试会接着下）：${lastErr}。` +
+      (mirrorOverride ? '' : '如果一直卡住，在「GitHub 加速前缀」里填一个能用的通道（如 https://hk.gh-proxy.com/）再试。')
+  )
 }
 
 function sha256File(file: string): Promise<string> {
@@ -210,8 +563,30 @@ async function assertIdle(baseUrl: string): Promise<void> {
   }
 }
 
-function swapDir(root: string, name: string, stage: string, suffix: string): { live: string; bak: string } | null {
-  const from = path.join(stage, name)
+/** 换目录前最后一道闸：bin 里的文件能改名，才说明没有进程握着它们 */
+async function assertBinUnlocked(root: string, timeoutMs = 12_000): Promise<void> {
+  const names = ['tela.exe', 'tela.dll', 'h3.dll']
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    let free = true
+    for (const n of names) {
+      const f = path.join(root, 'bin', n)
+      if (!fs.existsSync(f)) continue
+      try {
+        fs.renameSync(f, `${f}.probe`)
+        fs.renameSync(`${f}.probe`, f)
+      } catch {
+        free = false
+        break
+      }
+    }
+    if (free) return
+    await sleep(1500)
+  }
+  throw new Error('bin 里的 tela.exe / dll 还被进程占用（旧服务没退干净），先关掉 Tela 再更新')
+}
+
+function swapDir(root: string, name: string, stage: string, suffix: string): { live: string; bak: string } | null {  const from = path.join(stage, name)
   if (!fs.existsSync(from)) return null
   const live = path.join(root, name)
   const bak = path.join(root, `${name}.old-${suffix}`)
@@ -230,12 +605,13 @@ function swapDir(root: string, name: string, stage: string, suffix: string): { l
 export async function updateEngine(
   root: string,
   baseUrl: string,
-  onProgress: (p: EngineProgress) => void
+  onProgress: (p: EngineProgress) => void,
+  opts: { beforeSwap?: () => Promise<void>; mirror?: string } = {}
 ): Promise<EngineUpdateResult> {
   if (engineUpdating) throw new Error('引擎更新正在进行中，请等当前流程结束')
   engineUpdating = true
   try {
-    return await runUpdateEngine(root, baseUrl, onProgress)
+    return await runUpdateEngine(root, baseUrl, onProgress, opts)
   } finally {
     engineUpdating = false
   }
@@ -244,7 +620,8 @@ export async function updateEngine(
 async function runUpdateEngine(
   root: string,
   baseUrl: string,
-  onProgress: (p: EngineProgress) => void
+  onProgress: (p: EngineProgress) => void,
+  opts: { beforeSwap?: () => Promise<void>; mirror?: string }
 ): Promise<EngineUpdateResult> {
   onProgress({ phase: 'check', pct: 0, text: '查询 sfumato-ai/tela 最新版…' })
   const info = await checkEngine(root)
@@ -274,19 +651,31 @@ async function runUpdateEngine(
     }
   }
   if (needDownload) {
-    onProgress({ phase: 'download', pct: 0, text: `下载 ${info.assetName}（${Math.round(info.assetSize / 1048576)}MB）…` })
-    let last = 0
-    await downloadFile(info.assetUrl, zipPath, (received, total) => {
-      const now = Date.now()
-      if (now - last < 500) return
-      last = now
-      const pct = total ? Math.round((received / total) * 100) : 0
-      onProgress({
-        phase: 'download',
-        pct,
-        text: `下载引擎 ${info.latest}：${(received / 1048576).toFixed(0)}/${(total / 1048576).toFixed(0)}MB`
-      })
+    onProgress({
+      phase: 'download',
+      pct: 0,
+      text: `下载 ${info.assetName}（${Math.round(info.assetSize / 1048576)}MB），正在选最快通道…`
     })
+    let last = 0
+    await downloadWithResume(
+      info.assetUrl,
+      zipPath,
+      root,
+      (received, total) => {
+        const now = Date.now()
+        if (now - last < 500) return
+        last = now
+        const pct = total ? Math.round((received / total) * 100) : 0
+        onProgress({
+          phase: 'download',
+          pct,
+          text: `下载引擎 ${info.latest}：${(received / 1048576).toFixed(0)}/${(total / 1048576).toFixed(0)}MB`
+        })
+      },
+      opts.mirror,
+      info.assetSize,
+      (label) => onProgress({ phase: 'download', pct: 0, text: `走加速通道 ${label}，开始下载 ${info.latest}…` })
+    )
   }
 
   onProgress({ phase: 'verify', pct: 100, text: '校验 SHA-256…' })
@@ -308,6 +697,12 @@ async function runUpdateEngine(
   }
 
   onProgress({ phase: 'swap', pct: 80, text: '替换 bin / assets / presets（旧版改名备份）…' })
+  // 到这一步才需要停服：下载/解压/自检期间服务照常可用，不必提前下线
+  if (opts.beforeSwap) {
+    onProgress({ phase: 'stop', pct: 80, text: '先停掉 Tela 服务，释放 bin 里的 tela.exe 与 dll…' })
+    await opts.beforeSwap()
+  }
+  await assertBinUnlocked(root)
   const suffix = info.current || 'unknown'
   const backups: string[] = []
   const done: Array<{ live: string; bak: string }> = []

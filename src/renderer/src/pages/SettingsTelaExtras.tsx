@@ -626,6 +626,12 @@ export function UpdateTab(): JSX.Element {
   const [eng, setEng] = useState<EngineCheckResult | null>(null)
   const [engProg, setEngProg] = useState<EngineProgress | null>(null)
   const [appVer, setAppVer] = useState('')
+  const [mirror, setMirror] = useState('')
+
+  // GitHub 直连在本机经常读不到数据，给一个可填的加速前缀（Studio 用 update_mirror 字段）
+  useEffect(() => {
+    setMirror((prev) => prev || String(status?.update_mirror ?? ''))
+  }, [status?.update_mirror])
 
   useEffect(() => {
     void window.api.system
@@ -642,6 +648,13 @@ export function UpdateTab(): JSX.Element {
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
+  }
+
+  // 更新过程里服务会被停掉再拉起来，顶栏那个「Tela 离线」不会自己恢复（已经不做轮询了），
+  // 所以每次重启后主动回读一次状态
+  const refreshTela = async (): Promise<void> => {
+    const s = await window.api.tela.status().catch(() => null)
+    if (s) useApp.getState().setTelaStatus(s)
   }
 
   useEffect(() => {
@@ -688,18 +701,39 @@ export function UpdateTab(): JSX.Element {
   // 以前这里等返回就报成功，任务其实还在跑，pending_apply 一直 false，看起来就是「点了没反应」。
   const doPrepare = (): Promise<void> =>
     run('prepare', async () => {
-      const r = (await window.api.tela.updatePrepare(status?.update_mirror || '')) as Record<string, unknown>
-      if (r && r['ok'] === false) {
-        throw new Error(String(r['error'] || r['message'] || '下载失败，看看 tela 服务日志'))
-      }
-      const deadline = Date.now() + 6 * 60 * 1000
-      let last = await window.api.tela.task()
-      while (last.running && Date.now() < deadline) {
+      const waitTask = async (): Promise<TelaTaskState> => {
+        const deadline = Date.now() + 6 * 60 * 1000
+        let last = await window.api.tela.task()
+        while (last.running && Date.now() < deadline) {
+          setTask(last)
+          await new Promise((res) => setTimeout(res, 700))
+          last = await window.api.tela.task()
+        }
         setTask(last)
-        await new Promise((res) => setTimeout(res, 700))
-        last = await window.api.tela.task()
+        return last
       }
-      setTask(last)
+      const prepareOnce = async (mirrorUsed: string): Promise<TelaTaskState> => {
+        const r = (await window.api.tela.updatePrepare(mirrorUsed)) as Record<string, unknown>
+        if (r && r['ok'] === false) {
+          throw new Error(String(r['error'] || r['message'] || '下载失败，看看 tela 服务日志'))
+        }
+        return await waitTask()
+      }
+
+      let usedMirror = mirror.trim()
+      let last = await prepareOnce(usedMirror)
+      // 直连经常 30s 读超时：没填前缀就依次换几个加速通道重试，成了就把它留在输入框里，下次不用再等
+      if (!last.running && !usedMirror && last.last_error) {
+        for (const m of ['https://gh-proxy.org/', 'https://hk.gh-proxy.com/', 'https://gh-proxy.com/']) {
+          toast(`直连失败，改用 ${m} 重试…`, 'info')
+          last = await prepareOnce(m)
+          if (!last.last_error) {
+            usedMirror = m
+            setMirror(m)
+            break
+          }
+        }
+      }
       const st = await window.api.tela.updateStatus()
       setStatus(st)
       setCheck((st.last_check as Record<string, unknown> | null) ?? null)
@@ -708,25 +742,12 @@ export function UpdateTab(): JSX.Element {
       if (!st.pending_apply) {
         throw new Error('后台任务结束了，但没有生成待应用的更新包，请查看 Tela 日志里的 update 记录')
       }
-      // 下好就直接应用：Tela 是 supervisor 模式，restart 会让它以 42 退出、被拉起后就是新版
-      let restarted = false
-      try {
-        const rr = (await window.api.tela.updateRestart()) as Record<string, unknown>
-        restarted = Boolean(rr && (rr['restarting'] || rr['ok']))
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e)
-        // 服务在写回响应前就退出时，HTTP 会直接断连，这种情况其实已经重启了
-        if (/ECONNRESET|socket hang up|aborted|ECONNREFUSED|fetch failed|terminated/i.test(msg)) {
-          restarted = true
-        } else {
-          throw new Error(`触发重启失败：${msg}`)
-        }
-      }
-      if (!restarted) throw new Error('触发重启失败，手动点「重启并应用」再试')
-      const ver = await waitTelaRestart(latest)
-      if (!ver) {
-        throw new Error('更新已暂存并触发重启，但 2 分钟内没等到新版起来，稍后刷新这个页面看看')
-      }
+      // 下载完直接应用：主进程会自己判断该走 supervisor 还是接管（外部启动的孤儿进程点重启只会自杀）
+      const rr = await window.api.tela.updateRestart()
+      if (!rr.ok) throw new Error(rr.message || '应用更新失败')
+      await load()
+      await refreshTela()
+      const ver = rr.to || ''
       try {
         // 重启后 last_check 还是旧缓存，不刷新的话按钮会一直显示「有更新」
         const c = await window.api.tela.updateCheck(true)
@@ -734,23 +755,9 @@ export function UpdateTab(): JSX.Element {
       } catch {
         /* 刷新失败不影响更新结果 */
       }
-      return { message: `已更新到 v${ver}，Tela 已自动重启` }
+      return { message: rr.verified ? `已更新到 v${ver}，Tela 已自动重启` : rr.message || `更新已应用${ver ? `（v${ver}）` : ''}` }
     })
 
-  // 重启期间 HTTP 会连续失败，这里一路重试，直到版本号对上新版
-  const waitTelaRestart = async (want: string): Promise<string> => {
-    for (let i = 0; i < 150; i += 1) {
-      await new Promise((res) => setTimeout(res, 800))
-      try {
-        const s = await window.api.tela.updateStatus()
-        setStatus(s)
-        if (s.current_version && (!want || s.current_version === want)) return s.current_version
-      } catch {
-        /* Tela 还没起来 */
-      }
-    }
-    return ''
-  }
   const latest = String(check?.['latest_version'] ?? '')
   const available = Boolean(check?.['update_available'])
   const pending = Boolean(status?.pending_apply)
@@ -761,7 +768,7 @@ export function UpdateTab(): JSX.Element {
       <div>
         <div className="text-[14px] font-semibold">版本与更新</div>
         <div className="mt-0.5 text-[11.5px] text-muted">
-          “前端”是 Tela Studio 的工作台代码，“后端”是 tela 引擎可执行文件。更新走 Tela 自己的 `/api/update/*`（只有 Tela 以 supervisor 模式启动时才能自动重启应用）。
+          “前端”是 Tela Studio 的工作台代码，“后端”是 tela 引擎可执行文件。更新走 Tela 自己的 `/api/update/*`；服务不是本应用拉起时，会先停服、应用更新包、再把服务拉起来。
         </div>
       </div>
 
@@ -781,7 +788,15 @@ export function UpdateTab(): JSX.Element {
           </div>
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
-          <Tag tone={status?.supervised ? 'ok' : 'default'}>{status?.supervised ? 'supervisor 模式' : '非 supervisor（不能自动重启）'}</Tag>
+          <Tag tone={status?.supervised ? 'ok' : status ? 'warn' : 'default'}>
+            {!status
+              ? '读取服务状态…'
+              : status.supervised
+                ? 'supervisor 模式'
+                : status.owned
+                  ? 'supervisor 未就绪'
+                  : '外部启动（更新时自动接管）'}
+          </Tag>
           <Tag tone={status?.git_managed ? 'warn' : 'default'}>{status?.git_managed ? 'Git 仓库（只能 git pull）' : '分发版'}</Tag>
           <Tag tone={pending ? 'warn' : 'default'}>{pending ? '有待应用的更新' : '无待应用更新'}</Tag>
           <Tag>{status?.backups?.length ?? 0} 个备份</Tag>
@@ -830,7 +845,9 @@ export function UpdateTab(): JSX.Element {
                   void run('restart', async () => {
                     const r = await window.api.tela.updateRestart()
                     await load()
-                    return { message: `已应用 ${latest || '新版'}，Tela 正在重启` }
+                    await refreshTela()
+                    if (!r.ok) throw new Error(r.message || '应用更新失败')
+                    return { message: r.message || `已应用更新${r.to ? `（v${r.to}）` : ''}，Tela 已重启` }
                   })
                 }
               >
@@ -856,7 +873,9 @@ export function UpdateTab(): JSX.Element {
             onClick={() => void run('rollback', async () => {
             const r = await window.api.tela.updateRollback()
             await load()
-            return { message: '已回滚上一版，Tela 正在重启' }
+            await refreshTela()
+            if (!r.ok) throw new Error(r.message || '回滚失败')
+            return { message: r.message || `已回滚${r.to ? `到 v${r.to}` : '上一版'}，Tela 已重启` }
           })}>
             回滚上一版
           </Button>
@@ -873,9 +892,23 @@ export function UpdateTab(): JSX.Element {
             跳过此版本
           </Button>
         </div>
+        <div className="mt-3 flex items-center gap-2">
+          <span className="shrink-0 text-[10.5px] text-white/40">加速前缀</span>
+          <input
+            value={mirror}
+            onChange={(e) => setMirror(e.target.value)}
+            placeholder="留空 = 自动选最快通道；也可手填，如 https://hk.gh-proxy.com/"
+            className="h-7 flex-1 rounded-md border border-white/10 bg-black/30 px-2 text-[11px] text-white/80 outline-none placeholder:text-white/25 focus:border-[#7c5cff]/60"
+          />
+          {mirror ? (
+            <Button variant="ghost" onClick={() => setMirror('')}>
+              清空
+            </Button>
+          ) : null}
+        </div>
         {pending && !task?.running && (
           <div className="mt-3 rounded-lg bg-emerald-400/10 px-3 py-2 text-[11.5px] text-emerald-200/85">
-            更新包已下载并校验通过，暂存在 tela\updates。点「重启并应用」即可生效。
+            更新包已下载并校验通过，暂存在 tela\outputs\cache\updates。点「重启并应用」即可生效。
           </div>
         )}
         {task?.running && (
@@ -889,13 +922,17 @@ export function UpdateTab(): JSX.Element {
           <div className="mt-3 rounded-lg bg-rose-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-rose-200/90">
             上次更新失败：{task.last_error}
             <div className="mt-1 text-rose-200/60">
-              这是 Tela 上游发布包的问题（包里带了 studio_config.json、__pycache__ 这类白名单外的文件），不是你机器的问题。
-              可以先「跳过此版本」，等开发者重发。
+              {/白名单|不在允许|无效路径|包含|包内/.test(task.last_error)
+                ? '这是 Tela 上游发布包的内容问题（带了白名单外的文件），不是你的机器问题，可以先「跳过此版本」。'
+                : /timeout|timed out|超时|connection|network|SSL|EOF|reset|拒绝/i.test(task.last_error)
+                  ? '下载没拿到数据，是网络到 GitHub 的问题。留空会自动选最快通道，也可以手填加速前缀（例如 https://hk.gh-proxy.com/）再点「下载并暂存」。'
+                  : '可以再点一次「下载并暂存」重试；还不行就展开下面的 Tela 日志看 update 任务的具体报错。'}
             </div>
           </div>
         )}
         <div className="mt-3 text-[10.5px] leading-relaxed text-white/35">
-          更新会先校验官方 SHA-256，再备份当前版本到 tela\backups；配置、模型、输出不受影响。非 supervisor 模式（例如自己用 bat 启动）需要手动关掉服务再启动。
+          更新会先校验官方 SHA-256，再备份当前版本到 tela\outputs\cache\backups；配置、模型、输出不受影响。
+          服务是外部启动（自己用 bat 开的）时会先停服、应用、再拉起来，不需要手动关。
         </div>
       </div>
 
@@ -962,7 +999,7 @@ export function UpdateTab(): JSX.Element {
               loading={busy === 'engineUpdate'}
               onClick={() =>
                 void run('engineUpdate', async () => {
-                  const r = await window.api.tela.engineUpdate()
+                  const r = await window.api.tela.engineUpdate(mirror.trim())
                   if (r.status) useApp.getState().setTelaStatus(r.status)
                   const c = await window.api.tela.engineCheck()
                   setEng(c)

@@ -307,7 +307,7 @@ export interface EngineCheckResult {
 }
 
 export interface EngineProgress {
-  phase: 'check' | 'download' | 'verify' | 'extract' | 'selfcheck' | 'swap' | 'done' | 'error'
+  phase: 'check' | 'download' | 'verify' | 'extract' | 'selfcheck' | 'swap' | 'stop' | 'done' | 'error'
   pct: number
   text: string
 }
@@ -318,6 +318,15 @@ export interface EngineUpdateResult {
   to: string
   backups: string[]
   alreadyLatest?: boolean
+  message: string
+}
+
+/** Studio 更新/回滚：主进程应用完并确认新版本是否在线后的结果 */
+export interface TelaStudioApplyResult {
+  ok: boolean
+  from: string
+  to: string
+  verified: boolean
   message: string
 }
 
@@ -431,11 +440,16 @@ export interface TelaUpdateStatus {
   current_version: string
   git_managed: boolean
   supervised: boolean
+  /** Tela 进程自报的 supervised（外部启动/孤儿进程也可能自称 true，界面判断请用 supervised） */
+  supervised_reported?: boolean
+  /** 服务是不是本应用拉起的 supervisor */
+  owned?: boolean
   pending_apply: boolean
   auto_check_update?: boolean
   update_mirror?: string
   skipped_update_version?: string
-  backups?: string[]
+  /** 备份列表：Studio 返回的是对象数组（name/version/created_at/size_kb），旧版才可能是纯文件名 */
+  backups?: Array<{ name: string; version?: string; created_at?: string; size_kb?: number }> | string[]
   releases_url?: string
   tela_releases_url?: string
   tela_compat?: Record<string, unknown>
