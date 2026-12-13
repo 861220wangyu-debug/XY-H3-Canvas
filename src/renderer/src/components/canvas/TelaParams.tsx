@@ -86,6 +86,38 @@ export function TelaParams({
   const recipe = useMemo(() => recipes.find((r) => r.id === gen.recipeId), [recipes, gen.recipeId])
 
   /**
+   * piflow「4 步」不是单点参数：它背后是 pi-H3 DWD 适配器 + FL2VA INT8 底座 + 4 步 + CFG1 + 不挂 LoRA。
+   * 以前只改采样器，其余留给后端自己补 —— 后端补出来的是一套 6 步 Pika，跟面板写的 4 步打架。
+   * 现在选「piflow · 4步」就把这条路线要求的伴生参数一次写到节点上，面板上能看见、发出去也一致。
+   */
+  const pickSampler = (id: string): void => {
+    if (id !== 'piflow') {
+      set({ sampler: id })
+      return
+    }
+    onPatch({
+      tela: {
+        ...gen,
+        sampler: 'piflow',
+        steps: 4,
+        cfg: 1,
+        lora: '',
+        recipeParams: {
+          ...(gen.recipeParams ?? {}),
+          dwd_adapter: 'auto_pih3',
+          knots: '',
+          shift: '',
+          step_cache: 'off',
+          window_mode: 'off'
+        }
+      }
+    })
+  }
+
+  const piflowOnDwd = samplerVal === 'piflow' && (gen.recipeParams?.dwd_adapter ?? '') !== ''
+  const piflowWrongRoute = samplerVal === 'piflow' && isVideo && current !== 'fl2va'
+
+  /**
    * 取消配方：配方带进来的参数必须一起撤掉。
    * 以前只清 recipeId，recipeParams 与 gen.lora 留在节点上继续往后端送，
    * 于是「底座 FL2VA + REF2VA 的 LoRA」这种跨线组合被防呆拦截，每次生成都失败。
@@ -192,14 +224,16 @@ export function TelaParams({
                 ? `当前 Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+），生成会被拒绝`
                 : samplerOpt?.hint ?? '采样器'
             }
-            onChange={(e) => set({ sampler: e.target.value })}
+            onChange={(e) => pickSampler(e.target.value)}
           >
             {SAMPLER_OPTIONS.map((o) => {
-              const blocked = samplerBlocked(o, caps)
+              // piflow 绑死 pi-H3 DWD + FL2VA INT8 底座，多参 / 文生 / 首尾帧以外的路线选了必被引擎拒绝
+              const offRoute = o.id === 'piflow' && isVideo && current !== 'fl2va'
+              const blocked = samplerBlocked(o, caps) || offRoute
               return (
                 <option key={o.id} value={o.id} disabled={blocked} title={o.hint}>
                   {o.label}
-                  {blocked ? `（引擎 ${o.minVer}+）` : ''}
+                  {offRoute ? '（仅首尾帧 FL2VA）' : blocked && !offRoute ? `（引擎 ${o.minVer}+）` : ''}
                 </option>
               )
             })}
@@ -211,6 +245,7 @@ export function TelaParams({
             className={`${SEL} w-12 tabular-nums`}
             type="number"
             min={0}
+            title="0 = 交给引擎：原生路线走 25 步，挂了蒸馏 LoRA 时由 LoRA 家族决定步数"
             value={gen.steps ?? config?.gen.steps ?? 0}
             onChange={(e) => set({ steps: Number(e.target.value) })}
           />
@@ -262,6 +297,15 @@ export function TelaParams({
           {samplerBlockedNow
             ? `Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+，当前 ${caps?.best_version ? 'v' + caps.best_version : '版本未知'}），生成会被引擎直接拒绝`
             : `已覆盖底座的自动采样：图片底座默认走内建 6 步 PDD，手动指定采样器后需自己配步数/CFG`}
+        </div>
+      )}
+      {isVideo && samplerVal === 'piflow' && (
+        <div className={`px-0.5 text-[10px] leading-tight ${piflowWrongRoute ? 'text-rose-300/85' : 'text-white/40'}`}>
+          {piflowWrongRoute
+            ? 'piflow 走 pi-H3 DWD 4步，只支持首尾帧 FL2VA + INT8 底座；当前子模式发出去会被引擎拒绝'
+            : piflowOnDwd
+              ? '面板已落地：DWD auto_pih3 · 4 步 · CFG 1.0 · 不挂 LoRA（引擎不会再自行套 6 步 Pika）'
+              : 'piflow 需要 pi-H3 DWD 适配器；当前未选适配器，引擎会拒绝'}
         </div>
       )}
       {isVideo && open && (

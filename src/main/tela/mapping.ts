@@ -19,7 +19,11 @@ export interface RefBundle {
  * 不能当残留摘掉 —— 摘了会回落成默认 8 步 LoRA，与配方的采样档对不上。
  */
 function stripStaleLora(lora: string, submode: string | undefined, fromRecipe: boolean): string {
-  if (!lora) return ''
+  // 面板显示的就是发出去的值：空 = 不挂 LoRA，显式 auto / none 原样保留。
+  // 以前空值不传，后端 `requested_lora or "auto"` 会自己挑一条 6 步 Pika 挂上，
+  // 面板看着「未选」，实际跑了另一套 LoRA —— 这正是要根掉的隐藏参数。
+  if (!lora) return 'none'
+  if (lora === 'auto' || lora === 'none') return lora
   if (fromRecipe) return lora
   // 没选配方时，只有用户在专家面板手选的权重文件名才该留下；
   // auto_xxx 这类别名只可能来自配方，属于取消后的残留。
@@ -103,7 +107,8 @@ const withCommon = (gen: NodeGen): Partial<TelaVideoRequest> => {
     seed: Number.isFinite(gen.seed) ? gen.seed : -1,
     batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
     batch_seed_mode: gen.batchSeedMode || 'random',
-    ...(lora ? { lora, lora_strength: gen.loraStrength ?? 1 } : {})
+    ...(lora !== 'none' && lora !== 'auto' ? { lora_strength: gen.loraStrength ?? 1 } : {}),
+    lora
   }
 }
 
@@ -283,8 +288,8 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
     batch_seed_mode: gen.batchSeedMode || 'random'
   }
-  if (gen.lora) body.lora = gen.lora
-  if (gen.lora) body.lora_strength = gen.loraStrength ?? 1
+  body.lora = gen.lora || 'none'
+  if (gen.lora && gen.lora !== 'none' && gen.lora !== 'auto') body.lora_strength = gen.loraStrength ?? 1
   if (images.length === 1) body.ref_image = images[0]
   if (images.length > 1) body.ref_images = images.slice(0, 8)
   // 局部重绘：原图 + 遮罩

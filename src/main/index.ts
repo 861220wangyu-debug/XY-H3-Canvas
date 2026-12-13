@@ -366,7 +366,8 @@ function registerIpc(): void {
     // Tela 工作台不作为独立前端暴露：只作为画布生成方案（引擎由服务方式内嵌运行）
     return false
   })
-  ipcMain.handle(IPC.telaModels, async () => telaClient.models())
+  // 第二个参数 force：只有用户点「刷新清单」才重扫，平时走 TelaClient 内部缓存
+  ipcMain.handle(IPC.telaModels, async (_e, force?: boolean) => telaClient.models(!!force))
   ipcMain.handle(IPC.telaDownloadModels, async (_e, ids: string[]) => telaClient.downloadModels(ids))
   ipcMain.handle(
     IPC.telaDownloadBundle,

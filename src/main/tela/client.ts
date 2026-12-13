@@ -308,8 +308,15 @@ export class TelaClient {
     }
   }
 
+  /** 模型清单缓存：/api/status 每次都要扫一遍模型目录（秒级），展开参数面板不该等它 */
+  private scanCache: { ts: number; data: TelaScan } | null = null
+  private static readonly SCAN_TTL_MS = 5 * 60_000
+
   /** 模型管家：/api/status 的 models 扫描（catalog + 已安装清单） */
-  async models(): Promise<TelaScan> {
+  async models(force = false): Promise<TelaScan> {
+    if (!force && this.scanCache && Date.now() - this.scanCache.ts < TelaClient.SCAN_TTL_MS) {
+      return this.scanCache.data
+    }
     // 直接取原始 /api/status（service.status() 会重组丢掉 models 字段）
     const rawRes = await requestJson<{ models?: unknown; config?: Record<string, unknown> }>(this.u('/api/status'), {
       timeoutMs: 30_000
@@ -337,7 +344,7 @@ export class TelaClient {
             .map((x) => (typeof x['filename'] === 'string' ? (x['filename'] as string) : ''))
             .filter(Boolean)
         : []
-    return {
+    const scan: TelaScan = {
       ...raw,
       catalog,
       available_dit: names(raw.available_dit),
@@ -351,6 +358,8 @@ export class TelaClient {
       available_controlnets: names(raw.available_controlnets),
       available_dials: names(raw.available_dials)
     }
+    this.scanCache = { ts: Date.now(), data: scan }
+    return scan
   }
 
   /** 硬切镜检测（POST /api/video/detect-cuts）：返回切点秒与分段 */

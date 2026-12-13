@@ -20,6 +20,7 @@ const COLUMNS: Array<{ title: string; items: Shortcut[] }> = [
       { label: '合并分组组', keys: ['Ctrl', 'Alt', 'G'], desc: '把多个组并成一个组', todo: true },
       { label: '解组', keys: ['Ctrl/Alt', 'Shift', 'G'], desc: '拆散选中的组，节点留在原地', todo: true },
       { label: '连线', keys: ['Ctrl', 'L'], desc: '从选中节点接出一个下游节点并自动连好' },
+      { label: '切断连线', keys: ['双击', '连线'], desc: '双击画布上的连线本体即可断开（线上不再放切断按钮）' },
       { label: '复制', keys: ['Ctrl', 'C'], desc: '把选中节点（可多选）存进剪贴板' },
       { label: '粘贴', keys: ['Ctrl', 'V'], desc: '粘到鼠标位置，连续粘贴自动错开 28px' },
       { label: '复制节点和连线', keys: ['Ctrl', 'D'], desc: '原地复制一份（偏移 40px），不复制连线' },

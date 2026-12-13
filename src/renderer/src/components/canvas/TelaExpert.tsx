@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react'
+import React from 'react'
 import { Icon } from '../Icon'
 import { useApp } from '../../lib/store'
+import { useTelaScan } from '../../lib/telaModels'
 import type { NodeGen } from '@shared/types'
-import type { TelaScan } from '@shared/tela'
 
 const SEL =
   'h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
@@ -20,6 +20,16 @@ const LORA_MODE = ['auto', 'fold', 'branch', 'ref']
 const DIFF = ['auto', 'on', 'off']
 const SEED_MODE = ['random', 'increment', 'same']
 
+/** 配方别名 → 面板可读文案：面板上写的就是后端会挂的那一族，不再显示成「未选」 */
+const LORA_LABELS: Record<string, string> = {
+  auto: '自动（引擎按采样器匹配）',
+  none: '不使用 LoRA',
+  auto_pika: '自动 · Pika Flex 6步',
+  auto_lightx2v: '自动 · LightX2V 8步',
+  auto_anyflow2: '自动 · AnyFlow2 4步',
+  auto_pih3: '自动 · pi-H3 4步 DWD'
+}
+
 /**
  * 专家模式参数（写到 node.tela.recipeParams，原样透传给 Tela）。
  * 字段集与 Tela 工作台一致：图片节点对齐 /api/generate/image 的 ImageGenReq，视频节点对齐 VideoGenReq。
@@ -35,21 +45,13 @@ export function TelaExpert({
   kind: 'image' | 'video'
   onChange: (patch: NodeGen) => void
 }): JSX.Element {
-  const [scan, setScan] = useState<TelaScan | null>(null)
-  const [open, setOpen] = useState(false)
+  // 模型清单走全应用共享缓存：挂载即取，展开时不会先空一拍
+  const scan = useTelaScan()
+  const [open, setOpen] = React.useState(false)
   const rp = gen.recipeParams ?? {}
   const isImage = kind === 'image'
   /** 本机算力：给 fp8 / fp4 这类要硬件档位的选项做提示，不让它默默选错 */
   const gpuCc = Number(useApp((s) => s.tela?.env?.doctor?.gpu_cc ?? 0))
-
-  // 默认收缩：展开时才拉一次模型清单
-  useEffect(() => {
-    if (!open || scan) return
-    void window.api.tela
-      .models()
-      .then(setScan)
-      .catch(() => setScan(null))
-  }, [open, scan])
 
   const set = (key: string, value: unknown): void => {
     onChange({ recipeParams: { ...rp, [key]: value } })
@@ -98,7 +100,12 @@ export function TelaExpert({
               title={str('checkpoint') || 'auto'}
               onChange={(e) => set('checkpoint', e.target.value)}
             >
-              <option value="">auto</option>
+              <option value="">自动（按子模式挑底座）</option>
+              {/* 清单还没到、或这个文件不在清单里时，先把当前值显示出来：
+                  否则 select 的 value 对不上任何 option，看起来就像没选上 */}
+              {str('checkpoint') && !(scan?.available_dit ?? []).includes(str('checkpoint')) ? (
+                <option value={str('checkpoint')}>{str('checkpoint')}</option>
+              ) : null}
               {(scan?.available_dit ?? []).map((v, i) => (
                 <option key={i} value={v}>
                   {String(v)}
@@ -111,14 +118,16 @@ export function TelaExpert({
             <select
               className={SEL}
               value={gen.lora ?? ''}
-              title={gen.lora || '不套 LoRA'}
+              title={LORA_LABELS[gen.lora ?? ''] ?? gen.lora ?? '不使用 LoRA'}
               onChange={(e) => onChange({ lora: e.target.value })}
             >
-              <option value="">不套 LoRA</option>
+              <option value="">不使用 LoRA（不挂载）</option>
+              <option value="auto">自动（引擎按采样器匹配）</option>
               {/* 配方下发的是别名（auto_pika / auto_lightx2v …），不在文件列表里，
-                  不补这一项下拉就会显示成「不套 LoRA」，看着像配方没生效 */}
+                  以前这里显示成「不套 LoRA」，让人以为是没挂 LoRA，实际后端挂的是 6 步 Pika。
+                  现在按别名给出可读文案，面板所见 = 后端实际用的家族。 */}
               {gen.lora && !(scan?.available_loras ?? []).includes(gen.lora) ? (
-                <option value={gen.lora}>{gen.lora}（配方）</option>
+                <option value={gen.lora}>{LORA_LABELS[gen.lora] ?? `${gen.lora}（配方）`}</option>
               ) : null}
               {(scan?.available_loras ?? []).map((v, i) => (
                 <option key={i} value={v}>
@@ -146,6 +155,9 @@ export function TelaExpert({
               onChange={(e) => set('text_encoder', e.target.value)}
             >
               <option value="">auto</option>
+              {str('text_encoder') && !(scan?.available_text_encoders ?? []).includes(str('text_encoder')) ? (
+                <option value={str('text_encoder')}>{str('text_encoder')}</option>
+              ) : null}
               {(scan?.available_text_encoders ?? []).map((v, i) => (
                 <option key={i} value={v}>
                   {String(v)}
@@ -161,6 +173,9 @@ export function TelaExpert({
                 <select className={SEL} value={str('image_vae') || 'auto'} onChange={(e) => set('image_vae', e.target.value)}>
                   <option value="auto">auto</option>
                   <option value="off">off（不重编码）</option>
+                  {str('image_vae') && str('image_vae') !== 'off' && !(scan?.available_image_vaes ?? []).includes(str('image_vae')) ? (
+                    <option value={str('image_vae')}>{str('image_vae')}</option>
+                  ) : null}
                   {(scan?.available_image_vaes ?? []).map((v, i) => (
                     <option key={i} value={v}>
                       {String(v)}
@@ -187,6 +202,9 @@ export function TelaExpert({
                   onChange={(e) => set('lora2', e.target.value)}
                 >
                   <option value="">无</option>
+                  {str('lora2') && !(scan?.available_loras ?? []).includes(str('lora2')) ? (
+                    <option value={str('lora2')}>{str('lora2')}</option>
+                  ) : null}
                   {(scan?.available_loras ?? []).map((v, i) => (
                     <option key={i} value={v}>
                       {String(v)}
@@ -578,7 +596,11 @@ export function TelaExpert({
             </>
           )}
 
-          {!scan && <div className="col-span-4 mt-1 text-[10px] text-white/30">读不到模型清单（Tela 未连接），下拉只有 auto。</div>}
+          {!scan && (
+            <div className="col-span-4 mt-1 text-[10px] text-white/30">
+              模型清单还在读取（或 Tela 未连接）：已选的值会先按原样显示，清单到了自动补全。
+            </div>
+          )}
         </div>
       )}
     </div>

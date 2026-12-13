@@ -83,7 +83,7 @@ const api = {
     lifecycle: (): Promise<{ root: string | null; running: boolean; baseUrl: string }> =>
       ipcRenderer.invoke(IPC.telaLifecycle),
     openWorkbench: (): Promise<boolean> => ipcRenderer.invoke(IPC.telaWorkbench),
-    models: (): Promise<import('@shared/tela').TelaScan> => ipcRenderer.invoke(IPC.telaModels),
+    models: (force = false): Promise<import('@shared/tela').TelaScan> => ipcRenderer.invoke(IPC.telaModels, force),
     downloadModels: (ids: string[]): Promise<{ ok: boolean }> => ipcRenderer.invoke(IPC.telaDownloadModels, ids),
     downloadBundle: (body: {
       path?: string

@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import { Icon } from '../Icon'
+import { useTelaScan } from '../../lib/telaModels'
 import type { NodeGen } from '@shared/types'
-import type { TelaCaps, TelaScan } from '@shared/tela'
+import type { TelaCaps } from '@shared/tela'
 
 const SEL =
   'h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
@@ -34,15 +35,8 @@ export function LayersParams({
   onChange: (patch: NodeGen) => void
 }): JSX.Element {
   const [open, setOpen] = useState(false)
-  const [scan, setScan] = useState<TelaScan | null>(null)
-
-  useEffect(() => {
-    if (!open || scan) return
-    void window.api.tela
-      .models()
-      .then(setScan)
-      .catch(() => setScan(null))
-  }, [open, scan])
+  // 与专家参数共用同一份清单缓存：展开瞬间就有选项，不再等磁盘扫描
+  const scan = useTelaScan()
 
   const luOn = (gen.latentUpscaler ?? '') !== '' && gen.latentUpscaler !== 'off'
   const extraCount = (gen.extraLoras ?? []).filter((l) => l?.file).length
@@ -105,6 +99,9 @@ export function LayersParams({
                     onChange={(e) => setGen({ latentUpscaler: e.target.value })}
                   >
                     <option value="">关闭</option>
+                    {luOn && !(scan?.available_latent_upscalers ?? []).includes(gen.latentUpscaler as string) ? (
+                      <option value={gen.latentUpscaler as string}>{gen.latentUpscaler}</option>
+                    ) : null}
                     {(scan?.available_latent_upscalers ?? []).map((v) => (
                       <option key={v} value={v}>
                         {v}
@@ -167,6 +164,7 @@ export function LayersParams({
                   }}
                 >
                   <option value="">选择 LoRA 文件</option>
+                  {l.file && !(scan?.available_loras ?? []).includes(l.file) ? <option value={l.file}>{l.file}</option> : null}
                   {(scan?.available_loras ?? []).map((v) => (
                     <option key={v} value={v}>
                       {v}
@@ -218,6 +216,9 @@ export function LayersParams({
                     onChange={(e) => setGen({ controlnetFile: e.target.value, controlnetMode: e.target.value ? gen.controlnetMode ?? 'ref1' : 'off' })}
                   >
                     <option value="">未启用</option>
+                    {gen.controlnetFile && !(scan?.available_controlnets ?? []).includes(gen.controlnetFile) ? (
+                      <option value={gen.controlnetFile}>{gen.controlnetFile}</option>
+                    ) : null}
                     {(scan?.available_controlnets ?? []).map((v) => (
                       <option key={v} value={v}>
                         {v}

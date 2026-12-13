@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Field, Input, Tag } from '../components/ui'
 import { Icon } from '../components/Icon'
 import { useApp } from '../lib/store'
+import { getCachedScan, loadScan, primeScan } from '../lib/telaModels'
 import type {
   EngineCheckResult,
   EngineProgress,
@@ -42,19 +43,8 @@ const fmtEta = (sec: number): string => {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
 }
 
-/** 上一次扫描结果：切回这个页面时先显示旧数据，避免空白等 3 秒磁盘扫描 */
-let cachedScan: TelaScan | null = null
-
-/** 启动时只探测一次模型清单；之后进设置页直接用缓存，不再自动重扫（要新数据点「刷新清单」） */
-export function primeModelScan(): void {
-  if (cachedScan) return
-  void window.api.tela
-    .models()
-    .then((s) => {
-      cachedScan = s
-    })
-    .catch(() => undefined)
-}
+/** 启动时只探测一次模型清单；与画布的参数面板共用同一份缓存（见 lib/telaModels） */
+export const primeModelScan = primeScan
 
 /** 下载状态轮询的唤醒口：只有点了下载/取消才需要重新探测，平时不主动轮询 */
 const dlBus = new EventTarget()
@@ -65,7 +55,7 @@ const pokeDownload = (): void => {
 /** 设置页 · 模型管家：Tela 官方模型清单 + 下载 + 一键配齐 */
 export function ModelsTab(): JSX.Element {
   const toast = useApp((s) => s.toast)
-  const [scan, setScan] = useState<TelaScan | null>(cachedScan)
+  const [scan, setScan] = useState<TelaScan | null>(getCachedScan())
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [precision, setPrecision] = useState<'auto' | 'int4' | 'nvfp4' | 'int8'>('auto')
   const [playstyles, setPlaystyles] = useState<string[]>(['video', 'swap'])
@@ -74,12 +64,11 @@ export function ModelsTab(): JSX.Element {
   const [dlReady, setDlReady] = useState(true)
   const [loading, setLoading] = useState(false)
 
-  const load = async (): Promise<void> => {
+  const load = async (force = false): Promise<void> => {
     setLoading(true)
     try {
-      const s = await window.api.tela.models()
-      cachedScan = s
-      setScan(s)
+      const s = await loadScan(force)
+      if (s) setScan(s)
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     } finally {
@@ -89,7 +78,7 @@ export function ModelsTab(): JSX.Element {
 
   useEffect(() => {
     // 启动时已探测过一次；只有那时失败了（没有缓存）才补扫一次，其余情况等用户点「刷新清单」
-    if (!cachedScan) void load()
+    if (!getCachedScan()) void load()
   }, [])
 
   const groups = useMemo(() => {
@@ -157,7 +146,7 @@ export function ModelsTab(): JSX.Element {
           </div>
         </div>
         <div className="flex gap-2">
-          <Button icon="refresh" loading={loading} onClick={() => void load()}>
+          <Button icon="refresh" loading={loading} onClick={() => void load(true)}>
             刷新清单
           </Button>
           <Button onClick={() => void download()} title="走 Tela 队列，下载期间引擎被占用">

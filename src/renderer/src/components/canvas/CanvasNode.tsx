@@ -72,7 +72,7 @@ export const KIND_META: Record<NodeKind, { icon: string; label: string; ratio: n
 }
 
 /** 节点本体（标题 + 预览 + 连接点）。控制面板由 NodePanel 在缩放层外渲染。 */
-export function NodeCard({
+function NodeCardBase({
   node,
   selected,
   multi,
@@ -233,7 +233,8 @@ export function NodeCard({
             <div className="pointer-events-none absolute inset-0">
               {(upstream ?? []).slice(0, 1).map((u, i) =>
                 /\.(mp4|mov|webm|mkv)$/i.test(u) ? (
-                  <video key={i} src={assetUrl(u)} muted className="h-full w-full bg-black/30 object-contain opacity-85" preload="metadata" />
+                  // 视频只挂首帧海报（Thumb 会让主进程抽帧），不挂 <video>：画布上几十个 video 元素会拖死合成
+                  <Thumb key={i} path={u} size={720} className="h-full w-full bg-black/30 object-contain opacity-85" />
                 ) : (
                   <Thumb key={i} path={u} size={720} className="h-full w-full bg-black/30 object-contain opacity-85" />
                 )
@@ -362,3 +363,14 @@ function EmptyPlaceholder({ kind }: { kind: NodeKind }): JSX.Element {
     </div>
   )
 }
+
+/** memo：画布状态一变（拖动、进度、其它节点改参数）父级会重渲染全部节点；
+ *  这里只按「节点数据/选中态/预览帧/上游路径」判断，没变的节点直接跳过。 */
+export const NodeCard = React.memo(NodeCardBase, (a, b) => {
+  if (a.node !== b.node || a.selected !== b.selected || a.multi !== b.multi || a.preview !== b.preview) return false
+  const ua = a.upstream ?? []
+  const ub = b.upstream ?? []
+  if (ua.length !== ub.length) return false
+  for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false
+  return true
+})

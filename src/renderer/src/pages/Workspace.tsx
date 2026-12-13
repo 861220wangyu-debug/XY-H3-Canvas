@@ -49,6 +49,19 @@ const RATIO = (k: NodeKind): number => KIND_META[k].ratio
 const WIDTH = (k: NodeKind): number => KIND_META[k].width
 const uid = (p: string): string => `${p}_${Math.random().toString(36).slice(2, 9)}`
 
+/**
+ * 拖线过程中的临时曲线。
+ * 控制点方向按「目标在起点哪一侧」决定，而不是按端口朝向：
+ * 从输入端口往右拉时若仍朝端口外侧弯，线会先甩出一个反向大钩，看起来就是「方向乱」。
+ */
+function draftLinkPath(p1: { x: number; y: number }, p2: { x: number; y: number }): string {
+  const dir = p2.x >= p1.x ? 1 : -1
+  const dx = Math.min(Math.max(Math.abs(p2.x - p1.x) * 0.4, 18), 160)
+  const c1 = { x: p1.x + dir * dx, y: p1.y }
+  const c2 = { x: p2.x - dir * dx, y: p2.y }
+  return `M ${p1.x} ${p1.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${p2.x} ${p2.y}`
+}
+
 type PanelSide = 'below'
 
 /** 节点在世界坐标里的整体高度（含标题栏 + 标题下边距 6px） */
@@ -155,6 +168,8 @@ export default function Workspace({
   const [linking, setLinking] = useState<null | { from: string; side: 'left' | 'right'; to: { x: number; y: number } }>(null)
 
   const areaRef = useRef<HTMLDivElement>(null)
+  /** 拖线时直接改这条 path 的 d：走 setState 每帧重渲染整页，线会明显滞后、看着像不跟手 */
+  const linkRef = useRef<SVGPathElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   /** 控制面板实测高度（决定面板放节点下方还是翻到上方） */
   const [panelH, setPanelH] = useState(480)
@@ -532,11 +547,20 @@ export default function Workspace({
   }, [projectId, patchNode])
 
   /* ---------- 视图缩放 / 平移 ---------- */
+  /** 滚轮平移/缩放的存盘计时器：每帧 persist 会把 canvas.json 连同 .bak 各写一遍，滚轮会明显发涩 */
+  const wheelSaveRef = useRef<number | null>(null)
   const onWheel = (e: React.WheelEvent): void => {
     e.preventDefault()
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
     // 不带修饰键 = 平移（触控板双指滑动同此路）；Ctrl/⌘ 或触控板捏合 = 缩放
+    const flushView = (): void => {
+      if (wheelSaveRef.current) window.clearTimeout(wheelSaveRef.current)
+      wheelSaveRef.current = window.setTimeout(() => {
+        wheelSaveRef.current = null
+        persist(stateRef.current.nodes, stateRef.current.edges, stateRef.current.view)
+      }, 450)
+    }
     if (!e.ctrlKey && !e.metaKey) {
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1
       const dy = e.shiftKey ? 0 : -e.deltaY * unit
@@ -545,7 +569,7 @@ export default function Workspace({
       const next = { x: view.x + dx, y: view.y + dy, k: view.k }
       setView(next)
       stateRef.current = { ...stateRef.current, view: next }
-      persist(nodes, edges, next)
+      flushView()
       return
     }
     const mx = e.clientX - rect.left
@@ -557,7 +581,7 @@ export default function Workspace({
     const next = { x: mx - (mx - view.x) * scale, y: my - (my - view.y) * scale, k }
     setView(next)
     stateRef.current = { ...stateRef.current, view: next }
-    persist(nodes, edges, next)
+    flushView()
   }
 
   /* ---------- 通用的窗口级拖拽 ---------- */
@@ -752,19 +776,36 @@ export default function Workspace({
   const startLink = (node: CanvasNodeData, side: 'left' | 'right', e: React.PointerEvent): void => {
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
+    e.preventDefault()
+    e.stopPropagation()
+
     const toPt = (ev: { clientX: number; clientY: number }): { x: number; y: number } => ({
       x: (ev.clientX - rect.left - view.x) / view.k,
       y: (ev.clientY - rect.top - view.y) / view.k
     })
+    const origin = portPos(node, side)
     setLinking({ from: node.id, side, to: toPt(e) })
 
-    const move = (ev: PointerEvent): void => setLinking({ from: node.id, side, to: toPt(ev) })
-    const up = (ev: PointerEvent): void => {
+    let done = false
+    let moved = false
+    let last = { clientX: e.clientX, clientY: e.clientY }
+    let move: (ev: PointerEvent) => void
+    let up: (ev: PointerEvent) => void
+    let cancel: () => void
+
+    const finish = (ev?: PointerEvent, cancelled = false): void => {
+      if (done) return
+      done = true
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', cancel)
+      window.removeEventListener('blur', cancel)
       setLinking(null)
+      if (cancelled) return
 
-      const el = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null
+      const cx = ev?.clientX ?? last.clientX
+      const cy = ev?.clientY ?? last.clientY
+      const el = document.elementFromPoint(cx, cy) as HTMLElement | null
       const host = el?.closest('[data-node-id]') as HTMLElement | null
       const targetId = host?.dataset.nodeId
 
@@ -779,6 +820,7 @@ export default function Workspace({
         // 连线语义：资源节点→生成节点 = input；其余（产物→衍生）= lineage
         const fromNode = stateRef.current.nodes.find((n) => n.id === from)
         const isInput = !!fromNode && resourceKindOf(fromNode) !== null
+        pushHistory()
         setEdges((prev) => {
           if (prev.some((x) => x.from === from && x.to === to)) return prev
           const next: Edge[] = [...prev, { id: uid('e'), from, to, kind: isInput ? 'input' : 'lineage' }]
@@ -791,16 +833,37 @@ export default function Workspace({
       }
 
       const onCanvas = !!el?.closest('.canvas-dots') && !host && !el?.closest('[data-panel]')
-      if (onCanvas) {
-        setPendingPoint(toPt(ev))
-        setAddMenu({ x: ev.clientX, y: ev.clientY, link: { from: node.id, side } })
+      // 只是点了一下端口（没有拖）不该弹「新建节点」菜单
+      if (onCanvas && moved) {
+        setPendingPoint({ x: (cx - rect.left - view.x) / view.k, y: (cy - rect.top - view.y) / view.k })
+        setAddMenu({ x: cx, y: cy, link: { from: node.id, side } })
       }
     }
+
+    // 移动时不走 setState：直接改 path 的 d，否则每帧重渲染整页（33 节点 + 缩略图），线会滞后到像不跟手
+    move = (ev: PointerEvent): void => {
+      if (ev.buttons === 0) {
+        // 松开事件被节点/系统吞掉时，用这一帧的位置收尾
+        finish(ev)
+        return
+      }
+      last = { clientX: ev.clientX, clientY: ev.clientY }
+      if (Math.abs(ev.clientX - e.clientX) > 3 || Math.abs(ev.clientY - e.clientY) > 3) moved = true
+      const el = linkRef.current
+      if (el) el.setAttribute('d', draftLinkPath(origin, toPt(ev)))
+    }
+    up = (ev: PointerEvent): void => finish(ev)
+    cancel = (): void => finish(undefined, true)
+
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', cancel)
+    window.addEventListener('blur', cancel)
   }
 
   const removeEdge = (id: string): void => {
+    // 断线是双击误触率最高的操作，必须先记快照，否则 Ctrl+Z 救不回来
+    pushHistory()
     setEdges((prev) => {
       const next = prev.filter((e) => e.id !== id)
       stateRef.current = { ...stateRef.current, edges: next }
@@ -1405,39 +1468,13 @@ export default function Workspace({
     [edges, nodes, selected, buildPath]
   )
 
+  // 仅用于初始渲染（按下那一刻的 d）；之后由 pointermove 直接改 path 属性，不再触发渲染
   const linkPath = useMemo(() => {
     if (!linking) return ''
     const a = nodes.find((n) => n.id === linking.from)
     if (!a) return ''
-    const p1 = portPos(a, linking.side)
-    const p2 = linking.to
-    // 从左侧拖出时方向相反，控制点镜像
-    if (linking.side === 'left') {
-      const gap = p1.x - p2.x
-      const dx = gap > 0 ? Math.min(Math.max(gap * 0.45, 12), 220, gap * 0.5) : Math.min(Math.max(-gap * 0.5, 70), 220)
-      return `M ${p1.x} ${p1.y} C ${p1.x - dx} ${p1.y}, ${p2.x + dx} ${p2.y}, ${p2.x} ${p2.y}`
-    }
-    return buildPath(p1, p2)
-  }, [linking, nodes, buildPath])
-
-  /** 连线中点的屏幕位置（用于放置切断按钮），点在画布坐标系 */
-  const edgeMid = useCallback(
-    (from: string, to: string): { x: number; y: number } | null => {
-      const a = nodes.find((n) => n.id === from)
-      const b = nodes.find((n) => n.id === to)
-      if (!a || !b) return null
-      const p1 = portPos(a, 'right')
-      const p2 = portPos(b, 'left')
-      const dx = Math.max(50, Math.abs(p2.x - p1.x) * 0.5)
-      const c1 = { x: p1.x + dx, y: p1.y }
-      const c2 = { x: p2.x - dx, y: p2.y }
-      return {
-        x: 0.125 * p1.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p2.x,
-        y: 0.125 * p1.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p2.y
-      }
-    },
-    [nodes]
-  )
+    return draftLinkPath(portPos(a, linking.side), linking.to)
+  }, [linking, nodes])
 
   /** 选中节点的控制面板位置（屏幕像素，不受画布缩放影响）
    *  刻意不依赖 view：画布动画期间位置由下面的 effect 直接写 DOM，
@@ -1587,8 +1624,41 @@ export default function Workspace({
     if (selected) nodeApiRef.current.deleteNode(selected)
   }, [selected])
   const closePanel = useCallback(() => setSelected(null), [])
+  // 面板回调必须稳定（否则 NodePanel 的 React.memo 每次都失效）：用 ref 拿最新实现，回调本身零依赖
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+  const upstreamApiRef = useRef({ reorderUpstream, uploadContent })
+  upstreamApiRef.current = { reorderUpstream, uploadContent }
+  const reorderUpstreamCb = useCallback((ids: string[]) => {
+    const s = selectedRef.current
+    if (s) upstreamApiRef.current.reorderUpstream(s, ids)
+  }, [])
+  const importLocalCb = useCallback(() => {
+    const s = selectedRef.current
+    if (!s) return
+    const live = stateRef.current.nodes.find((x) => x.id === s)
+    if (live) void upstreamApiRef.current.uploadContent(live)
+  }, [])
+  // style 用 memo：每帧新建对象会让 NodePanel 的 React.memo 直接失效
+  const panelStyle = useMemo<React.CSSProperties>(
+    () => (panelBase ? { left: panelBase.left, top: panelBase.top } : {}),
+    [panelBase]
+  )
 
-  /** 面板 @ 候选来源：只跟连线结构走，不随画布视图变化 */
+  /** 面板 @ 候选来源：只跟连线结构走，不随画布视图变化。
+   *  上游节点的身份用字段签名比对：节点对象每次 patch 都会换引用（进度、提示词），
+   *  但候选只关心资产/参考图，签名没变就不该让 NodePanel 重渲染。 */
+  const panelUpstreamSig = useMemo(() => {
+    if (!selected) return ''
+    return edges
+      .filter((e) => e.to === selected)
+      .map((e) => {
+        const n = nodes.find((x) => x.id === e.from)
+        if (!n) return ''
+        return [n.id, n.kind, n.seq, n.assetPath ?? '', n.assetName ?? '', (n.refs ?? []).join('|'), (n.video?.refImages ?? []).join('|')].join('~')
+      })
+      .join('#')
+  }, [edges, nodes, selected])
   const panelUpstream = useMemo(
     () =>
       selected
@@ -1597,7 +1667,8 @@ export default function Workspace({
             .map((e) => nodes.find((n) => n.id === e.from))
             .filter((n): n is CanvasNodeData => !!n)
         : [],
-    [edges, nodes, selected]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [panelUpstreamSig]
   )
 
   /* ---------- 快捷键 ---------- */
@@ -2014,35 +2085,46 @@ export default function Workspace({
                       opacity={0.9}
                     />
                   )}
+                  {/* 断线交互：双击连线本身。
+                      1.5px 的线太细点不中，垫一条 14px 的透明命中线（pointerEvents stroke 才吃得到事件，
+                      外层 svg 是 pointer-events-none）。
+                      pathLength=1 + dasharray 把两端各挖空 5%：这条命中线盖在节点端口上方，
+                      不挖空就会把端口的 pointerdown 抢走（导致按端口拉不出线）。
+                      必须 stopPropagation，否则双击会冒泡到画布触发「新建节点」菜单。 */}
+                  <path
+                    d={p.d}
+                    pathLength={1}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth={14}
+                    strokeLinecap="butt"
+                    strokeDasharray="0.01 0.05 0.88 0.06"
+                    style={{ pointerEvents: 'stroke', cursor: 'pointer' }}
+                    onPointerDown={(ev) => ev.stopPropagation()}
+                    onDoubleClick={(ev) => {
+                      ev.stopPropagation()
+                      removeEdge(p.id)
+                      toast('已切断连线', 'ok')
+                    }}
+                  />
                 </g>
               ))}
-              {linking && <path d={linkPath} fill="none" stroke="#13d5ff" strokeWidth={1.5} strokeDasharray="4 4" />}
+              {linking && (
+                <path
+                  ref={linkRef}
+                  d={linkPath}
+                  fill="none"
+                  stroke="#13d5ff"
+                  strokeWidth={1.5}
+                  strokeDasharray="4 4"
+                  style={{ pointerEvents: 'none' }}
+                />
+              )}
             </g>
           </svg>
 
           <div style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`, transformOrigin: '0 0' }}>
-            {/* 连线断开按钮 */}
-            {edges.map((e) => {
-              const m = edgeMid(e.from, e.to)
-              if (!m) return null
-              return (
-                <button
-                  key={e.id}
-                  data-edge-cut={e.id}
-                  onClick={(ev) => {
-                    ev.stopPropagation()
-                    removeEdge(e.id)
-                    toast('已切断连线', 'ok')
-                  }}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                  style={{ left: m.x, top: m.y, transform: `translate(-50%,-50%) scale(${1 / view.k})` }}
-                  className="absolute z-[60] flex h-[20px] w-[20px] items-center justify-center rounded-full border border-white/20 bg-[#262626] text-white/55 opacity-80 shadow-md transition-all hover:scale-110 hover:border-rose-400/70 hover:bg-[#2f1a1e] hover:text-rose-300 hover:opacity-100"
-                  title="切断连线"
-                >
-                  <Icon name="x" size={10} />
-                </button>
-              )
-            })}
+            {/* 断线不再放按钮，改为双击连线（见上面 svg 里的透明命中线） */}
             {nodes.map((n) => {
               const upstreamPaths = edges
                 .filter((e) => e.to === n.id)
@@ -2102,14 +2184,14 @@ export default function Workspace({
               node={selectedNode}
               rootRef={panelRef}
               // 位置只给初值，之后由 effect 逐帧直写，避免 style 每帧变化触发整块面板重渲染
-              style={{ left: panelBase.left, top: panelBase.top }}
+              style={panelStyle}
               onPatch={patchSelected}
               onRun={runSelected}
               onDelete={deleteSelected}
               onClose={closePanel}
               upstreamNodes={panelUpstream}
-              onReorderUpstream={(ids) => reorderUpstream(selectedNode.id, ids)}
-              onImportLocal={() => void uploadContent(selectedNode)}
+              onReorderUpstream={reorderUpstreamCb}
+              onImportLocal={importLocalCb}
             />
           )}
 

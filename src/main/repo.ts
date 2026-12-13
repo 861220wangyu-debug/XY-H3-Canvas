@@ -31,6 +31,12 @@ export class Repo {
   }
 
   private writeJson(file: string, data: unknown): void {
+    // 覆盖前留一份 .bak：canvas.json 唯一且无版本，误删/回退就彻底没救
+    try {
+      if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak')
+    } catch {
+      // 备份失败不挡主写入
+    }
     fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8')
   }
 

@@ -116,6 +116,40 @@ export function buildEditorContent(prompt: string, chips: MentionChip[]): Array<
   return parts
 }
 
+/**
+ * chip 里的缩略图缓存（imperative 版，不能直接用 hook）。
+ * 原图动辄 10240×5760，直接塞进 20px 的 chip 会让图片解码/合成把主线程按死，
+ * 所以 chip 一律先用主进程缩略图（视频则由主进程 ffmpeg 抽首帧）。
+ */
+const chipThumbCache = new Map<string, string>()
+
+function paintThumbImgs(path: string, url: string): void {
+  const imgs = document.querySelectorAll('img[data-thumb-path]')
+  for (let i = 0; i < imgs.length; i++) {
+    const img = imgs[i] as HTMLImageElement
+    if (img.dataset.thumbPath === path) img.src = url
+  }
+}
+
+function attachChipThumb(img: HTMLImageElement, path: string): void {
+  img.dataset.thumbPath = path
+  const hit = chipThumbCache.get(path)
+  if (hit) {
+    img.src = hit
+    return
+  }
+  if (chipThumbCache.has(path)) return // 已在请求中
+  chipThumbCache.set(path, '')
+  window.api.system
+    .thumb(path, 64)
+    .then((r) => {
+      const url = r?.path ? assetUrl(r.path) : ''
+      chipThumbCache.set(path, url)
+      if (url) paintThumbImgs(path, url)
+    })
+    .catch(() => {})
+}
+
 function makeChip(chip: MentionChip & { index: number }): HTMLSpanElement {
   const el = document.createElement('span')
   el.className =
@@ -134,8 +168,8 @@ function makeChip(chip: MentionChip & { index: number }): HTMLSpanElement {
     el.appendChild(note)
   } else if (chip.path) {
     const img = document.createElement('img')
-    img.src = assetUrl(chip.path)
-    img.className = 'h-5 w-5 rounded object-cover'
+    attachChipThumb(img, chip.path)
+    img.className = 'h-5 w-5 rounded bg-white/10 object-cover'
     img.draggable = false
     el.appendChild(img)
   } else {
@@ -188,6 +222,13 @@ export function PromptEditor({
   /** 下拉锚点：按光标位置定位，上下自适应（大编辑器里空间不够时自动改向上弹） */
   const [anchor, setAnchor] = useState<{ left: number; up: boolean; offset: number }>({ left: 0, up: true, offset: 30 })
   const restoring = useRef(false)
+  /** 防抖回写：按键只改 DOM，160ms 后才把结果抛给上层（否则每键都会触发一次全局 store → 画布/面板全量重渲染） */
+  const lastSent = useRef<string>(value)
+  const emitTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pending = useRef<{ text: string; chips: MentionChip[] } | null>(null)
+  /** 防抖回调里必须用最新的 onChange，否则会带着旧的 node 快照回写 */
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
 
   const measureAnchor = (): void => {
     const host = wrapRef.current
@@ -222,6 +263,8 @@ export function PromptEditor({
     if (restoring.current) return
     const { text } = serializePrompt(el)
     if (text === value) return
+    // 上层 value 落后于输入（防抖窗口内）：DOM 已经是更新的内容，别用旧值把 DOM 重刷掉（会丢光标）
+    if (el === document.activeElement && text === lastSent.current) return
     restoring.current = true
     el.innerHTML = ''
     buildEditorContent(value, chips).forEach((p) => {
@@ -233,20 +276,54 @@ export function PromptEditor({
   }, [value])
 
   // 已连线候选 = connected；@ 触发
+  /** 一次最多渲染多少条候选：素材库里可能有几百个文件，全量挂缩略图/视频会让下拉打开就卡住 */
+  const CAND_LIMIT = 36
   const grouped = useMemo(() => {
     const q = query.trim().toLowerCase()
     const hit = (c: MentionCandidate): boolean => !q || c.label.toLowerCase().includes(q)
-    return {
-      connected: candidates.filter((c) => c.connected && hit(c)),
-      free: candidates.filter((c) => !c.connected && hit(c))
-    }
+    const connectedAll = candidates.filter((c) => c.connected && hit(c))
+    const freeAll = candidates.filter((c) => !c.connected && hit(c))
+    let budget = CAND_LIMIT
+    const connected = connectedAll.slice(0, budget)
+    budget -= connected.length
+    const free = freeAll.slice(0, budget)
+    return { connected, free, hidden: connectedAll.length + freeAll.length - connected.length - free.length }
   }, [candidates, query])
   const flat = useMemo(() => [...grouped.connected, ...grouped.free], [grouped])
 
-  const syncOut = (): void => {
-    const { text, chips: cs } = serializePrompt(ref.current)
-    onChange(text, cs)
+  const flush = (): void => {
+    if (emitTimer.current) {
+      clearTimeout(emitTimer.current)
+      emitTimer.current = null
+    }
+    const p = pending.current
+    if (!p) return
+    pending.current = null
+    lastSent.current = p.text
+    onChangeRef.current(p.text, p.chips)
   }
+
+  /** 序列化当前 DOM；immediate=true 立即回写（插入 chip / 换行 / 粘贴 / 失焦），否则防抖 160ms */
+  const syncOut = (immediate = false): void => {
+    const { text, chips: cs } = serializePrompt(ref.current)
+    if (text === lastSent.current && pending.current === null) return
+    pending.current = { text, chips: cs }
+    if (immediate) flush()
+    else if (!emitTimer.current) emitTimer.current = setTimeout(flush, 160)
+  }
+
+  // 卸载（关面板/切节点）时把还没抛出去的最后一笔补上
+  useEffect(() => {
+    return () => {
+      if (pending.current) {
+        const p = pending.current
+        pending.current = null
+        onChangeRef.current(p.text, p.chips)
+      }
+      if (emitTimer.current) clearTimeout(emitTimer.current)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const insertChip = (c: MentionCandidate): void => {
     const el = ref.current
@@ -280,7 +357,7 @@ export function PromptEditor({
     s.addRange(r2)
     setOpen(false)
     setQuery('')
-    syncOut()
+    syncOut(true)
   }
 
   const onKeyDown = (e: React.KeyboardEvent): void => {
@@ -316,7 +393,7 @@ export function PromptEditor({
       // 换行交给 contentEditable 默认（insertLineBreak）
       e.preventDefault()
       document.execCommand('insertLineBreak')
-      syncOut()
+      syncOut(true)
       return
     }
   }
@@ -356,7 +433,7 @@ export function PromptEditor({
     e.preventDefault()
     const t = e.clipboardData.getData('text/plain')
     document.execCommand('insertText', false, t)
-    syncOut()
+    syncOut(true)
   }
 
   const minHeight = minRows * 22 + 8
@@ -372,7 +449,10 @@ export function PromptEditor({
         onInput={onInput}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
-        onBlur={() => setTimeout(() => setOpen(false), 180)}
+        onBlur={() => {
+          syncOut(true)
+          setTimeout(() => setOpen(false), 180)
+        }}
         onWheel={(e) => e.stopPropagation()}
         style={fill ? undefined : { minHeight, maxHeight }}
         className={`scroll-area w-full overflow-y-auto rounded-lg bg-black/20 px-2 py-1.5 text-[14px] leading-[1.6] text-white/85 outline-none empty:before:text-white/25 empty:before:content-[attr(data-placeholder)] ${
@@ -402,7 +482,7 @@ export function PromptEditor({
         >
           {grouped.connected.length > 0 && <div className="px-2 pb-1 pt-1 text-[10.5px] text-white/30">已引用</div>}
           {grouped.connected.map((c, i) => (
-            <AtItem key={c.nodeId + i} c={c} active={sel === i} onPick={() => insertChip(c)} onHover={() => setSel(i)} />
+            <AtItem key={c.nodeId + i} c={c} active={sel === i} thumb={i < 12} onPick={() => insertChip(c)} onHover={() => setSel(i)} />
           ))}
           {grouped.free.length > 0 && <div className="px-2 pb-1 pt-1.5 text-[10.5px] text-white/30">未引用</div>}
           {grouped.free.map((c, i) => (
@@ -410,10 +490,14 @@ export function PromptEditor({
               key={c.nodeId + i}
               c={c}
               active={sel === grouped.connected.length + i}
+              thumb={grouped.connected.length + i < 12}
               onPick={() => insertChip(c)}
               onHover={() => setSel(grouped.connected.length + i)}
             />
           ))}
+          {grouped.hidden > 0 && (
+            <div className="px-2 py-1.5 text-center text-[10.5px] text-white/30">还有 {grouped.hidden} 个 · 输入关键词继续筛选</div>
+          )}
           {!flat.length && <div className="px-2 py-4 text-center text-[11.5px] text-white/35">暂无可引用资产，请连入后操作</div>}
           <div className="border-t border-white/[0.06] px-2 py-1.5 text-[10px] text-white/25">↑↓ 选择 · Enter/Tab 插入 · Shift+Tab 全部</div>
         </div>
@@ -422,8 +506,22 @@ export function PromptEditor({
   )
 }
 
-function AtItem({ c, active, onPick, onHover }: { c: MentionCandidate; active: boolean; onPick: () => void; onHover: () => void }): JSX.Element {
+function AtItem({
+  c,
+  active,
+  thumb,
+  onPick,
+  onHover
+}: {
+  c: MentionCandidate
+  active: boolean
+  /** 是否取缩略图：只给最上面几条，避免一次开几十个缩略图/视频解码把界面卡住 */
+  thumb: boolean
+  onPick: () => void
+  onHover: () => void
+}): JSX.Element {
   const meta = TYPE_META[c.type]
+  const isVid = !!c.path && /\.(mp4|mov|webm|mkv)$/i.test(c.path)
   return (
     <button
       onMouseDown={(e) => {
@@ -435,17 +533,14 @@ function AtItem({ c, active, onPick, onHover }: { c: MentionCandidate; active: b
         active ? 'bg-white/12 text-white' : 'text-white/70 hover:bg-white/[0.08]'
       }`}
     >
-      <span className="h-7 w-7 shrink-0 overflow-hidden rounded bg-white/6">
-        {c.path ? (
-          /\.(mp4|mov|webm|mkv)$/i.test(c.path) ? (
-            <video src={assetUrl(c.path)} muted className="h-full w-full object-cover" />
-          ) : (
-            <Thumb path={c.path} size={256} className="h-full w-full object-cover" />
-          )
+      <span className="relative flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded bg-white/6">
+        {thumb && c.path ? (
+          <>
+            <Thumb path={c.path} size={64} className="h-full w-full object-cover" />
+            {isVid && <Icon name="play" size={9} className="absolute text-white/70 drop-shadow" />}
+          </>
         ) : (
-          <span className="flex h-full w-full items-center justify-center text-white/45">
-            <Icon name={meta.icon} size={12} />
-          </span>
+          <Icon name={meta.icon} size={12} className="text-white/45" />
         )}
       </span>
       <span className="min-w-0 flex-1">
