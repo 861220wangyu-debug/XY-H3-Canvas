@@ -117,6 +117,40 @@ export function buildEditorContent(prompt: string, chips: MentionChip[]): Array<
 }
 
 /**
+ * 外部富文本 → 保留排版的纯文本。
+ * 直接取 text/plain 会把 Word / 网页 / 笔记里的分段压成一行（浏览器给的 plain 常常没有换行），
+ * 所以优先解析 text/html：<br> 转换行、块级元素后补换行、列表项加 "- "，其余标签只留文字。
+ */
+function clipboardHtmlToText(html: string): string {
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  doc.querySelectorAll('script,style,img,svg,video,audio,picture').forEach((el) => el.remove())
+  doc.querySelectorAll('br').forEach((el) => el.replaceWith('\n'))
+  doc.querySelectorAll('li').forEach((el) => el.prepend('- '))
+  doc
+    .querySelectorAll('p,div,li,h1,h2,h3,h4,h5,h6,blockquote,pre,tr,section,article,header,footer,table')
+    .forEach((el) => el.after('\n'))
+  const raw = doc.body.textContent ?? ''
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\u00a0]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function escapeHtmlText(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/** 载入历史提示词时把 \n 落成 <br>：直接塞文本节点的话换行会被折叠，多段提示词重开就变一行 */
+function appendTextWithBreaks(parent: HTMLElement, text: string): void {
+  const lines = text.split('\n')
+  lines.forEach((line, i) => {
+    if (i > 0) parent.appendChild(document.createElement('br'))
+    if (line) parent.appendChild(document.createTextNode(line))
+  })
+}
+
+/**
  * chip 里的缩略图缓存（imperative 版，不能直接用 hook）。
  * 原图动辄 10240×5760，直接塞进 20px 的 chip 会让图片解码/合成把主线程按死，
  * 所以 chip 一律先用主进程缩略图（视频则由主进程 ffmpeg 抽首帧）。
@@ -268,7 +302,8 @@ export function PromptEditor({
     restoring.current = true
     el.innerHTML = ''
     buildEditorContent(value, chips).forEach((p) => {
-      el.appendChild(typeof p === 'string' ? document.createTextNode(p) : p)
+      if (typeof p === 'string') appendTextWithBreaks(el, p)
+      else el.appendChild(p)
     })
     if (!value) el.appendChild(document.createElement('br'))
     restoring.current = false
@@ -431,8 +466,14 @@ export function PromptEditor({
 
   const onPaste = (e: React.ClipboardEvent): void => {
     e.preventDefault()
-    const t = e.clipboardData.getData('text/plain')
-    document.execCommand('insertText', false, t)
+    const html = e.clipboardData.getData('text/html')
+    const plain = e.clipboardData.getData('text/plain')
+    // 优先 html：网页/Word 的纯文本经常已经丢光分段，只有 html 里还留着 <p>/<br>
+    const text = html ? clipboardHtmlToText(html) : plain.replace(/\r\n?/g, '\n')
+    if (!text) return
+    // 换行必须落成 <br>；insertText 的 \n 会被 contentEditable 当空白折叠掉
+    const lines = text.split('\n').map(escapeHtmlText).join('<br>')
+    document.execCommand('insertHTML', false, lines)
     syncOut(true)
   }
 
