@@ -613,20 +613,21 @@ function GeneratePanel({
     onPatch({ vision: { ...(node.vision ?? {}), [key]: v } })
   }
 
-  /** 历史提示词（项目级，上限 9999）：点一次生成就落一条，可单删 / 批量删 / 一键填回 */
+  /** 历史提示词（视频 / 图片两套独立，各上限 9999）：点一次生成就落一条，可单删 / 批量删 / 一键填回 */
+  const histKind: 'video' | 'image' = isVideo ? 'video' : 'image'
   const [histOpen, setHistOpen] = useState(false)
   const [hist, setHist] = useState<PromptHistoryEntry[]>([])
   const [histSel, setHistSel] = useState<Set<string>>(new Set())
   useEffect(() => {
     if (!histOpen || !projectId) return
     let alive = true
-    void window.api.promptHistory.list(projectId).then((list) => {
+    void window.api.promptHistory.list(projectId, histKind).then((list) => {
       if (alive) setHist(list)
     })
     return () => {
       alive = false
     }
-  }, [histOpen, projectId])
+  }, [histOpen, projectId, histKind])
   const histToggle = (id: string): void =>
     setHistSel((s) => {
       const next = new Set(s)
@@ -636,14 +637,14 @@ function GeneratePanel({
     })
   const histDelete = async (): Promise<void> => {
     if (!projectId || histSel.size === 0) return
-    setHist(await window.api.promptHistory.remove(projectId, [...histSel]))
+    setHist(await window.api.promptHistory.remove(projectId, histKind, [...histSel]))
     setHistSel(new Set())
   }
   const histClear = async (): Promise<void> => {
     if (!projectId) return
-    setHist(await window.api.promptHistory.clear(projectId))
+    setHist(await window.api.promptHistory.clear(projectId, histKind))
     setHistSel(new Set())
-    toast('历史提示词已清空', 'ok')
+    toast(`${histKind === 'video' ? '视频' : '图片'}历史提示词已清空`, 'ok')
   }
   const applyHistory = (text: string): void => {
     setPrompt(text, [])
@@ -972,7 +973,7 @@ function GeneratePanel({
             >
               <div className="mb-2 flex items-center gap-2">
                 <Icon name="clock" size={13} className="shrink-0 text-[#13d5ff]" />
-                <span className="text-[12.5px] text-white/80">历史提示词</span>
+                <span className="text-[12.5px] text-white/80">历史提示词 · {histKind === 'video' ? '视频' : '图片'}</span>
                 <span className="text-[10.5px] text-white/30">{hist.length} / 9999</span>
                 <div className="ml-auto flex items-center gap-1">
                   <button
@@ -1017,9 +1018,7 @@ function GeneratePanel({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="line-clamp-3 whitespace-pre-wrap text-[11.5px] leading-[1.6] text-white/75">{h.text}</div>
-                      <div className="mt-0.5 text-[10px] text-white/28">
-                        {new Date(h.at).toLocaleString()} · {h.kind === 'video' ? '视频' : '图片'}
-                      </div>
+                      <div className="mt-0.5 text-[10px] text-white/28">{new Date(h.at).toLocaleString()}</div>
                     </div>
                     <button
                       className="shrink-0 rounded-md bg-white/8 px-1.5 py-0.5 text-[10.5px] text-white/70 hover:bg-[#13d5ff]/20 hover:text-white"
@@ -1031,7 +1030,9 @@ function GeneratePanel({
                   </div>
                 ))}
                 {hist.length === 0 && (
-                  <div className="py-12 text-center text-[12px] text-white/30">还没有历史提示词：点一次生成就会自动记一条</div>
+                  <div className="py-12 text-center text-[12px] text-white/30">
+                    还没有{histKind === 'video' ? '视频' : '图片'}历史提示词：点一次生成就会自动记一条
+                  </div>
                 )}
               </div>
             </div>

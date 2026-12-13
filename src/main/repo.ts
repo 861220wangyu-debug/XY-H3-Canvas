@@ -94,35 +94,37 @@ export class Repo {
     return this.readJson<unknown>(path.join(this.projectDir(id), 'timeline.json'), null)
   }
 
-  // ---------- 提示词历史 ----------
-  private historyFile(id: string): string {
-    return path.join(this.projectDir(id), 'prompt-history.json')
+  // ---------- 提示词历史（视频 / 图片各一套，互不混） ----------
+  private historyFile(id: string, kind?: string): string {
+    const k = kind === 'video' ? 'video' : 'image'
+    return path.join(this.projectDir(id), `prompt-history-${k}.json`)
   }
 
-  listPromptHistory(id: string): PromptHistoryEntry[] {
-    return this.readJson<PromptHistoryEntry[]>(this.historyFile(id), [])
+  listPromptHistory(id: string, kind: string): PromptHistoryEntry[] {
+    return this.readJson<PromptHistoryEntry[]>(this.historyFile(id, kind), [])
   }
 
-  /** 按项目留一份历史：同一段文本只保留最新一条，上限 9999 */
+  /** 按项目 + media kind 留一份历史：同一段文本只保留最新一条，每个文件上限 9999 */
   addPromptHistory(id: string, entry: { text: string; nodeId?: string; kind?: string }): PromptHistoryEntry[] {
+    const kind = entry.kind === 'video' ? 'video' : 'image'
     const text = String(entry.text ?? '').trim()
-    if (!text) return this.listPromptHistory(id)
-    const list = this.listPromptHistory(id).filter((e) => e.text !== text)
-    list.unshift({ id: `h_${crypto()}`, text, at: Date.now(), nodeId: entry.nodeId, kind: entry.kind })
+    if (!text) return this.listPromptHistory(id, kind)
+    const list = this.listPromptHistory(id, kind).filter((e) => e.text !== text)
+    list.unshift({ id: `h_${crypto()}`, text, at: Date.now(), nodeId: entry.nodeId, kind })
     const trimmed = list.slice(0, 9999)
-    this.writeJson(this.historyFile(id), trimmed)
+    this.writeJson(this.historyFile(id, kind), trimmed)
     return trimmed
   }
 
-  removePromptHistory(id: string, ids: string[]): PromptHistoryEntry[] {
+  removePromptHistory(id: string, kind: string, ids: string[]): PromptHistoryEntry[] {
     const drop = new Set(ids)
-    const list = this.listPromptHistory(id).filter((e) => !drop.has(e.id))
-    this.writeJson(this.historyFile(id), list)
+    const list = this.listPromptHistory(id, kind).filter((e) => !drop.has(e.id))
+    this.writeJson(this.historyFile(id, kind), list)
     return list
   }
 
-  clearPromptHistory(id: string): PromptHistoryEntry[] {
-    this.writeJson(this.historyFile(id), [])
+  clearPromptHistory(id: string, kind: string): PromptHistoryEntry[] {
+    this.writeJson(this.historyFile(id, kind), [])
     return []
   }
 

@@ -173,12 +173,15 @@ const api = {
     list: (projectId?: string): Promise<Job[]> => ipcRenderer.invoke(IPC.jobList, projectId)
   },
   promptHistory: {
-    list: (projectId: string): Promise<PromptHistoryEntry[]> => ipcRenderer.invoke(IPC.promptHistoryList, projectId),
+    /** kind: 'video' | 'image' —— 两套历史各自独立存盘 */
+    list: (projectId: string, kind: string): Promise<PromptHistoryEntry[]> =>
+      ipcRenderer.invoke(IPC.promptHistoryList, projectId, kind),
     add: (projectId: string, entry: { text: string; nodeId?: string; kind?: string }): Promise<PromptHistoryEntry[]> =>
       ipcRenderer.invoke(IPC.promptHistoryAdd, projectId, entry),
-    remove: (projectId: string, ids: string[]): Promise<PromptHistoryEntry[]> =>
-      ipcRenderer.invoke(IPC.promptHistoryRemove, projectId, ids),
-    clear: (projectId: string): Promise<PromptHistoryEntry[]> => ipcRenderer.invoke(IPC.promptHistoryClear, projectId)
+    remove: (projectId: string, kind: string, ids: string[]): Promise<PromptHistoryEntry[]> =>
+      ipcRenderer.invoke(IPC.promptHistoryRemove, projectId, kind, ids),
+    clear: (projectId: string, kind: string): Promise<PromptHistoryEntry[]> =>
+      ipcRenderer.invoke(IPC.promptHistoryClear, projectId, kind)
   },
   system: {
     open: (target: string): Promise<boolean> => ipcRenderer.invoke(IPC.shellOpen, target),
