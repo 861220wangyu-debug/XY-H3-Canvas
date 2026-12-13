@@ -14,7 +14,7 @@
 
 ## 下载即用
 
-不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.2.2），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.2.3），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
 
 每个版本都在 Release 页留了更新日志，想回退旧版直接下历史版本即可。
 
@@ -107,3 +107,4 @@
 本仓库代码以 MIT 发布；第三方组件与模型权重遵循其各自许可。
 
 第三方组件：**Tela** —— 本地音视频生成引擎，随安装包分发，模型权重需自行获取。
+

@@ -2,7 +2,9 @@ import type { NodeGen } from '@shared/types'
 
 /**
  * 采样配方写进 recipeParams 的「路线 / 权重」键。
- * 这些值一旦留错（例如 FL2VA 底座挂着 REF2VA 的 LoRA），Tela 的防呆会直接拦下整个任务。
+ * 这些值一旦留错（例如 FL2VA 底座挂着 REF2VA 的 LoRA），Tela 的防呆会直接拦下整个任务；
+ * 更隐蔽的是「副 LoRA / 人脸精修」这类残留：不报错，但整条片子的画质和构图会被悄悄带偏。
+ * 所以取消配方时这些键一律清掉，不看上一个配方里到底有没有。
  */
 const ROUTE_KEYS = [
   'lora',
@@ -13,6 +15,8 @@ const ROUTE_KEYS = [
   'checkpoint',
   'text_encoder',
   'image_vae',
+  'dwd_adapter',
+  'facefix',
   'denoise'
 ]
 
@@ -23,8 +27,9 @@ const ROUTE_KEYS = [
  * @param prev  上一个配方的 params（列表没拉回来时传 undefined）
  * @param extra 需要合并进同一次 patch 的其它字段（例如同时要切的子模式）
  *
- * 传了 prev 就按它的键集合精确删除；没传只摘路线 / 权重那几项，
- * 这样 shift / knots / spark / cache 这类专家手调的调优值不会被顺手清掉。
+ * 路线 / 权重键永远清（这是「不使用配方」的语义，也是之前副 LoRA 残留把画质带偏的根因）；
+ * 其余键（shift / knots / spark / window / cache）按 prev 的键集合精确删除，
+ * 专家面板手调的调优值不会被顺手清掉。
  */
 export function clearRecipePatch(
   gen: NodeGen,
@@ -33,7 +38,7 @@ export function clearRecipePatch(
 ): Partial<NodeGen> {
   const rp = { ...(gen.recipeParams ?? {}) }
   for (const k of Object.keys(prev ?? {})) delete rp[k]
-  if (!prev) for (const k of ROUTE_KEYS) delete rp[k]
+  for (const k of ROUTE_KEYS) delete rp[k]
   const had = (k: string): boolean => !prev || k in prev
   return {
     recipeId: '',
