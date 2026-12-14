@@ -1202,10 +1202,31 @@ export default function Workspace({
       // 局部重绘：节点上存过遮罩才走 inpaint，原图/原视频当 canvas 底板一并上传
       const inpaintMask = node.tela?.submode === 'inpaint' ? node.tela?.maskPath : undefined
       // 画幅自动识别：节点没手动定过 aspect 时，跟随首张参考图的真实比例（9:16 竖图不再被 16:9 裁）
-      const params: Record<string, unknown> = { ...(node.tela ?? {}) }
+      // 面板每一栏都是「节点值 ?? 设置里的默认值」显示的，所以这里必须先把默认值补齐：
+      // 否则节点上没单独设过的项（尤其 steps / lora）会以空值发出去，后端按原生 25 步跑，
+      // 面板显示 4 步 / 某个加速 LoRA，实际完全没生效。
+      const gd = config?.gen
+      const genDefaults: Record<string, unknown> = gd
+        ? {
+            aspect: gd.aspect,
+            mp: gd.mp,
+            seconds: gd.seconds,
+            sampler: gd.sampler,
+            steps: gd.steps,
+            cfg: gd.cfg,
+            lora: gd.lora,
+            loraStrength: gd.loraStrength,
+            seed: gd.seed,
+            batchCount: gd.batchCount,
+            batchSeedMode: gd.batchSeedMode,
+            negative: gd.negative
+          }
+        : {}
+      const params: Record<string, unknown> = { ...genDefaults, ...(node.tela ?? {}) }
       // 生成配置节点的「张数」真正落到 batch_count（Tela 只在图像端消费，视频端忽略）
       if (kind === 'image' && Number(node.genCount) > 1) params.batchCount = Number(node.genCount)
-      if (!params.aspect) {
+      // 只有节点自己没定过画幅时才自动识别，别把用户/默认值显式选的画幅再改掉
+      if (node.tela?.aspect === undefined) {
         const firstImage = refs.find((p) => IMAGE_EXT.test(p))
         if (firstImage) {
           const size = await probeMediaSize(firstImage)

@@ -18,7 +18,7 @@ export interface RefBundle {
  * 注意：`auto_pika` / `auto_lightx2v` 这类别名是**配方本体**要用的值，交给 Tela 按底座路线解析，
  * 不能当残留摘掉 —— 摘了会回落成默认 8 步 LoRA，与配方的采样档对不上。
  */
-function stripStaleLora(lora: string, submode: string | undefined, fromRecipe: boolean): string {
+function stripStaleLora(lora: string, _submode: string | undefined, fromRecipe: boolean): string {
   // 面板显示的就是发出去的值：空 = 不挂 LoRA，显式 auto / none 原样保留。
   // 后端把空串 `''` 当 falsy → `requested_lora or "auto"` 会自己挑一条加速 LoRA 挂上，
   // 面板看着「未选」，实际跑了另一套 LoRA。所以这里一律给 `none`，不给后端留自动兜底的口子。
@@ -29,10 +29,10 @@ function stripStaleLora(lora: string, submode: string | undefined, fromRecipe: b
   // 没选配方时，只有用户在专家面板手选的权重文件名才该留下；
   // auto_xxx 这类别名只可能来自配方，属于取消后的残留，必须明确发 none（发空串会被后端当 auto）。
   if (!/\.(safetensors|ckpt|pt|pth|bin)$/i.test(lora)) return 'none'
-  const route = String(submode ?? '')
-  const low = lora.toLowerCase()
-  if (route === 'fl2va' && low.includes('ref2va')) return 'none'
-  if (route === 'multiref' && low.includes('fl2va')) return 'none'
+  // 显式文件名 = 用户在专家面板亲手选的，一律尊重面板，不再按子模式 / 文件名猜路线去摘。
+  // 旧规则在这里按「子模式 fl2va 就禁用 ref2va 权重」硬摘，结果是底座明明是 ref2va、
+  // 用户也选了 ref2va 加速 LoRA，却被打回 none → 后端无加速 LoRA 就按原生 25 步跑，
+  // 面板怎么改都不生效。跨线真冲突交给后端（lora_ckpt_role_mismatch 是 soft 冲突，可提示可覆盖）。
   return lora
 }
 
