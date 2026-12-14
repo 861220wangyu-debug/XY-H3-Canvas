@@ -562,17 +562,26 @@ function GeneratePanel({
   /** 生成中再点一次生成按钮 = 中止这个任务（Tela 按 job 取消，只影响本节点这一单） */
   const cancelRun = (): void => cancelJobOf(node, toast)
   const comfyMode = (useApp((s) => s.config)?.gen.backend ?? 'tela') === 'comfy'
+  const patchConfig = useApp((s) => s.patchConfig)
+  /** 新手 / 专家两档：对齐 Tela 工作台，切换后整块参数面板即时重排 */
+  const cfgGen = useApp((s) => s.config?.gen)
+  const expertMode = !!cfgGen?.expertMode
+  const toggleExpert = (): void => {
+    if (!cfgGen) return
+    void patchConfig({ gen: { ...cfgGen, expertMode: !expertMode } })
+  }
   const [pickerOpen, setPickerOpen] = useState(false)
   /** 提示词叠层大编辑器（长文本时从「编辑」按钮进入） */
   const [promptOverlay, setPromptOverlay] = useState(false)
   /** 局部重绘遮罩编辑器 */
   const [maskOpen, setMaskOpen] = useState(false)
-  /** 画面辅助（风格/构图/光影…）折叠：记住上次选择，默认展开 */
+  /** 画面辅助（风格/构图/光影…）默认收起：只留一行摘要，用过才展开；展开状态按用户选择记在本地 */
   const [visionOpen, setVisionOpen] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('h3.visionStrip') !== '0'
+      // 只有用户显式展开过（存成 '1'）才默认展开；没存过 = 收起
+      return localStorage.getItem('h3.visionStrip') === '1'
     } catch {
-      return true
+      return false
     }
   })
   const toggleVision = (): void => {
@@ -716,11 +725,20 @@ function GeneratePanel({
         <ToolButton icon="upload" label="素材导入" onClick={() => setPickerOpen(true)} />
         <div className="ml-auto flex items-center gap-1">
           <button
-            className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white"
-            onClick={() => onPatch({ showParams: !node.showParams })}
-            title="参数"
+            className={`flex h-6 items-center gap-1 rounded-md px-1.5 text-[10.5px] transition-colors ${
+              expertMode
+                ? 'bg-white/[0.09] text-white/65 hover:bg-white/[0.14] hover:text-white'
+                : 'bg-[#4df2c8]/15 text-[#4df2c8]/90 hover:bg-[#4df2c8]/25 hover:text-[#4df2c8]'
+            }`}
+            onClick={toggleExpert}
+            title={
+              expertMode
+                ? '当前：专家模式（采样 / 增强层 / 模型按分区折叠在「更多参数」里）· 点一下切到新手模式，只留模式 / 分辨率 / 比例 / 时长'
+                : '当前：新手模式（只常显模式 / 分辨率 / 比例 / 时长，其余收在「更多参数」）· 点一下切到专家模式'
+            }
           >
-            <Icon name="grid" size={12} />
+            <Icon name={expertMode ? 'grid' : 'sparkle'} size={12} />
+            {expertMode ? '专家' : '新手'}
           </button>
           <button
             className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white"
@@ -739,8 +757,8 @@ function GeneratePanel({
         </div>
       </div>
 
-      {/* 素材条（LibTV 图1）：风格 / 配色 / 构图 / 节奏 / 相机 / 特效 / 运镜
-          默认紧凑排布，可整块折叠成一行，折起后只显示已选项，省出下半屏 */}
+      {/* 画面辅助（风格 / 配色 / 构图 / 节奏 / 相机 / 特效 / 景别 / 角度 / 光影）
+          默认收起成一行摘要，点开才铺出 pill；已选项在收起状态也能看到，不占面板高度 */}
       <div className="flex items-center gap-1">
         <button
           onClick={toggleVision}

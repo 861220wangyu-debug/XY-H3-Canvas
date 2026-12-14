@@ -734,6 +734,7 @@ export function TelaDefaults(): JSX.Element {
             onChange={(e) => set({ expertMode: e.target.checked })}
           />
           专家模式：节点面板暴露主模型 / LoRA / 文本编码器 / 量化 / Sigma / Spark / Cache / 长视频窗口
+          <span className="text-white/35">（与节点面板顶部的「新手 / 专家」开关是同一个状态）</span>
         </label>
       </div>
       <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
