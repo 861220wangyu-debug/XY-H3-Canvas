@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { Icon } from '../Icon'
 import { useTelaScan } from '../../lib/telaModels'
 import { UPSCALERS } from './UpscaleParams'
+import { resolveImageSize, resolveVideoSize, scaleSize, sizeIssue } from '../../lib/telaSize'
 import type { NodeGen } from '@shared/types'
 import type { TelaCaps } from '@shared/tela'
 
@@ -26,7 +27,8 @@ export function LayersParams({
   hasRefImage,
   hasRefVideo,
   caps,
-  onChange
+  onChange,
+  defaultOpen
 }: {
   gen: NodeGen
   kind: 'video' | 'image' | 'swap'
@@ -34,8 +36,10 @@ export function LayersParams({
   hasRefVideo?: boolean
   caps?: TelaCaps
   onChange: (patch: NodeGen) => void
+  /** 专家模式下默认展开：分区就在面板里，不用先点一次才知道有哪些能力 */
+  defaultOpen?: boolean
 }): JSX.Element {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(!!defaultOpen)
   const [busy, setBusy] = useState(false)
   // 与专家参数共用同一份清单缓存：展开瞬间就有选项，不再等磁盘扫描
   const scan = useTelaScan()
@@ -62,6 +66,30 @@ export function LayersParams({
   }
 
   const luOn = (gen.latentUpscaler ?? '') !== '' && gen.latentUpscaler !== 'off'
+  const luMode = (gen.latentUpscalerMode ?? 'split') as 'split' | 'refine' | 'upscale_only'
+  const luSizeRaw = (gen.latentUpscalerSize ?? '').trim()
+  const luScaleRaw = String(Number(gen.latentUpscalerScale ?? 2) || 2)
+  /** 有显式 W×H 就是「自定义」，否则按倍率档显示 */
+  const luScaleSel = luSizeRaw ? 'custom' : luScaleRaw
+  // 一段输出的实际像素：跟后端同一张 VIDEO_SIZE_MAP / IMAGE_SIZE_MAP 换算，用来实时显示二采目标
+  const customWH =
+    Number(gen.sizeW ?? 0) >= 256 && Number(gen.sizeH ?? 0) >= 256 ? `${Math.round(Number(gen.sizeW))}x${Math.round(Number(gen.sizeH))}` : ''
+  const baseSize =
+    kind === 'image'
+      ? resolveImageSize(gen.aspect ?? '', gen.mp ?? '4mp', customWH)
+      : resolveVideoSize(gen.aspect ?? '', gen.mp ?? '0.98', customWH)
+  // 倍率档算出来的像素只是「按倍率放大再 32 对齐」的预估，真实尺寸由引擎定，所以加 ≈
+  const luScaledTarget = scaleSize(baseSize, Number(gen.latentUpscalerScale ?? 2))
+  const luTarget = luSizeRaw || (luScaledTarget ? `≈${luScaledTarget}` : '')
+  /** 目标倍率 / 分辨率：切档位时把另一头的值清干净，避免 scale 和 size 同时被发给后端 */
+  const pickLuScale = (v: string): void => {
+    if (v === 'custom') {
+      setGen({ latentUpscalerSize: luSizeRaw || scaleSize(baseSize, 2) || '1920x1088', latentUpscalerScale: 2 })
+    } else {
+      setGen({ latentUpscalerScale: Number(v) || 2, latentUpscalerSize: '' })
+    }
+  }
+
   const extraCount = (gen.extraLoras ?? []).filter((l) => l?.file).length
   const cnOn = (gen.controlnetMode ?? 'off') !== 'off'
   const sizeOn = Number(gen.sizeW ?? 0) >= 256 && Number(gen.sizeH ?? 0) >= 256
@@ -71,7 +99,7 @@ export function LayersParams({
 
   // 一行摘要：收起时也知道自己开了什么，不用每次展开确认
   const summary = [
-    luOn ? `潜放大 ${gen.latentUpscaler}` : '',
+    luOn ? `潜放大 ${gen.latentUpscaler}${luSizeRaw ? ` ${luSizeRaw}` : ` ×${luScaleRaw}`}` : '',
     extraCount ? `+${extraCount} LoRA` : '',
     cnOn ? '结构控制' : '',
     postOn ? `生成后超分 ${gen.upscaler || 'relayvsr'} ×${gen.upscalerScale ?? 2}` : '',
@@ -109,13 +137,22 @@ export function LayersParams({
           {canLatent && (
             <section className="rounded-md bg-white/[0.03] p-1.5">
               <div className="mb-1 flex items-center gap-1.5">
-                <span className="text-[10.5px] text-white/60">潜空间放大</span>
+                <span className="text-[10.5px] text-white/60">潜空间二采</span>
                 {caps?.latent_upscaler === false ? (
                   <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.20+</span>
                 ) : (
                   <span className="rounded bg-[#4df2c8]/12 px-1 text-[9px] text-[#4df2c8]/80">引擎已支持</span>
                 )}
-                <span className="ml-auto text-[9px] text-white/25">比像素超分更保细节，默认关</span>
+                {luOn && luTarget ? (
+                  <span
+                    className="mono ml-auto rounded bg-[#7c5cff]/15 px-1 text-[9px] text-[#b9a7ff]/90"
+                    title={`一段输出 ${baseSize || '未知'}，二采后 ${luTarget}`}
+                  >
+                    目标 {luTarget}
+                  </span>
+                ) : (
+                  <span className="ml-auto text-[9px] text-white/25">默认关 · 比像素超分更保细节</span>
+                )}
               </div>
               <div className="grid grid-cols-4 gap-1.5">
                 <label className={LABEL + ' col-span-2'}>
@@ -150,23 +187,128 @@ export function LayersParams({
                   </select>
                 </label>
                 <label className={LABEL}>
-                  重绘 denoise
-                  <input
-                    className={NUM}
-                    type="number"
-                    step={0.05}
-                    min={0}
-                    max={1}
-                    value={gen.latentUpscalerDenoise ?? 0.45}
-                    onChange={(e) => setGen({ latentUpscalerDenoise: Number(e.target.value) })}
-                  />
+                  目标倍率 / 分辨率
+                  <select className={SEL} value={luScaleSel} onChange={(e) => pickLuScale(e.target.value)}>
+                    <option value="2">2×（默认）</option>
+                    <option value="1.5">1.5×</option>
+                    <option value="custom">自定义 W×H</option>
+                    {luScaleSel !== '2' && luScaleSel !== '1.5' && luScaleSel !== 'custom' ? (
+                      <option value={luScaleSel}>{luScaleSel}×（节点原值）</option>
+                    ) : null}
+                  </select>
                 </label>
+
+                {/* 自定义目标尺寸：后端要求宽高都是 32 的倍数，填错会直接报硬冲突，这里先拦一道 */}
+                {luOn && luScaleSel === 'custom' && (
+                  <>
+                    <label className={LABEL + ' col-span-2'}>
+                      目标 W×H（32 对齐）
+                      <input
+                        className={NUM}
+                        placeholder="如 1920x1088"
+                        value={gen.latentUpscalerSize ?? ''}
+                        onChange={(e) =>
+                          onChange({ latentUpscalerSize: e.target.value.replace(/[^0-9xX×]/g, '').replace(/[×X]/g, 'x') })
+                        }
+                      />
+                    </label>
+                    <div className="col-span-2 flex items-end text-[9.5px] leading-relaxed text-white/30">
+                      {sizeIssue(gen.latentUpscalerSize ?? '') ? (
+                        <span className="text-amber-300/85">{sizeIssue(gen.latentUpscalerSize ?? '')}</span>
+                      ) : (
+                        `一段输出 ${baseSize || '按后端档位'}；2× 应该是 ≈${scaleSize(baseSize, 2) || '—'}`
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {/* split：一段 / 二段的步数拆分 + 分界 sigma（留空都由引擎按总步数自动拆） */}
+                {luOn && luMode === 'split' && (
+                  <>
+                    <label className={LABEL}>
+                      一段低分步数 S1
+                      <input
+                        className={NUM}
+                        type="number"
+                        min={0}
+                        max={32}
+                        placeholder="自动"
+                        value={gen.latentUpscalerS1 ?? ''}
+                        onChange={(e) =>
+                          onChange({ latentUpscalerS1: e.target.value === '' ? undefined : Math.max(0, Math.round(Number(e.target.value))) })
+                        }
+                      />
+                    </label>
+                    <label className={LABEL}>
+                      二段高分步数 S2
+                      <input
+                        className={NUM}
+                        type="number"
+                        min={0}
+                        max={32}
+                        placeholder="自动"
+                        value={gen.latentUpscalerS2 ?? ''}
+                        onChange={(e) =>
+                          onChange({ latentUpscalerS2: e.target.value === '' ? undefined : Math.max(0, Math.round(Number(e.target.value))) })
+                        }
+                      />
+                    </label>
+                    <label className={LABEL}>
+                      分界 sigma
+                      <input
+                        className={NUM}
+                        type="number"
+                        step={0.05}
+                        min={0.05}
+                        max={0.95}
+                        placeholder="自动"
+                        value={gen.latentUpscalerSplitSigma ?? ''}
+                        onChange={(e) =>
+                          onChange({
+                            latentUpscalerSplitSigma:
+                              e.target.value === '' ? undefined : Math.min(0.95, Math.max(0.05, Number(e.target.value)))
+                          })
+                        }
+                      />
+                    </label>
+                    <div className="flex items-end text-[9px] leading-relaxed text-white/28">
+                      留空 = 引擎按总步数自动拆（4 步 → 3+1，6 步 → 4+2）
+                    </div>
+                  </>
+                )}
+
+                {/* refine：同模型二采只吃 denoise，二段步数由引擎按 denoise 推 */}
+                {luOn && luMode === 'refine' && (
+                  <>
+                    <label className={LABEL}>
+                      二段重绘 denoise
+                      <input
+                        className={NUM}
+                        type="number"
+                        step={0.05}
+                        min={0.05}
+                        max={1}
+                        value={gen.latentUpscalerDenoise ?? 0.45}
+                        onChange={(e) => onChange({ latentUpscalerDenoise: Number(e.target.value) })}
+                      />
+                    </label>
+                    <div className="col-span-3 flex items-end text-[9px] leading-relaxed text-white/28">
+                      二段高分精修步数 = max(min(一段步数, 4), ceil(一段步数 × denoise))；官方直跑默认 0.45
+                    </div>
+                  </>
+                )}
+                {luOn && luMode === 'upscale_only' && (
+                  <div className="col-span-4 text-[9px] leading-relaxed text-white/28">
+                    纯放大不再重绘：不吃 S1 / S2 / denoise，只用倍率或 W×H；与 pi-H3 DWD 适配器互斥。
+                  </div>
+                )}
+
                 <div className="col-span-4 text-[9.5px] leading-relaxed text-white/28">
                   {scan && (scan.available_latent_upscalers ?? []).length === 0
                     ? missingHint('潜空间放大权重', 'models/latent_upscale_models')
                     : 'split 会在后半程换模型二采（引擎自动按 4→3+1 / 6→4+2 拆步）；已经开像素超分时两段会串联，显存不够先关一个。'}
                 </div>
-                {Number(gen.latentUpscalerDenoise ?? 0.45) > 0.6 && (
+                {luOn && luMode === 'refine' && Number(gen.latentUpscalerDenoise ?? 0.45) > 0.6 && (
                   <div className="col-span-4 text-[9.5px] leading-relaxed text-amber-300/80">
                     重绘 denoise {Number(gen.latentUpscalerDenoise)} 偏高：二采会把一段画出来的细节大面积重画掉，成片会发软发糊。官方直跑默认 0.45，保细节建议 ≤0.5。
                   </div>
@@ -174,6 +316,106 @@ export function LayersParams({
               </div>
             </section>
           )}
+
+          {/* 生成后像素超分：视频 / 图片都吃，勾上就和生成走同一条任务，直接出放大结果 */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">生成后像素超分</span>
+              {caps?.upscaler === false ? (
+                <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.19+</span>
+              ) : null}
+              <span className="ml-auto text-[9px] text-white/25">--upscaler</span>
+            </div>
+            <div className="mb-1 grid grid-cols-2 gap-1">
+              <button
+                className={`h-6 rounded-md text-[10.5px] ${
+                  postOn ? 'bg-white/[0.06] text-white/45 hover:bg-white/10' : 'bg-white/[0.08] text-white'
+                }`}
+                onClick={() => onChange({ postUpscale: false })}
+              >
+                关闭
+              </button>
+              <button
+                className={`h-6 rounded-md text-[10.5px] ${
+                  postOn ? 'bg-emerald-500/25 text-emerald-100' : 'bg-white/[0.06] text-white/60 hover:bg-white/10'
+                }`}
+                onClick={() => onChange({ postUpscale: true, upscaler: gen.upscaler && gen.upscaler !== 'off' ? gen.upscaler : 'relayvsr' })}
+              >
+                开启像素超分
+              </button>
+            </div>
+            <div className={`grid grid-cols-4 gap-1.5 ${postOn ? '' : 'pointer-events-none opacity-40'}`}>
+              <label className={LABEL + ' col-span-2'}>
+                超分引擎
+                <select className={SEL} value={gen.upscaler && gen.upscaler !== 'off' ? gen.upscaler : 'relayvsr'} onChange={(e) => onChange({ upscaler: e.target.value })}>
+                  {UPSCALERS.map((u) => (
+                    <option key={u.id} value={u.id} title={u.hint}>
+                      {u.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={LABEL}>
+                放大倍率
+                <select className={SEL} value={String(gen.upscalerScale ?? 2)} onChange={(e) => onChange({ upscalerScale: Number(e.target.value) })}>
+                  {[2, 1.5, 3, 4].map((n) => (
+                    <option key={n} value={n}>
+                      ×{n}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={LABEL}>
+                权重精度
+                <select className={SEL} value={gen.upscalerQuant ?? 'int8'} onChange={(e) => onChange({ upscalerQuant: e.target.value })}>
+                  <option value="int8">INT8 / 自动 ConvRot</option>
+                  <option value="bf16">BF16</option>
+                </select>
+              </label>
+              <label className={LABEL}>
+                锐度细节
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={1}
+                  value={gen.upscalerDetail ?? 1}
+                  onChange={(e) => onChange({ upscalerDetail: Number(e.target.value) })}
+                />
+              </label>
+              <label className={LABEL}>
+                关键帧间隔（帧）
+                <input
+                  className={NUM}
+                  type="number"
+                  step={1}
+                  min={1}
+                  value={gen.upscalerInterval ?? 15}
+                  onChange={(e) => onChange({ upscalerInterval: Number(e.target.value) })}
+                />
+              </label>
+              <label className={LABEL + ' col-span-2'}>
+                超分后色彩修复
+                <select
+                  className={SEL}
+                  value={gen.upscalerColorFix ?? 'lab'}
+                  onChange={(e) => onChange({ upscalerColorFix: e.target.value })}
+                  title="studio 的 --color-fix：lab 是默认（不发参数），其余三档会显式传给 SeedVR2"
+                >
+                  <option value="lab">lab（默认，原色对齐）</option>
+                  <option value="wavelet">wavelet 小波对齐</option>
+                  <option value="adain">adain 色彩统计迁移</option>
+                  <option value="off">off 不做修复</option>
+                </select>
+              </label>
+            </div>
+            {postOn && (
+              <div className="mt-1 text-[9.5px] leading-relaxed text-white/28">
+                超分在同一条任务里接着跑，耗时与显存都会明显上升；SeedVR2 两档更吃显存，12G 卡建议先试 RelayVSR。
+              </div>
+            )}
+          </section>
 
           {/* 多 LoRA */}
           <section className="rounded-md bg-white/[0.03] p-1.5">
@@ -311,8 +553,8 @@ export function LayersParams({
           {/* 参考图约束 + 潜放大目标尺寸：以前这两项后端都收，画布没入口 */}
           <section className="rounded-md bg-white/[0.03] p-1.5">
             <div className="mb-1 flex items-center gap-1.5">
-              <span className="text-[10.5px] text-white/60">参考图 · 二采</span>
-              <span className="ml-auto text-[9px] text-white/25">参考图后缀 / 潜放大后尺寸</span>
+              <span className="text-[10.5px] text-white/60">参考图上限</span>
+              <span className="ml-auto text-[9px] text-white/25">--ref 后缀：:max / :match / :0.92mp</span>
             </div>
             <div className="grid grid-cols-4 gap-1.5">
               <label className={LABEL + ' col-span-2'}>
@@ -330,15 +572,9 @@ export function LayersParams({
                 </select>
               </label>
               {canLatent && (
-                <label className={LABEL + ' col-span-2'}>
-                  潜放大目标尺寸
-                  <input
-                    className={NUM}
-                    placeholder="留空 = 按档位自动，如 2048x1152"
-                    value={gen.latentUpscalerSize ?? ''}
-                    onChange={(e) => setGen({ latentUpscalerSize: e.target.value.replace(/[^0-9xX×]/g, '').replace(/[×X]/g, 'x') })}
-                  />
-                </label>
+                <div className="col-span-2 flex items-end text-[9.5px] leading-relaxed text-white/30">
+                  潜放大目标尺寸已并进上面的「潜空间二采 → 目标倍率 / 分辨率」
+                </div>
               )}
               {!canLatent && (
                 <div className="col-span-2 text-[9.5px] leading-relaxed text-white/25">
@@ -346,7 +582,7 @@ export function LayersParams({
                 </div>
               )}
               <div className="col-span-4 text-[9.5px] leading-relaxed text-white/28">
-                参考图上限是「生成时喂给引擎的参考图分辨率」，压小能省显存、比例失真更少；目标尺寸只在开了潜空间放大时生效，格式 WxH（32 对齐），填错后端会退回自动。
+                参考图上限是「生成时喂给引擎的参考图分辨率」，压小能省显存、比例失真更少。
               </div>
               {gen.refSizeMode === '0.92mp' && (
                 <div className="col-span-4 text-[9.5px] leading-relaxed text-amber-300/80">
@@ -458,106 +694,6 @@ export function LayersParams({
               </div>
             </section>
           )}
-
-          {/* 生成后像素超分：视频 / 图片都吃，勾上就和生成走同一条任务，直接出放大结果 */}
-          <section className="rounded-md bg-white/[0.03] p-1.5">
-            <div className="mb-1 flex items-center gap-1.5">
-              <span className="text-[10.5px] text-white/60">生成后像素超分</span>
-              {caps?.upscaler === false ? (
-                <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.19+</span>
-              ) : null}
-              <span className="ml-auto text-[9px] text-white/25">--upscaler</span>
-            </div>
-            <div className="mb-1 grid grid-cols-2 gap-1">
-              <button
-                className={`h-6 rounded-md text-[10.5px] ${
-                  postOn ? 'bg-white/[0.06] text-white/45 hover:bg-white/10' : 'bg-white/[0.08] text-white'
-                }`}
-                onClick={() => onChange({ postUpscale: false })}
-              >
-                关闭
-              </button>
-              <button
-                className={`h-6 rounded-md text-[10.5px] ${
-                  postOn ? 'bg-emerald-500/25 text-emerald-100' : 'bg-white/[0.06] text-white/60 hover:bg-white/10'
-                }`}
-                onClick={() => onChange({ postUpscale: true, upscaler: gen.upscaler && gen.upscaler !== 'off' ? gen.upscaler : 'relayvsr' })}
-              >
-                开启像素超分
-              </button>
-            </div>
-            <div className={`grid grid-cols-4 gap-1.5 ${postOn ? '' : 'pointer-events-none opacity-40'}`}>
-              <label className={LABEL + ' col-span-2'}>
-                超分引擎
-                <select className={SEL} value={gen.upscaler && gen.upscaler !== 'off' ? gen.upscaler : 'relayvsr'} onChange={(e) => onChange({ upscaler: e.target.value })}>
-                  {UPSCALERS.map((u) => (
-                    <option key={u.id} value={u.id} title={u.hint}>
-                      {u.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className={LABEL}>
-                放大倍率
-                <select className={SEL} value={String(gen.upscalerScale ?? 2)} onChange={(e) => onChange({ upscalerScale: Number(e.target.value) })}>
-                  {[2, 1.5, 3, 4].map((n) => (
-                    <option key={n} value={n}>
-                      ×{n}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className={LABEL}>
-                权重精度
-                <select className={SEL} value={gen.upscalerQuant ?? 'int8'} onChange={(e) => onChange({ upscalerQuant: e.target.value })}>
-                  <option value="int8">INT8 / 自动 ConvRot</option>
-                  <option value="bf16">BF16</option>
-                </select>
-              </label>
-              <label className={LABEL}>
-                锐度细节
-                <input
-                  className={NUM}
-                  type="number"
-                  step={0.05}
-                  min={0}
-                  max={1}
-                  value={gen.upscalerDetail ?? 1}
-                  onChange={(e) => onChange({ upscalerDetail: Number(e.target.value) })}
-                />
-              </label>
-              <label className={LABEL}>
-                关键帧间隔（帧）
-                <input
-                  className={NUM}
-                  type="number"
-                  step={1}
-                  min={1}
-                  value={gen.upscalerInterval ?? 15}
-                  onChange={(e) => onChange({ upscalerInterval: Number(e.target.value) })}
-                />
-              </label>
-              <label className={LABEL + ' col-span-2'}>
-                超分后色彩修复
-                <select
-                  className={SEL}
-                  value={gen.upscalerColorFix ?? 'lab'}
-                  onChange={(e) => onChange({ upscalerColorFix: e.target.value })}
-                  title="studio 的 --color-fix：lab 是默认（不发参数），其余三档会显式传给 SeedVR2"
-                >
-                  <option value="lab">lab（默认，原色对齐）</option>
-                  <option value="wavelet">wavelet 小波对齐</option>
-                  <option value="adain">adain 色彩统计迁移</option>
-                  <option value="off">off 不做修复</option>
-                </select>
-              </label>
-            </div>
-            {postOn && (
-              <div className="mt-1 text-[9.5px] leading-relaxed text-white/28">
-                超分在同一条任务里接着跑，耗时与显存都会明显上升；SeedVR2 两档更吃显存，12G 卡建议先试 RelayVSR。
-              </div>
-            )}
-          </section>
 
           {/* 分镜：逐镜重抽 + 拆段导出 */}
           {gen.submode === 'shots' && (

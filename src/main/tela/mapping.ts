@@ -124,6 +124,14 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
     out.latent_upscaler_mode = gen.latentUpscalerMode ?? 'split'
     if (Number.isFinite(gen.latentUpscalerS1) && Number(gen.latentUpscalerS1) > 0) out.latent_upscaler_s1 = gen.latentUpscalerS1
     if (Number.isFinite(gen.latentUpscalerS2) && Number(gen.latentUpscalerS2) > 0) out.latent_upscaler_s2 = gen.latentUpscalerS2
+    // split 的分界 sigma：只有 split 模式才认，空则让引擎按 S1/S2 自动挑
+    if (
+      (gen.latentUpscalerMode ?? 'split') === 'split' &&
+      Number.isFinite(gen.latentUpscalerSplitSigma) &&
+      Number(gen.latentUpscalerSplitSigma) > 0
+    ) {
+      out.latent_upscaler_split_sigma = gen.latentUpscalerSplitSigma
+    }
     if (Number.isFinite(gen.latentUpscalerDenoise)) out.latent_upscaler_denoise = gen.latentUpscalerDenoise
     if (Number.isFinite(gen.latentUpscalerScale) && Number(gen.latentUpscalerScale) > 0) {
       out.latent_upscaler_scale = gen.latentUpscalerScale

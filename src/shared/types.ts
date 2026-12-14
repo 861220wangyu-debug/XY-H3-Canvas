@@ -170,6 +170,8 @@ export interface NodeGen {
   latentUpscalerS2?: number
   latentUpscalerDenoise?: number
   latentUpscalerScale?: number
+  /** split 二采的分界 sigma（空 = 引擎按步数自动挑） */
+  latentUpscalerSplitSigma?: number
   /** 结构控制：off | ref1（用第 1 张参考图）| video（用连入视频） */
   controlnetMode?: 'off' | 'ref1' | 'video' | 'custom'
   controlnetFile?: string
@@ -275,6 +277,7 @@ export interface GenDefaults
       | 'latentUpscalerS2'
       | 'latentUpscalerDenoise'
       | 'latentUpscalerScale'
+      | 'latentUpscalerSplitSigma'
       | 'controlnetMode'
       | 'controlnetFile'
       | 'controlnetStrength'
