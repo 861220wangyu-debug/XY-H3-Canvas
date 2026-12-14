@@ -1189,12 +1189,18 @@ export default function Workspace({
       // 否则 http 上传后会被当成 ref_image 塞给模型（甚至是第一张），生成必然跑偏
       const onlyImages = (list: string[]): string[] =>
         list.filter((p) => !!p && IMAGE_EXT.test(p) && !/\.gif$/i.test(p))
-      const refs =
+      let refs =
         node.kind === 'config'
           ? onlyImages(resourcePaths)
           : node.kind === 'video'
             ? onlyImages(mergeRefs([...(node.video?.refImages ?? []), ...(node.refs ?? [])]))
             : onlyImages(mergeRefs(node.refs ?? []))
+      /**
+       * 续拍的首帧软锁：尾帧已经以 `--first-frame` 强引导发出去了，不能再占一个参考槽。
+       * 否则用户连进来的人物图会被挤到 `<Picture 2>`，提示词里的 `<Picture 1>` 静默改义。
+       */
+      const softFF = (node.tela?.softFirstFrame ?? '').trim()
+      if (softFF) refs = refs.filter((p) => p !== softFF)
       // 音频节点只把选择的文件存在 refs[0]（没有 assetPath），不回退就永远是空音轨
       const audioRes = resources.find((r) => r.kind === 'audio')
       const audioFile = audioRes?.assetPath || (audioRes as { refs?: string[] } | undefined)?.refs?.[0] || undefined
@@ -1424,7 +1430,11 @@ export default function Workspace({
 
   /**
    * 尾帧续拍：抽本段视频的最后一帧，作为下一段的首帧。
-   * 在右侧新建一个视频节点（fl2va 首帧模式），把尾帧挂成它的首帧参考并连线。
+   *
+   * 这里刻意**不用 fl2va 子模式**：FL2VA 路线在 Tela 里只有首/尾帧两个 keyframe 槽，
+   * 参考图会被引擎直接丢掉（实测 fl2va 的 CLI 里根本没有 --ref），人物/场景一致性会散。
+   * 改走「多参考 + 首帧软锁」：参考对象照常生效，尾帧用 softFirstFrame 以 `--first-frame`
+   * 追加到 CLI 末尾做强引导。代价是首帧不保证像素级等于上一镜尾帧，接缝可能轻微跳一下。
    */
   const extendFrom = async (node: CanvasNodeData): Promise<void> => {
     if (!projectId || !node.assetPath) return
@@ -1437,8 +1447,12 @@ export default function Workspace({
         assetName: '尾帧',
         assetWidth: res.width,
         assetHeight: res.height,
-        video: { ...defaultVideoData(config?.comfy), prompt: '', refImages: [res.path] },
-        tela: { ...(created.tela ?? {}), submode: 'fl2va' }
+        video: { ...defaultVideoData(config?.comfy), prompt: '', refImages: [] },
+        tela: {
+          ...(created.tela ?? {}),
+          submode: 'multiref',
+          softFirstFrame: res.path
+        } as CanvasNodeData['tela']
       })
       setEdges((prev) => {
         const next: Edge[] = [...prev, { id: uid('e'), from: node.id, to: created.id, kind: 'input' }]

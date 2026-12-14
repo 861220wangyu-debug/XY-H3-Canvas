@@ -69,6 +69,13 @@ export interface TelaVideoRequest {
   extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
   spark_reblock_reuse?: 'on' | 'off'
   color_match?: 'off' | 'reinhard'
+  /**
+   * 追加原始 CLI（Tela 会 shlex 解析后拼到命令末尾）。
+   * 续拍的首帧软锁就靠它把 `--first-frame` 加到多参考路线上。
+   */
+  extra_args?: string
+  /** 专家覆盖：允许绕过 L3 软冲突提示 */
+  expert_override?: boolean
 }
 
 export interface TelaImageRequest {

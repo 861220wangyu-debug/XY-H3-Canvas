@@ -193,6 +193,12 @@ export interface NodeGen {
   shotOnly?: number
   /** 分镜计划（秒/镜），由「检测切镜」写入；提示词仍按 || 逐镜拆分 */
   shotsPlan?: Array<{ seconds: number }>
+  /**
+   * 首帧软锁（续拍用）：把这张图的绝对路径以 `--first-frame` 追加到 CLI。
+   * Ref2VA / 多参考路线没有原生 first_frame 字段，只能这样把「上一镜尾帧」送进去，
+   * 这样首帧引导和参考对象可以同时生效（FL2VA 路线的参考图会被引擎丢弃）。
+   */
+  softFirstFrame?: string
 }
 
 /** 设置页「生成默认值」 */
@@ -240,6 +246,8 @@ export interface GenDefaults
       | 'shotsSplitExport'
       | 'shotOnly'
       | 'shotsPlan'
+      // 续拍的首帧软锁是节点级选择（带具体路径），不进全局默认值
+      | 'softFirstFrame'
     >
   > {
   backend: BackendId

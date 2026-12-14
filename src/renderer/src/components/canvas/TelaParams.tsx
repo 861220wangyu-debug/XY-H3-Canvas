@@ -337,6 +337,27 @@ export function TelaParams({
               : 'piflow 需要 pi-H3 DWD 适配器；当前未选适配器，引擎会拒绝'}
         </div>
       )}
+      {isVideo && !!(gen.softFirstFrame ?? '').trim() && (
+        <div className="flex items-center gap-2 px-0.5 text-[10px] leading-tight text-[#13d5ff]/80">
+          <span className="min-w-0 flex-1 truncate">
+            {current === 'fl2va'
+              ? '首帧软锁：当前是首尾帧模式，已由原生 first_frame 接管，这项不重复追加'
+              : `首帧软锁：${String(gen.softFirstFrame).split(/[\\/]/).pop()} 以 --first-frame 追加，参考图同时生效`}
+          </span>
+          <button
+            className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-white/60 hover:bg-white/15 hover:text-white"
+            onClick={() => set({ softFirstFrame: '' })}
+            title="清除首帧引导，这个节点就退化成纯多参考生成"
+          >
+            清除
+          </button>
+        </div>
+      )}
+      {isVideo && current === 'fl2va' && !!hasRefImage && (
+        <div className="px-0.5 text-[10px] leading-tight text-amber-300/85">
+          首尾帧路线只有首帧 / 尾帧两个 keyframe 槽，连进来的参考图会被引擎直接丢弃。要同时保住参考对象，请切到「多参考」子模式，由续拍的首帧软锁负责锁上一镜尾帧。
+        </div>
+      )}
       {isVideo && open && (
         <div className="max-h-40 space-y-0.5 overflow-auto rounded-md bg-black/30 p-1">
           <button

@@ -5,6 +5,8 @@ export interface RefBundle {
   images: string[]
   audio?: string
   video?: string
+  /** 续拍首帧软锁（已上传到 Tela 的路径）：多参考路线没有 first_frame 字段，走 extra_args 追加 */
+  firstFrame?: string
   /** 局部重绘：原图与遮罩（已上传到 Tela 的绝对路径） */
   canvas?: string
   mask?: string
@@ -319,6 +321,17 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   }
   applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'video')
   Object.assign(body, proBits(gen, refs, 'video'))
+  /**
+   * 首帧软锁（续拍）：Ref2VA / 多参考路线**没有** first_frame 字段，
+   * 想「锁上一镜尾帧又保留参考对象」只能把 `--first-frame` 追加到 CLI 末尾。
+   * 实测 studio 允许这样组合：`--ref ... --first-frame ...` 会同时进命令行，只给一条软提示。
+   * FL2VA 路线已有原生 first_frame（在上面的分支里塞过），这里不重复追加。
+   */
+  const softFF = (refs.firstFrame ?? '').trim()
+  if (softFF && submode !== 'fl2va') {
+    const prev = typeof body.extra_args === 'string' ? body.extra_args.trim() : ''
+    body.extra_args = `${prev ? prev + ' ' : ''}--first-frame "${softFF}"`
+  }
   // 给了自定义尺寸就必须把画幅切成 custom，否则后端按「画幅 + 像素档」覆盖掉
   if (body.size) body.aspect = 'custom'
   return body

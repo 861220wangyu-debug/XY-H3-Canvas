@@ -157,7 +157,7 @@ export class TelaService {
 
     void (async () => {
       try {
-        const refs = await this.prepareRefs(args)
+        const refs = await this.prepareRefs(args, gen)
         if (args.kind === 'swap' && !refs.video) throw new Error('换人节点需要上游连入一段视频')
         if (args.kind === 'upscale' && !(refs.video || refs.images[0]))
           throw new Error('超分节点需要上游连入一张图片或一段视频')
@@ -191,7 +191,7 @@ export class TelaService {
     return job
   }
 
-  private async prepareRefs(args: TelaGenerateArgs): Promise<RefBundle> {
+  private async prepareRefs(args: TelaGenerateArgs, gen: NodeGen): Promise<RefBundle> {
     const images = (args.refs ?? []).filter(Boolean)
     const cfg = this.runtime()
     const bundle: RefBundle = { images, audio: args.audioFile, video: args.videoFile }
@@ -227,6 +227,20 @@ export class TelaService {
         bundle[key] = up.path || src
       } catch {
         bundle[key] = src
+      }
+    }
+    // 续拍首帧软锁：多参考路线靠 extra_args 里的 --first-frame 生效，同样必须落到 Tela 能读的路径
+    const ff = (gen.softFirstFrame ?? '').trim()
+    if (ff) {
+      if (!cfg.autoUploadRefs && !needsUpload(ff)) {
+        bundle.firstFrame = ff
+      } else {
+        try {
+          const up = await this.client.upload(ff)
+          bundle.firstFrame = up.path || ff
+        } catch {
+          bundle.firstFrame = ff
+        }
       }
     }
     // 局部重绘的原图与遮罩也要落到 Tela 能读的位置
