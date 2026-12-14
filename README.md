@@ -123,7 +123,7 @@
 
 - **H3-Canvas 只做画布这一层**：Electron 桌面端、节点编排、参数面板、素材与队列。上述两个项目的推理与训练代码不包含在本仓库内。
 - 引擎与 Studio 的版权、许可、模型权重归属各自作者；本项目按上游公开接口对接，不修改、也不替代它们的源码分发。
-- v1.2.10 那次「后端能力全面对齐」，就是以 `Tela-H3-Studio` 的 `studio/app.py` 为基准逐字段核对完成的（该版本源码与本机分发副本逐行一致）。
+- v1.2.10「与 Tela 后端接口全面对齐」以 `Tela-H3-Studio` 的 `studio/app.py` 为基准逐字段核对完成，本项目随包分发的后端与该仓库源码一致。
 
 再次感谢 **[@sfumato-ai](https://github.com/sfumato-ai)** 与 **[@panxxpan](https://github.com/panxxpan)** 把引擎和服务层开源出来。
 
