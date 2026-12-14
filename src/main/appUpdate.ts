@@ -2,7 +2,7 @@ import { app } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { requestJson } from './http'
+import { latestCommitFromAtom, channelLabel, githubJson } from './net/github'
 
 /** 画布本体（这个 Electron 应用）的更新通道：直接对着 GitHub 仓库走 */
 const REPO = '861220wangyu-debug/XY-H3-Canvas'
@@ -17,6 +17,8 @@ export interface AppUpdateInfo {
   remoteMessage: string
   remoteDate: string
   remoteUrl: string
+  /** 这次是从哪条通道读到的（提交 feed / 接口缓存），界面用来解释"为什么现在能读到" */
+  remoteChannel: string
   updateAvailable: boolean
   canAutoUpdate: boolean
   reason: string
@@ -82,27 +84,48 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
     remoteMessage: '',
     remoteDate: '',
     remoteUrl: `https://github.com/${REPO}`,
+    remoteChannel: '',
     updateAvailable: false,
     canAutoUpdate: isSource && Boolean(lc),
     reason: ''
   }
   try {
-    const r = await requestJson<{
-      sha?: string
-      html_url?: string
-      commit?: { message?: string; author?: { date?: string } }
-    }>(`https://api.github.com/repos/${REPO}/commits/${BRANCH}`, {
-      headers: { Accept: 'application/vnd.github+json' },
-      timeoutMs: 20000
-    })
-    info.remoteCommit = String(r?.sha ?? '').slice(0, 7)
-    info.remoteMessage = String(r?.commit?.message ?? '').split('\n')[0]
-    info.remoteDate = String(r?.commit?.author?.date ?? '')
-    info.remoteUrl = String(r?.html_url ?? info.remoteUrl)
+    // 先走 Atom feed：不计 API 限额，开不开代理都能读
+    let sha = ''
+    let message = ''
+    let date = ''
+    let url = ''
+    let channel = ''
+    try {
+      const c = await latestCommitFromAtom(REPO, BRANCH)
+      sha = c.sha
+      message = c.message
+      date = c.date
+      url = c.url
+      channel = `提交 feed · ${channelLabel(c.channel)}`
+    } catch (atomErr) {
+      // 兜底：feed 被拦时再试一次 JSON 接口（三步通道重试 + 缓存都在 githubJson 里）
+      const r = await githubJson<{
+        sha?: string
+        html_url?: string
+        commit?: { message?: string; author?: { date?: string } }
+      }>(`https://api.github.com/repos/${REPO}/commits/${BRANCH}`, { timeoutMs: 20_000 })
+      sha = String(r?.sha ?? '')
+      message = String(r?.commit?.message ?? '')
+      date = String(r?.commit?.author?.date ?? '')
+      url = String(r?.html_url ?? '')
+      channel = '接口（缓存 10 分钟）'
+      if (!sha) throw atomErr
+    }
+    info.remoteChannel = channel
+    info.remoteCommit = sha.slice(0, 7)
+    info.remoteMessage = message.split('\n')[0]
+    info.remoteDate = date
+    info.remoteUrl = url || info.remoteUrl
     info.updateAvailable = Boolean(info.remoteCommit && lc && info.remoteCommit !== lc)
     if (!lc) info.reason = '本地没有 Git 记录，无法比对'
   } catch (e) {
-    info.reason = `读取仓库失败：${(e as Error).message.slice(0, 200)}`
+    info.reason = `读取仓库失败：${(e as Error).message}`
   }
   return info
 }
@@ -131,8 +154,20 @@ export function installAppUpdate(): { ok: boolean; message: string } {
     `$log  = ${q(log)}`,
     `"=== $(Get-Date -Format s) update start ===" | Out-File -FilePath $log -Encoding utf8 -Append`,
     `Set-Location -LiteralPath $root`,
+    // git 自己的网络和 Electron 的代理设置无关：开代理时可能反被 hosts / 失效代理拖死。
+    // 所以按 原样 → 强制直连 → 走本机 7890 的顺序各试一次，任一次成功就往下走。
     `& ${q(git)} pull --ff-only origin ${BRANCH} *>> $log`,
     `$pull = $LASTEXITCODE`,
+    `if ($pull -ne 0) {`,
+    `  "pull attempt 1 failed (as-is), retry direct" | Out-File -FilePath $log -Encoding utf8 -Append`,
+    `  & ${q(git)} -c http.proxy= -c https.proxy= pull --ff-only origin ${BRANCH} *>> $log`,
+    `  $pull = $LASTEXITCODE`,
+    `}`,
+    `if ($pull -ne 0) {`,
+    `  "pull attempt 2 failed (direct), retry via 127.0.0.1:7890" | Out-File -FilePath $log -Encoding utf8 -Append`,
+    `  & ${q(git)} -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 pull --ff-only origin ${BRANCH} *>> $log`,
+    `  $pull = $LASTEXITCODE`,
+    `}`,
     `if ($pull -ne 0) { "git pull failed: $pull" | Out-File -FilePath $log -Append -Encoding utf8 } else {`,
     // 本机不一定装了 node：直接用应用自带的 Electron 以 Node 模式跑构建
     `  $env:ELECTRON_RUN_AS_NODE = '1'`,

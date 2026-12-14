@@ -5,7 +5,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import { execFile, execSync, spawn } from 'node:child_process'
 import { dohAgentFor, proxyAgentFor } from '../net/proxy'
-import { requestJson } from '../http'
+import { channelLabel, githubJson, latestReleaseFromAtom } from '../net/github'
 import { patchTelaCodePage } from './launcher'
 import type { EngineCheckResult, EngineProgress, EngineUpdateResult } from '@shared/tela'
 
@@ -63,12 +63,7 @@ function cmpVer(a: string, b: string): number {
   return 0
 }
 
-function httpGetJson(url: string, timeoutMs = 20_000): Promise<Record<string, unknown>> {
-  return requestJson<Record<string, unknown>>(url, {
-    headers: { Accept: 'application/vnd.github+json' },
-    timeoutMs
-  })
-}
+/** GitHub 读取统一走 ../net/github：免限额优先 + 缓存 + 代理/直连/DoH 三通道重试 */
 
 /**
  * 引擎包 600MB，本机网络到 GitHub 常常只有几十 KB/s 且一断线就得从头下。
@@ -516,7 +511,12 @@ export async function checkEngine(root: string): Promise<EngineCheckResult> {
     error: ''
   }
   try {
-    const rel = await httpGetJson(`https://api.github.com/repos/${REPO}/releases/latest`)
+    // 资产清单（含 sha256 digest）只有 API 给，所以这条必须打 api.github.com；
+    // 但 githubJson 会做 10 分钟缓存 + 代理/直连/DoH 三条通道重试，403 限额时不会直接把英文报错甩到界面上。
+    const rel = await githubJson<Record<string, unknown>>(`https://api.github.com/repos/${REPO}/releases/latest`, {
+      ttlMs: 10 * 60_000,
+      timeoutMs: 20_000
+    })
     const latest = String(rel['tag_name'] ?? '').replace(/^v/i, '')
     const assets = (rel['assets'] as Array<Record<string, unknown>> | undefined) ?? []
     const asset =
@@ -533,10 +533,26 @@ export async function checkEngine(root: string): Promise<EngineCheckResult> {
       assetSize: Number(asset?.['size'] ?? 0),
       sha256: sha,
       publishedAt: String(rel['published_at'] ?? ''),
-      notes: String(rel['body'] ?? '').slice(0, 1200)
+      notes: String(rel['body'] ?? '').slice(0, 1200),
+      channel: 'API · 缓存 10 分钟'
     }
   } catch (e) {
-    return { ...base, error: e instanceof Error ? e.message : String(e) }
+    const apiErr = e instanceof Error ? e.message : String(e)
+    // 接口读不到时退一步：Release feed 免限额，至少把"最新是哪个版本"告诉用户，并说清为什么不能一键更新
+    try {
+      const atom = await latestReleaseFromAtom(REPO)
+      const latest = atom.tag.replace(/^v/i, '')
+      return {
+        ...base,
+        latest,
+        updateAvailable: !!latest && (!current || cmpVer(latest, current) > 0),
+        publishedAt: atom.publishedAt,
+        channel: `Release feed · ${channelLabel(atom.channel)}`,
+        error: `已读到最新版 v${latest}，但拿不到安装包的 sha256 校验值，暂不能一键更新（${apiErr}）。等几分钟再检查一次，或到 github.com/${REPO}/releases 手动下载。`
+      }
+    } catch {
+      return { ...base, error: apiErr }
+    }
   }
 }
 

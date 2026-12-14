@@ -957,7 +957,8 @@ export function UpdateTab(): JSX.Element {
             {'　'}最新：<span className="mono text-white/85">{eng?.latest ? `v${eng.latest}` : '—'}</span>
             {eng?.ok && (eng.updateAvailable ? <Tag tone="warn">有更新</Tag> : <Tag tone="ok">已是最新</Tag>)}
           </div>
-          {eng && !eng.ok && <div className="text-rose-300/85">检查失败：{eng.error}</div>}
+          {!!eng?.channel && <div className="text-white/30">读取通道：{eng.channel}</div>}
+          {eng && !eng.ok && !!eng.error && <Notice text={eng.error} />}
           {eng?.assetName && (
             <div className="text-white/35">
               资产：<span className="mono">{eng.assetName}</span>（{Math.round((eng.assetSize || 0) / 1048576)}MB）
@@ -1026,6 +1027,39 @@ export function UpdateTab(): JSX.Element {
 }
 
 type AppUpdateInfo = Awaited<ReturnType<typeof window.api.system.updateCheck>>
+
+/**
+ * 更新检查的结果提示：结论用中文一行给出，长文本收进"详情"，不再把 GitHub 的英文报错原样糊一大片。
+ * 网络类失败额外给一句可操作的下一步（这是"没开代理 / 代理端口不通"时用户唯一能看懂的提示）。
+ */
+function Notice({ text }: { text: string }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const isErr = /失败|错误|拒绝|限额|不通|超时|没有可用代理|断网|403|404|429/i.test(text)
+  const netIssue = /没有可用代理|连不上|超时|代理|DoH|ENOTFOUND|ECONN|timeout/i.test(text)
+  const limit = text.length > 180
+  const shown = limit && !open ? `${text.slice(0, 180)}…` : text
+  return (
+    <div
+      className={`mt-2 rounded-lg px-3 py-2 text-[11.5px] leading-relaxed ${
+        isErr ? 'bg-rose-500/10 text-rose-200/90' : 'bg-emerald-400/10 text-emerald-200/85'
+      }`}
+    >
+      {shown}
+      {limit && (
+        <button className="ml-1 text-white/45 underline" onClick={() => setOpen(!open)}>
+          {open ? '收起' : '详情'}
+        </button>
+      )}
+      {isErr && (
+        <div className="mt-1 text-white/45">
+          {netIssue
+            ? '这不是版本问题：本机到 GitHub 的这段网络没通。先确认系统代理（Clash 等）在运行、端口和系统设置一致，再点「检查仓库」重试；完全不开代理时也能直连，若直连也失败就是整机断网。'
+            : '可以点「检查仓库」再试一次；仍然失败就隔几分钟再检查（GitHub 的共享额度会恢复）。'}
+        </div>
+      )}
+    </div>
+  )
+}
 
 /** 画布本体更新：直接对着 GitHub 仓库走，源码模式可一键拉取+重建+重启 */
 function AppUpdateCard(): JSX.Element {
@@ -1114,8 +1148,16 @@ function AppUpdateCard(): JSX.Element {
       {info?.remoteMessage && (
         <div className="mt-2 truncate text-[11px] text-white/45">最新提交：{info.remoteMessage}</div>
       )}
-      {!!msg && <div className="mt-2 text-[11px] text-amber-300/80">{msg}</div>}
-      <div className="mt-2 text-[10.5px] text-white/25">更新日志：userData\app-update.log</div>
+      {!!info?.remoteChannel && (
+        <div className="mt-1 text-[10.5px] text-white/30">读取通道：{info.remoteChannel}</div>
+      )}
+      {!!msg && <Notice text={msg} />}
+      <div className="mt-2 text-[10.5px] leading-relaxed text-white/25">
+        检查会自动换通道：提交 feed → 接口（本地缓存 10 分钟）→ 系统代理 → 直连 + DoH。
+        开不开代理都能读；整机断网或代理端口不通时，上面会直接写出是哪一步失败。
+        <br />
+        更新日志：userData\app-update.log
+      </div>
     </div>
   )
 }

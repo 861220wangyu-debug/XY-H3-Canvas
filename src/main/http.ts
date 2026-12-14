@@ -13,16 +13,22 @@ const agentKeepAlive = {
   https: new https.Agent({ keepAlive: true, maxSockets: 16 })
 }
 
+export interface RequestOptions {
+  method?: string
+  headers?: Record<string, string>
+  body?: Buffer | string
+  timeoutMs?: number
+  /**
+   * 走哪条网络通道。
+   * - auto（默认）：有系统代理就优先走代理，没有就直连 + DoH
+   * - direct：忽略代理，强制直连（hosts 被改写 / 代理节点无网时用）
+   * - proxy：强制走代理，本机没有可用代理就立刻报错，而不是悄悄退回直连
+   */
+  channel?: 'auto' | 'direct' | 'proxy'
+}
+
 /** 统一的轻量 HTTP 客户端：不依赖全局 fetch，便于控制超时与大响应（视频/图片下载）。 */
-export async function request(
-  url: string,
-  options: {
-    method?: string
-    headers?: Record<string, string>
-    body?: Buffer | string
-    timeoutMs?: number
-  } = {}
-): Promise<HttpResponse> {
+export async function request(url: string, options: RequestOptions = {}): Promise<HttpResponse> {
   const u = new URL(url)
   const isHttps = u.protocol === 'https:'
   const lib = isHttps ? https : http
@@ -40,7 +46,14 @@ export async function request(
   if (body) headers['Content-Length'] = String(body.length)
 
   // 走系统代理（有代理才建隧道，没有就是普通直连）
-  const tunnelAgent = isHttps ? await proxyAgentFor(url) : null
+  const channel = options.channel ?? 'auto'
+  let tunnelAgent: https.Agent | null = null
+  if (isHttps && channel !== 'direct') {
+    tunnelAgent = await proxyAgentFor(url)
+    if (channel === 'proxy' && !tunnelAgent) {
+      throw new Error(`本机没有可用代理，强制代理通道无法访问 ${u.hostname}（检查 Clash / v2ray 是否在运行）`)
+    }
+  }
 
   /** 直连失败（DNS 被污染 / 黑洞 IP）时的第二跳：用 DoH 拿真实 IP，IP 直连 + SNI */
   const directOnly = isHttps && !tunnelAgent && !isLoopbackHost(u.hostname)

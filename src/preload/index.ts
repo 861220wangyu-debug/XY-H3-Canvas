@@ -219,6 +219,8 @@ const api = {
       remoteMessage: string
       remoteDate: string
       remoteUrl: string
+      /** 这次是从哪条通道读到的（提交 feed / 接口缓存） */
+      remoteChannel: string
       updateAvailable: boolean
       canAutoUpdate: boolean
       reason: string

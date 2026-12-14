@@ -395,6 +395,8 @@ export interface EngineCheckResult {
   notes?: string
   binDir: string
   error?: string
+  /** 这次版本信息是从哪条通道读到的（代理 / 直连+DoH / 本地缓存 / Release feed） */
+  channel?: string
 }
 
 export interface EngineProgress {
