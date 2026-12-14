@@ -165,11 +165,21 @@ export default function Workspace({
   const [historyOpen, setHistoryOpen] = useState(false)
   const [canvasRefFor, setCanvasRefFor] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
-  const [linking, setLinking] = useState<null | { from: string; side: 'left' | 'right'; to: { x: number; y: number } }>(null)
+  /**
+   * 拖线状态只记录「从哪个节点、哪一侧」。
+   * 终点**不进 state**：每帧改 state 会重渲染整页（33 节点 + 缩略图），线必然滞后；
+   * 而且一旦 React 重新渲染受控的 `d` 属性，会把命令式画好的线覆盖回起点 —— 这正是
+   * 「线头不跟手 / 方向乱」反复复发的根因。终点改由 rAF 每帧直接写 path。
+   */
+  const [linking, setLinking] = useState<null | { from: string; side: 'left' | 'right' }>(null)
 
   const areaRef = useRef<HTMLDivElement>(null)
-  /** 拖线时直接改这条 path 的 d：走 setState 每帧重渲染整页，线会明显滞后、看着像不跟手 */
+  /** 拖线专用叠加层：**不加画布变换、不绑受控 d**，坐标直接用屏幕像素，和缩放/平移完全解耦 */
   const linkRef = useRef<SVGPathElement>(null)
+  /** 最近一次指针位置（屏幕像素）：rAF 兜底重绘用，某帧事件丢了也不会停在原地 */
+  const linkPtRef = useRef<{ x: number; y: number } | null>(null)
+  const linkRafRef = useRef(0)
+  const linkDoneRef = useRef(true)
   const panelRef = useRef<HTMLDivElement>(null)
   /** 控制面板实测高度（决定面板放节点下方还是翻到上方） */
   const [panelH, setPanelH] = useState(480)
@@ -774,37 +784,94 @@ export default function Workspace({
   }
 
   const startLink = (node: CanvasNodeData, side: 'left' | 'right', e: React.PointerEvent): void => {
-    const rect = areaRef.current?.getBoundingClientRect()
-    if (!rect) return
+    const area = areaRef.current
+    if (!area) return
+    const handleEl = e.currentTarget as HTMLElement | null
     e.preventDefault()
     e.stopPropagation()
 
-    const toPt = (ev: { clientX: number; clientY: number }): { x: number; y: number } => ({
-      x: (ev.clientX - rect.left - view.x) / view.k,
-      y: (ev.clientY - rect.top - view.y) / view.k
-    })
-    const origin = portPos(node, side)
-    setLinking({ from: node.id, side, to: toPt(e) })
-
+    const pid = e.pointerId
+    const downX = e.clientX
+    const downY = e.clientY
     let done = false
     let moved = false
-    let last = { clientX: e.clientX, clientY: e.clientY }
+    linkDoneRef.current = false
+    linkPtRef.current = { x: e.clientX, y: e.clientY }
+    setLinking({ from: node.id, side })
+
+    /**
+     * 画布区内的屏幕坐标画线。
+     * 起点每帧用 stateRef 里最新的 view 重算 —— 拖线途中缩放/平移时，起点跟着节点走，不会错位；
+     * 终点直接用 clientX/Y，除以/乘以任何东西都不需要，天然免疫坐标误差。
+     */
+    const draw = (): void => {
+      const path = linkRef.current
+      const pt = linkPtRef.current
+      if (!path || !pt) return
+      const v = stateRef.current.view
+      const live = stateRef.current.nodes.find((n) => n.id === node.id) ?? node
+      const p0 = portPos(live, side)
+      const rect = area.getBoundingClientRect()
+      path.setAttribute(
+        'd',
+        draftLinkPath(
+          { x: p0.x * v.k + v.x, y: p0.y * v.k + v.y },
+          { x: pt.x - rect.left, y: pt.y - rect.top }
+        )
+      )
+    }
+
+    // rAF 兜底：真机上一帧 pointermove 可能被合成器合并/丢弃（高刷屏、拖出窗口、系统弹窗），
+    // 只靠事件驱动会出现「线卡在半路不动」。这里每帧都把线重画到最新指针位置。
+    const tick = (): void => {
+      if (linkDoneRef.current) return
+      draw()
+      linkRafRef.current = requestAnimationFrame(tick)
+    }
+    linkRafRef.current = requestAnimationFrame(tick)
+
+    // 指针捕获：拖出窗口边界（或划过 iframe / 原生控件）时 pointermove 仍然回到这个端口按钮，
+    // 不会出现「拖快了线头直接失联」。
+    try {
+      handleEl?.setPointerCapture(pid)
+    } catch {
+      /* 部分环境不支持 pointer capture，window 监听仍能兜底 */
+    }
+
     let move: (ev: PointerEvent) => void
     let up: (ev: PointerEvent) => void
     let cancel: () => void
 
-    const finish = (ev?: PointerEvent, cancelled = false): void => {
-      if (done) return
+    const stop = (): void => {
       done = true
+      linkDoneRef.current = true
+      if (linkRafRef.current) cancelAnimationFrame(linkRafRef.current)
+      linkRafRef.current = 0
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', cancel)
       window.removeEventListener('blur', cancel)
+      // 这条 path 的 d 是命令式写的（React 不知道它），松手必须自己擦掉，否则会留一条死线
+      try {
+        linkRef.current?.setAttribute('d', '')
+      } catch {
+        /* ignore */
+      }
+      try {
+        handleEl?.releasePointerCapture(pid)
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const finish = (ev?: PointerEvent, cancelled = false): void => {
+      if (done) return
+      stop()
       setLinking(null)
       if (cancelled) return
 
-      const cx = ev?.clientX ?? last.clientX
-      const cy = ev?.clientY ?? last.clientY
+      const cx = ev?.clientX ?? linkPtRef.current?.x ?? downX
+      const cy = ev?.clientY ?? linkPtRef.current?.y ?? downY
       const el = document.elementFromPoint(cx, cy) as HTMLElement | null
       const host = el?.closest('[data-node-id]') as HTMLElement | null
       const targetId = host?.dataset.nodeId
@@ -832,27 +899,32 @@ export default function Workspace({
         return
       }
 
+      const rect = area.getBoundingClientRect()
+      const v = stateRef.current.view
       const onCanvas = !!el?.closest('.canvas-dots') && !host && !el?.closest('[data-panel]')
       // 只是点了一下端口（没有拖）不该弹「新建节点」菜单
       if (onCanvas && moved) {
-        setPendingPoint({ x: (cx - rect.left - view.x) / view.k, y: (cy - rect.top - view.y) / view.k })
+        setPendingPoint({ x: (cx - rect.left - v.x) / v.k, y: (cy - rect.top - v.y) / v.k })
         setAddMenu({ x: cx, y: cy, link: { from: node.id, side } })
       }
     }
 
-    // 移动时不走 setState：直接改 path 的 d，否则每帧重渲染整页（33 节点 + 缩略图），线会滞后到像不跟手
+    // 事件只负责更新「指针在哪」，画由 rAF 统一做：不会因为丢帧停在旧位置
     move = (ev: PointerEvent): void => {
       if (ev.buttons === 0) {
         // 松开事件被节点/系统吞掉时，用这一帧的位置收尾
+        linkPtRef.current = { x: ev.clientX, y: ev.clientY }
         finish(ev)
         return
       }
-      last = { clientX: ev.clientX, clientY: ev.clientY }
-      if (Math.abs(ev.clientX - e.clientX) > 3 || Math.abs(ev.clientY - e.clientY) > 3) moved = true
-      const el = linkRef.current
-      if (el) el.setAttribute('d', draftLinkPath(origin, toPt(ev)))
+      linkPtRef.current = { x: ev.clientX, y: ev.clientY }
+      if (Math.abs(ev.clientX - downX) > 3 || Math.abs(ev.clientY - downY) > 3) moved = true
+      draw()
     }
-    up = (ev: PointerEvent): void => finish(ev)
+    up = (ev: PointerEvent): void => {
+      linkPtRef.current = { x: ev.clientX, y: ev.clientY }
+      finish(ev)
+    }
     cancel = (): void => finish(undefined, true)
 
     window.addEventListener('pointermove', move)
@@ -1470,13 +1542,7 @@ export default function Workspace({
     [edges, nodes, selected, buildPath]
   )
 
-  // 仅用于初始渲染（按下那一刻的 d）；之后由 pointermove 直接改 path 属性，不再触发渲染
-  const linkPath = useMemo(() => {
-    if (!linking) return ''
-    const a = nodes.find((n) => n.id === linking.from)
-    if (!a) return ''
-    return draftLinkPath(portPos(a, linking.side), linking.to)
-  }, [linking, nodes])
+  // 拖线路径不再由 React 计算：屏幕上那条临时线由 startLink 内的 rAF 直接写 d。
 
   /** 选中节点的控制面板位置（屏幕像素，不受画布缩放影响）
    *  刻意不依赖 view：画布动画期间位置由下面的 effect 直接写 DOM，
@@ -2111,18 +2177,28 @@ export default function Workspace({
                   />
                 </g>
               ))}
-              {linking && (
-                <path
-                  ref={linkRef}
-                  d={linkPath}
-                  fill="none"
-                  stroke="#13d5ff"
-                  strokeWidth={1.5}
-                  strokeDasharray="4 4"
-                  style={{ pointerEvents: 'none' }}
-                />
-              )}
+              {/*
+                拖线临时线已挪到外层独立的叠加 SVG（见下方 svg）：
+                这里套着 translate/scale，线一旦由 React 受控就会被重渲染覆盖回起点。
+              */}
             </g>
+          </svg>
+
+          {/*
+            拖线叠加层：固定在画布区左上、**不套画布变换**，d 由 rAF 直接写屏幕像素。
+            这样缩放/平移/任何 React 重渲染都不可能让线头偏离鼠标。
+          */}
+          <svg
+            className="pointer-events-none absolute inset-0 h-full w-full"
+            style={{ overflow: 'visible', zIndex: 40 }}
+          >
+            <path
+              ref={linkRef}
+              fill="none"
+              stroke="#13d5ff"
+              strokeWidth={1.5}
+              strokeDasharray="4 4"
+            />
           </svg>
 
           <div style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`, transformOrigin: '0 0' }}>
