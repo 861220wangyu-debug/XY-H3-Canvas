@@ -199,6 +199,49 @@ export interface NodeGen {
    * 这样首帧引导和参考对象可以同时生效（FL2VA 路线的参考图会被引擎丢弃）。
    */
   softFirstFrame?: string
+
+  // ── RefMod 参考调制器（studio 的 refmods）──
+  /**
+   * 参考模块：engines 会把它们的潜空间特征并进参考集。
+   * strength 0–1；copies 1–10 = 同一模块在参考串里重复几次（权重更强）。
+   */
+  refmods?: Array<{ name: string; strength?: number; copies?: number }>
+  /**
+   * 参考图分辨率修饰符（写给每一条 `--ref` 的后缀）：
+   * auto=不加后缀（引擎按像素上限自己夹）| max=跟随输出分辨率 | match=跟随参考图自身 | 0.92mp=固定上限。
+   */
+  refSizeMode?: 'auto' | 'max' | 'match' | '0.92mp'
+
+  /** 潜空间放大的目标尺寸（"WxH"，32 对齐；空 = 由 scale 推导） */
+  latentUpscalerSize?: string
+  /** 分镜多段：后续镜头是否继承第一镜的采样参数（studio 的 shots_follow_first） */
+  shotsFollowFirst?: boolean
+
+  // ── 换人（SwapGenReq）进阶参数，studio 同名 ──
+  /** 参考 token 策略：full | codec | pcrg… */
+  swapRefTokens?: string
+  /** 关键帧锁定到视频的百分之几（0–1，仅 Viggle 重制） */
+  swapKeyframeUntil?: number
+  /** 指定关键帧号（逗号分隔，仅 Viggle 重制） */
+  swapPins?: string
+  /** 角色类型：realistic | cartoon_3d（影响提示词写法与引导像素） */
+  swapCharType?: string
+  /** 提示词风格：concise | h3_6section */
+  swapPromptStyle?: string
+  /** 是否保留原视频背景 */
+  swapKeepBg?: boolean
+  /** 虚化原主体：none | head_only | full_body */
+  swapBlurMode?: string
+  /** 从引导视频第几秒开始用 */
+  swapStartSec?: number
+  /** 引导视频像素档：auto | 0.23 | 0.46 | … */
+  swapGuideMp?: string
+  /** 走 CodecOPSD 参考编码 */
+  swapUseCodecopsd?: boolean
+  /** 是否生成三向角色设定（turnaround） */
+  swapIsTurnaround?: boolean
+  /** 参考区域遮罩（白=换，黑=留）的绝对路径 */
+  swapRefMask?: string
 }
 
 /** 设置页「生成默认值」 */
@@ -248,6 +291,23 @@ export interface GenDefaults
       | 'shotsPlan'
       // 续拍的首帧软锁是节点级选择（带具体路径），不进全局默认值
       | 'softFirstFrame'
+      // RefMod / 参考分辨率 / 潜放大目标尺寸 / 分镜跟随 / 换人进阶：全是节点级选择
+      | 'refmods'
+      | 'refSizeMode'
+      | 'latentUpscalerSize'
+      | 'shotsFollowFirst'
+      | 'swapRefTokens'
+      | 'swapKeyframeUntil'
+      | 'swapPins'
+      | 'swapCharType'
+      | 'swapPromptStyle'
+      | 'swapKeepBg'
+      | 'swapBlurMode'
+      | 'swapStartSec'
+      | 'swapGuideMp'
+      | 'swapUseCodecopsd'
+      | 'swapIsTurnaround'
+      | 'swapRefMask'
     >
   > {
   backend: BackendId

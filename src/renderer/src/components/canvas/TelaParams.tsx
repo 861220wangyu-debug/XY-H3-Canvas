@@ -53,6 +53,16 @@ export function TelaParams({
 
   const submodes = isVideo ? VIDEO_SUBMODES : IMAGE_SUBMODES
   const mps = isVideo ? VIDEO_MPS : IMAGE_MPS
+  /**
+   * 像素档兜底：图片只有 4mp/8mp/16mp（后端 IMAGE_SIZE_MAP 就这么三档），
+   * 历史节点里存过 0.98 / 1mp / 2mp 这类无效值，下拉会显示空白，让人以为「没选」。
+   * 这里按真实会发出去的值显示，并单独标出「旧值已按 X 跑」。
+   */
+  const mpList: readonly string[] = mps
+  const mpRaw = String(gen.mp ?? (isVideo ? config?.gen.mp ?? '0.98' : '4mp'))
+  const mpFallback = isVideo ? '0.98' : '4mp'
+  const mpVal = mpList.includes(mpRaw) ? mpRaw : mpFallback
+  const mpStale = !mpList.includes(mpRaw)
   const current = gen.submode ?? (isVideo ? config?.gen.videoSubmode : config?.gen.imageSubmode) ?? submodes[0].id
 
   const caps = useApp((s) => s.tela?.caps)
@@ -197,13 +207,18 @@ export function TelaParams({
             </option>
           ))}
         </select>
-        <select className={SEL} value={gen.mp ?? config?.gen.mp ?? 'auto'} onChange={(e) => set({ mp: e.target.value })}>
+        <select className={SEL} value={mpVal} onChange={(e) => set({ mp: e.target.value })} title={mpStale ? `旧值 ${mpRaw} 后端没有映射，实际按 ${mpVal} 跑` : undefined}>
           {mps.map((v) => (
             <option key={v} value={v}>
-              {v === 'auto' ? '自动像素' : v}
+              {v === 'auto' ? (isVideo ? '自动像素（按 0.98 跑）' : '自动像素') : v}
             </option>
           ))}
         </select>
+        {mpStale && (
+          <div className="col-span-2 -mt-1 px-0.5 text-[9px] leading-tight text-amber-300/70">
+            这个节点存的是 {mpRaw}，{isVideo ? '视频' : '图片'}没有这一档，实际按 {mpVal} 跑
+          </div>
+        )}
         {isVideo && (
           <select
             className={SEL}

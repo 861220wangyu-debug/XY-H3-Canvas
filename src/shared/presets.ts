@@ -5,8 +5,13 @@
  */
 
 export const ASPECTS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'auto'] as const
-export const VIDEO_MPS = ['auto', '0.4', '0.5', '0.7', '0.98', '1.5', '2.0'] as const
-export const IMAGE_MPS = ['1mp', '2mp', '4mp', '8mp', '16mp'] as const
+export const VIDEO_MPS = ['0.4', '0.5', '0.7', '0.98', '1.5', '2.0', 'auto'] as const
+/**
+ * 图片像素档：**只能**是这三个 —— Tela 的 IMAGE_SIZE_MAP 里只有 4mp / 8mp / 16mp 的映射，
+ * 以前面板还列了 1mp / 2mp，发过去后端查不到键，会静默兜底成 1536x2720（竖图 4MP），
+ * 面板写 1mp、实际出 4MP 竖图。宁可少列，也不能给假档位。
+ */
+export const IMAGE_MPS = ['4mp', '8mp', '16mp'] as const
 export const SECONDS = [2.5, 3, 4, 5, 6, 8, 10, 15, 20, 30] as const
 
 /**

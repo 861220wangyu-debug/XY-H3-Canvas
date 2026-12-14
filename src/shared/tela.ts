@@ -76,6 +76,8 @@ export interface TelaVideoRequest {
   extra_args?: string
   /** 专家覆盖：允许绕过 L3 软冲突提示 */
   expert_override?: boolean
+  /** 潜空间放大目标尺寸（"WxH"） */
+  latent_upscaler_size?: string
 }
 
 export interface TelaImageRequest {
@@ -130,6 +132,8 @@ export interface TelaImageRequest {
   dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
   extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
   color_match?: 'off' | 'reinhard'
+  /** RefMod 参考调制器（studio ImageGenReq 同名） */
+  refmods?: unknown[]
 }
 
 export interface TelaSwapRequest {
@@ -167,6 +171,25 @@ export interface TelaSwapRequest {
   start_sec?: number
   /** 自定义尺寸（aspect 置 custom） */
   size?: string
+  // ── 换人进阶（SwapGenReq 同名，做全了才不是「只显示名字」）──
+  audio_mode?: 'generate' | 'forced' | 'custom_file' | 'none' | 'auto'
+  batch_seed_mode?: 'random' | 'increment' | 'same'
+  refmods?: unknown[]
+  ref_tokens?: string
+  ref_mask?: string
+  extra_ref_images?: string[]
+  keyframe_until?: number
+  pins?: string
+  char_type?: string
+  prompt_style?: string
+  keep_bg?: boolean
+  blur_mode?: 'none' | 'head_only' | 'full_body'
+  guide_mp?: string
+  use_codecopsd?: boolean
+  is_turnaround?: boolean
+  gpu_limit?: number | null
+  extra_args?: string
+  expert_override?: boolean
 }
 
 /** 独立超分（POST /api/generate/upscale）：对已有图片/视频放大，不注入 checkpoint/prompt */

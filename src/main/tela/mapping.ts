@@ -13,6 +13,36 @@ export interface RefBundle {
 }
 
 /**
+ * 参考图分辨率修饰符：studio 的 `--ref` 支持 `:max` / `:match` / `:0.92mp` 后缀。
+ * 不加后缀时引擎按自己的像素上限夹；`:max` 跟随输出分辨率、`:match` 跟随参考原图。
+ * 画布以前只发裸路径，等于把这个开关藏起来了 —— 这里按面板显式下发。
+ */
+const REF_SIZE_MODES = new Set(['max', 'match', '0.92mp'])
+
+/**
+ * 给参考图路径加分辨率修饰符（studio 的 _validate_and_format_ref_list 认 :max / :0.92mp / :match）。
+ * `:match` 只有图片链路支持，视频/换人带上会被当成未知后缀，所以这里按 kind 掐掉。
+ */
+function withRefSize(paths: string[], mode?: string, kind: 'video' | 'image' | 'swap' = 'video'): string[] {
+  const m = (mode ?? '').trim()
+  if (!m || m === 'auto' || !REF_SIZE_MODES.has(m)) return paths
+  if (m === 'match' && kind !== 'image') return paths
+  return paths.map((p) => `${p}:${m}`)
+}
+
+/** RefMod 参考调制器：只发有名字的项，强度夹 0–1、份数夹 1–10（与 studio 的解析口径一致） */
+function refmodBits(gen: NodeGen): Record<string, unknown> {
+  const list = (gen.refmods ?? [])
+    .filter((m) => m && typeof m.name === 'string' && m.name.trim())
+    .map((m) => {
+      const strength = Math.max(0, Math.min(1, Number.isFinite(Number(m.strength)) ? Number(m.strength) : 1))
+      const copies = Math.max(1, Math.min(10, Math.round(Number.isFinite(Number(m.copies)) ? Number(m.copies) : 1)))
+      return { name: m.name.trim(), strength, copies }
+    })
+  return list.length ? { refmods: list } : {}
+}
+
+/**
  * 没选配方时，LoRA 不该再带上任何配方的痕迹。
  * 历史画布里存过「取消配方但 lora 残留」的节点，这类跨线组合会被 Tela 的防呆直接拦下，
  * 整个任务失败；这里按当前路线摘掉明显跨线的残留，任务照常跑。
@@ -81,9 +111,9 @@ function applyRecipeBits(
 function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'): Record<string, unknown> {
   const out: Record<string, unknown> = {}
 
-  // 潜空间放大（SelfLift / H3 3D-Conv）：空或 off 都不发
+  // 潜空间放大（SelfLift / H3 3D-Conv）：空或 off 都不发；图片链路没有这个字段，别塞（ImageGenReq 不认）
   const lu = (gen.latentUpscaler ?? '').trim()
-  if (lu && lu !== 'off') {
+  if (kind !== 'image' && lu && lu !== 'off') {
     out.latent_upscaler = lu
     out.latent_upscaler_mode = gen.latentUpscalerMode ?? 'split'
     if (Number.isFinite(gen.latentUpscalerS1) && Number(gen.latentUpscalerS1) > 0) out.latent_upscaler_s1 = gen.latentUpscalerS1
@@ -92,6 +122,9 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
     if (Number.isFinite(gen.latentUpscalerScale) && Number(gen.latentUpscalerScale) > 0) {
       out.latent_upscaler_scale = gen.latentUpscalerScale
     }
+    // 目标尺寸走 studio 的 latent_upscaler_size（32 对齐的 "WxH"），空则仍由 scale 推导
+    const luSize = (gen.latentUpscalerSize ?? '').trim()
+    if (/^\s*\d{2,5}\s*[x×*]\s*\d{2,5}\s*$/i.test(luSize)) out.latent_upscaler_size = luSize.replace(/[×*]/g, 'x')
   }
 
   // 结构控制：control_mode 决定素材来源，面板显示什么就发什么（custom=面板单独选的引导素材）
@@ -117,6 +150,9 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
     out.upscaler_detail = Number.isFinite(gen.upscalerDetail) ? gen.upscalerDetail : 1
     out.upscaler_interval = Number.isFinite(gen.upscalerInterval) ? gen.upscalerInterval : 15
     if (Number.isFinite(gen.upscalerTile) && Number(gen.upscalerTile) > 0) out.upscaler_tile = gen.upscalerTile
+    // 色彩修复：studio 的 upscaler_color_fix（lab | wavelet | adain | off）。以前生成后超分不传，等于锁死默认
+    const cf = (gen.upscalerColorFix ?? '').trim()
+    if (cf) out.upscaler_color_fix = cf
   }
 
   // 转向向量：一行一条，原样交给 Tela 解析 "<file>[:strength[:hold]]"
@@ -227,6 +263,7 @@ const RECIPE_KEYS = [
   'color_match',
   'size',
   'shots_split_export',
+  'gpu_limit',
   'extra_args',
   'expert_override'
 ] as const
@@ -253,26 +290,36 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
 export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaVideoRequest {
   const images = refs.images.filter(Boolean)
   let submode = gen.submode || 'standard'
+  /**
+   * 像素档 `auto` 后端不认识：studio 的 resolve_video_size 拿不到键就回落到固定的 1312x736 / 16:9，
+   * 连用户选的画幅一起丢掉（9:16 会变成横屏）。这里显式给一个确定档位。
+   */
+  const mpRaw = (gen.mp ?? '').trim()
+  const mp = !mpRaw || mpRaw === 'auto' ? '0.98' : mpRaw
   const body: TelaVideoRequest = {
     prompt,
     prompt_neg: gen.negative || '',
     aspect: gen.aspect || '16:9',
-    mp: gen.mp || 'auto',
+    mp,
     seconds: gen.seconds || 5,
     ...withCommon(gen)
   }
 
+  // 参考图分辨率修饰符：面板显式选了才加后缀（auto = 不加，交引擎按自己上限夹）
+  const refImages = withRefSize(images, gen.refSizeMode, 'video')
+
   if (submode === 'fl2va') {
-    body.first_frame = images[0] ?? ''
-    body.last_frame = images[1] ?? ''
+    body.first_frame = refImages[0] ?? ''
+    body.last_frame = refImages[1] ?? ''
   } else if (submode === 'multiref' || images.length > 1) {
     submode = 'multiref'
-    body.ref_items = images.slice(0, 9)
-    if (images[0]) body.ref_image = images[0]
+    body.ref_items = refImages.slice(0, 9)
+    if (refImages[0]) body.ref_image = refImages[0]
   } else if (images.length === 1) {
-    body.ref_image = images[0]
+    body.ref_image = refImages[0]
   }
   body.video_submode = submode as TelaVideoRequest['video_submode']
+  Object.assign(body, refmodBits(gen))
 
   // 音轨模式：面板选了什么就用什么；没选（历史节点）才沿用「连了音频就外部音轨」的老规则
   const am = gen.audioMode
@@ -308,7 +355,8 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     } else {
       body.shots = all
     }
-    body.shots_follow_first = true
+    // 后续镜头是否继承首镜的采样参数：studio 支持关掉（每镜各自跑自己的档位）
+    body.shots_follow_first = gen.shotsFollowFirst !== false
     if (gen.shotsSplitExport) body.shots_split_export = true
   }
   // 局部重绘：原图 + 遮罩（Tela 侧只在 inpaint 子模式生效）
@@ -337,6 +385,18 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   return body
 }
 
+/**
+ * 图片像素档：studio 的 IMAGE_SIZE_MAP 只认 4mp / 8mp / 16mp。
+ * 以前面板还提供 1mp / 2mp（后端没有映射），发过去会被兜底成 1536x2720；
+ * 这里统一在白名单外一律回落到 4mp，保证「面板选的档 = 出的图」。
+ */
+const IMAGE_MP = new Set(['4mp', '8mp', '16mp'])
+
+function imageMp(raw?: string): string {
+  const k = (raw ?? '').trim().toLowerCase()
+  return IMAGE_MP.has(k) ? k : '4mp'
+}
+
 export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaImageRequest {
   const images = refs.images.filter(Boolean)
   const embeddedPdd = usesEmbeddedPdd(gen)
@@ -345,7 +405,7 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     prompt_neg: gen.negative || '',
     image_submode: (gen.submode === 'inpaint' ? 'inpaint' : 'standard') as TelaImageRequest['image_submode'],
     aspect: gen.aspect === 'auto' ? '16:9' : gen.aspect || '16:9',
-    megapixels: gen.mp === 'auto' ? '4mp' : gen.mp || '4mp',
+    megapixels: imageMp(gen.mp),
     sampler: embeddedPdd ? 'auto' : gen.sampler || 'auto',
     steps: embeddedPdd ? 0 : Number.isFinite(gen.steps) ? gen.steps : 0,
     cfg: Number.isFinite(gen.cfg) ? gen.cfg : 1,
@@ -357,8 +417,10 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   const imgLora = stripStaleLora(gen.lora ?? '', gen.submode, !!gen.recipeId)
   body.lora = imgLora
   if (imgLora !== 'none' && imgLora !== 'auto') body.lora_strength = gen.loraStrength ?? 1
-  if (images.length === 1) body.ref_image = images[0]
-  if (images.length > 1) body.ref_images = images.slice(0, 8)
+  const refImages = withRefSize(images, gen.refSizeMode, 'image')
+  if (refImages.length === 1) body.ref_image = refImages[0]
+  if (refImages.length > 1) body.ref_images = refImages.slice(0, 8)
+  Object.assign(body, refmodBits(gen))
   // 局部重绘：原图 + 遮罩
   if (body.image_submode === 'inpaint' && refs.canvas) {
     body.canvas_path = refs.canvas
@@ -409,8 +471,29 @@ export function buildSwapRequest(gen: NodeGen, prompt: string, refs: RefBundle):
     steps: Number.isFinite(gen.steps) ? gen.steps : 0,
     cfg: Number.isFinite(gen.cfg) ? gen.cfg : 1,
     seed: Number.isFinite(gen.seed) ? gen.seed : -1,
-    batch_count: Math.max(1, Math.min(10, gen.batchCount || 1))
+    batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
+    batch_seed_mode: gen.batchSeedMode || 'random'
   }
+  /**
+   * 换人自己的进阶参数（SwapGenReq 同名）：以前这些一个都没发，
+   * 等于把 studio 的角色类型 / 提示词风格 / 背景保留 / 时间轴控制全藏起来了。
+   * 只在面板填过才发，没填保持后端默认。
+   */
+  if (images.length > 1) body.extra_ref_images = withRefSize(images.slice(1, 9), gen.refSizeMode, 'swap')
+  if (gen.swapRefTokens) body.ref_tokens = gen.swapRefTokens
+  if (gen.swapRefMask) body.ref_mask = gen.swapRefMask
+  if (Number.isFinite(gen.swapKeyframeUntil)) body.keyframe_until = Math.max(0, Math.min(1, Number(gen.swapKeyframeUntil)))
+  if (gen.swapPins) body.pins = String(gen.swapPins).replace(/，/g, ',')
+  if (gen.swapCharType) body.char_type = gen.swapCharType
+  if (gen.swapPromptStyle) body.prompt_style = gen.swapPromptStyle
+  if (typeof gen.swapKeepBg === 'boolean') body.keep_bg = gen.swapKeepBg
+  if (gen.swapBlurMode) body.blur_mode = gen.swapBlurMode as TelaSwapRequest['blur_mode']
+  if (Number.isFinite(gen.swapStartSec)) body.start_sec = Math.max(0, Number(gen.swapStartSec))
+  if (gen.swapGuideMp) body.guide_mp = String(gen.swapGuideMp)
+  if (typeof gen.swapUseCodecopsd === 'boolean') body.use_codecopsd = gen.swapUseCodecopsd
+  if (typeof gen.swapIsTurnaround === 'boolean') body.is_turnaround = gen.swapIsTurnaround
+  if (gen.audioMode) body.audio_mode = gen.audioMode
+  Object.assign(body, refmodBits(gen))
   applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'swap')
   Object.assign(body, proBits(gen, refs, 'swap'))
   if (body.size) body.aspect = 'custom'

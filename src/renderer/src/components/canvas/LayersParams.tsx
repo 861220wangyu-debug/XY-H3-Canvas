@@ -67,6 +67,7 @@ export function LayersParams({
   const sizeOn = Number(gen.sizeW ?? 0) >= 256 && Number(gen.sizeH ?? 0) >= 256
   const dialCount = (gen.dials ?? '').split(/[\n,]/).filter((s) => s.trim()).length
   const postOn = !!gen.postUpscale && (gen.upscaler ?? 'off') !== 'off'
+  const refmodCount = (gen.refmods ?? []).filter((m) => m?.name).length
 
   // 一行摘要：收起时也知道自己开了什么，不用每次展开确认
   const summary = [
@@ -75,7 +76,9 @@ export function LayersParams({
     cnOn ? '结构控制' : '',
     postOn ? `生成后超分 ${gen.upscaler || 'relayvsr'} ×${gen.upscalerScale ?? 2}` : '',
     sizeOn ? `${Math.round(Number(gen.sizeW) / 32) * 32}×${Math.round(Number(gen.sizeH) / 32) * 32}` : '',
-    dialCount ? `转向 ${dialCount}` : ''
+    dialCount ? `转向 ${dialCount}` : '',
+    refmodCount ? `RefMod ${refmodCount}` : '',
+    gen.refSizeMode && gen.refSizeMode !== 'auto' ? `参考 ${gen.refSizeMode}` : ''
   ]
     .filter(Boolean)
     .join(' · ')
@@ -221,6 +224,126 @@ export function LayersParams({
               </div>
             )}
           </section>
+
+          {/* 参考模块 RefMod：选已有模块 + 强度 + 份数（studio 的 refmods 字段，以前画布一个都没发） */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">参考模块 RefMod</span>
+              <span className="text-[9px] text-white/25">参考图之外再挂一层预训练修饰，权重越界后端直接忽略</span>
+              <button
+                className="ml-auto rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/14"
+                onClick={() => setGen({ refmods: [...(gen.refmods ?? []), { name: '', strength: 1, copies: 1 }] })}
+              >
+                + 挂模块
+              </button>
+            </div>
+            {(gen.refmods ?? []).map((m, i) => (
+              <div key={i} className="mb-1 grid grid-cols-6 items-center gap-1">
+                <select
+                  className={SEL + ' col-span-3'}
+                  value={m.name}
+                  onChange={(e) => {
+                    const next = [...(gen.refmods ?? [])]
+                    next[i] = { ...next[i], name: e.target.value }
+                    setGen({ refmods: next })
+                  }}
+                >
+                  <option value="">选择模块</option>
+                  {m.name && !(scan?.available_refmods ?? []).includes(m.name) ? <option value={m.name}>{m.name}</option> : null}
+                  {(scan?.available_refmods ?? []).map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={1}
+                  title="强度 0-1"
+                  value={m.strength}
+                  onChange={(e) => {
+                    const next = [...(gen.refmods ?? [])]
+                    next[i] = { ...next[i], strength: Number(e.target.value) }
+                    setGen({ refmods: next })
+                  }}
+                />
+                <input
+                  className={NUM}
+                  type="number"
+                  step={1}
+                  min={1}
+                  max={10}
+                  title="份数 1-10（份数越大占位越多）"
+                  value={m.copies ?? 1}
+                  onChange={(e) => {
+                    const next = [...(gen.refmods ?? [])]
+                    next[i] = { ...next[i], copies: Number(e.target.value) }
+                    setGen({ refmods: next })
+                  }}
+                />
+                <button
+                  className="h-6 rounded bg-white/8 text-[10px] text-white/50 hover:bg-rose-500/20 hover:text-rose-200"
+                  onClick={() => setGen({ refmods: (gen.refmods ?? []).filter((_, k) => k !== i) })}
+                >
+                  移除
+                </button>
+              </div>
+            ))}
+            {(gen.refmods ?? []).length > 0 && (
+              <div className="text-[9.5px] leading-relaxed text-white/28">
+                {scan && (scan.available_refmods ?? []).length === 0
+                  ? missingHint('参考模块权重', 'models/refmods')
+                  : '中间两格依次是强度（0-1）和份数（1-10）；有的模块自带画面，会额外占参考图槽，参考图别放满 9 张。'}
+              </div>
+            )}
+          </section>
+
+          {/* 参考图约束 + 潜放大目标尺寸：以前这两项后端都收，画布没入口 */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">参考图 · 二采</span>
+              <span className="ml-auto text-[9px] text-white/25">参考图后缀 / 潜放大后尺寸</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              <label className={LABEL + ' col-span-2'}>
+                参考图上限
+                <select
+                  className={SEL}
+                  value={gen.refSizeMode ?? 'auto'}
+                  onChange={(e) => setGen({ refSizeMode: e.target.value as NodeGen['refSizeMode'] })}
+                  title="引擎默认按自己的上限夹；选具体档会给参考图加 :max / :0.92mp 后缀"
+                >
+                  <option value="auto">交给引擎（不加后缀）</option>
+                  <option value="max">:max 按引擎上限</option>
+                  <option value="0.92mp">:0.92mp 压到 0.92MP</option>
+                  {kind === 'image' ? <option value="match">:match 对齐首帧</option> : null}
+                </select>
+              </label>
+              {canLatent && (
+                <label className={LABEL + ' col-span-2'}>
+                  潜放大目标尺寸
+                  <input
+                    className={NUM}
+                    placeholder="留空 = 按档位自动，如 2048x1152"
+                    value={gen.latentUpscalerSize ?? ''}
+                    onChange={(e) => setGen({ latentUpscalerSize: e.target.value.replace(/[^0-9xX×]/g, '').replace(/[×X]/g, 'x') })}
+                  />
+                </label>
+              )}
+              {!canLatent && (
+                <div className="col-span-2 text-[9.5px] leading-relaxed text-white/25">
+                  图片链路没有潜空间放大（studio 的 ImageGenReq 不带这组字段），要放大用下面的生成后超分。
+                </div>
+              )}
+              <div className="col-span-4 text-[9.5px] leading-relaxed text-white/28">
+                参考图上限是「生成时喂给引擎的参考图分辨率」，压小能省显存、比例失真更少；目标尺寸只在开了潜空间放大时生效，格式 WxH（32 对齐），填错后端会退回自动。
+              </div>
+            </div>
+          </section>
+
 
           {/* 结构控制 */}
           {canControl && (
@@ -402,6 +525,20 @@ export function LayersParams({
                   onChange={(e) => onChange({ upscalerInterval: Number(e.target.value) })}
                 />
               </label>
+              <label className={LABEL + ' col-span-2'}>
+                超分后色彩修复
+                <select
+                  className={SEL}
+                  value={gen.upscalerColorFix ?? 'lab'}
+                  onChange={(e) => onChange({ upscalerColorFix: e.target.value })}
+                  title="studio 的 --color-fix：lab 是默认（不发参数），其余三档会显式传给 SeedVR2"
+                >
+                  <option value="lab">lab（默认，原色对齐）</option>
+                  <option value="wavelet">wavelet 小波对齐</option>
+                  <option value="adain">adain 色彩统计迁移</option>
+                  <option value="off">off 不做修复</option>
+                </select>
+              </label>
             </div>
             {postOn && (
               <div className="mt-1 text-[9.5px] leading-relaxed text-white/28">
@@ -443,6 +580,16 @@ export function LayersParams({
                     onChange={(e) => setGen({ shotsSplitExport: e.target.checked })}
                   />
                   按镜拆成多段导出
+                </label>
+                <label className="col-span-4 flex items-center gap-1.5 text-[10.5px] text-white/60">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 rounded border border-white/20 bg-white/[0.06] accent-[#7c5cff]"
+                    checked={gen.shotsFollowFirst !== false}
+                    onChange={(e) => setGen({ shotsFollowFirst: e.target.checked })}
+                  />
+                  后续镜头沿用首镜采样参数
+                  <span className="text-[9px] text-white/25">关掉 = 每镜各跑自己的档位，曝光/风格可能不连续</span>
                 </label>
               </div>
               {(gen.shotsPlan?.length ?? 0) > 1 && (

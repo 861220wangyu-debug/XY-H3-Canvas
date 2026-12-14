@@ -1212,10 +1212,19 @@ export default function Workspace({
       // 否则节点上没单独设过的项（尤其 steps / lora）会以空值发出去，后端按原生 25 步跑，
       // 面板显示 4 步 / 某个加速 LoRA，实际完全没生效。
       const gd = config?.gen
+      /**
+       * 视频与图片的像素档不是同一套：视频是 0.4/0.5/0.7/0.98/1.5/2.0（百万像素），
+       * 图片是 4mp/8mp/16mp。以前两条都用 gd.mp（0.98），图片节点拿到的 0.98 后端查不到映射，
+       * 会兜底成 1536x2720 —— 面板没选过像素档的图片节点，出来永远是竖图 4MP。
+       */
+      const imageMpAllowed = ['4mp', '8mp', '16mp']
+      const fallbackMp = kind === 'image'
+        ? (imageMpAllowed.includes(String(gd?.mp ?? '')) ? String(gd?.mp) : '4mp')
+        : gd?.mp
       const genDefaults: Record<string, unknown> = gd
         ? {
             aspect: gd.aspect,
-            mp: gd.mp,
+            mp: fallbackMp,
             seconds: gd.seconds,
             sampler: gd.sampler,
             steps: gd.steps,
