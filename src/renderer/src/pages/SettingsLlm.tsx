@@ -128,7 +128,7 @@ export function LlmTab(): JSX.Element {
               <Input value={draft.model} onChange={(e) => set({ model: e.target.value })} placeholder="deepseek-chat" className="mono" />
             )}
           </Field>
-          <Field label="视觉模型（可选）" hint="要带参考图优化提示词就必须支持看图，空 = 用文本模型">
+          <Field label="视觉模型（可选）" hint="要带参考图优化提示词就必须支持看图，空 = 用文本模型。别填 -image- / -flux- 这类画图模型，聊天接口不收它">
             <Input
               value={draft.visionModel}
               onChange={(e) => set({ visionModel: e.target.value })}

@@ -119,6 +119,16 @@ export async function chatOnce(
   })
   const text = res.body.toString('utf8')
   if (res.status < 200 || res.status >= 300) {
+    /**
+     * 最常见的填错：把图像**生成**模型填进「视觉模型」。
+     * 服务端只会回一句英文 "is an image model. Use /v1/images/generations"，用户看不懂；
+     * 而且这种 400 和 response_format 无关，以前还会白跑一次去掉 json 的重试。
+     */
+    if (/is an image model|images\/generations/iu.test(text)) {
+      throw new Error(
+        `模型选错了：${model} 是图像生成模型，聊天补全接口不收它。到「设置 → AI 通道」把「视觉模型」清空（留空会回落主模型 ${conf.model}），或换成支持看图的对话模型。`
+      )
+    }
     // 部分网关不认 response_format：去掉重试一次
     if (args.json && opts.retryWithoutJson !== false && res.status === 400) {
       return chatOnce(cfg, { ...args, json: false }, { retryWithoutJson: false })
