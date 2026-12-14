@@ -14,7 +14,7 @@
 
 ## 下载即用
 
-不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.2.3），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.2.10），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
 
 每个版本都在 Release 页留了更新日志，想回退旧版直接下历史版本即可。
 
@@ -107,4 +107,23 @@
 本仓库代码以 MIT 发布；第三方组件与模型权重遵循其各自许可。
 
 第三方组件：**Tela** —— 本地音视频生成引擎，随安装包分发，模型权重需自行获取。
+
+---
+
+## 关联项目与鸣谢
+
+本项目的生成能力来自下面两个上游项目，没有它们这个画布无从跑起：
+
+| 项目 | 作者 | 在本项目里的角色 |
+|---|---|---|
+| **[sfumato-ai/tela](https://github.com/sfumato-ai/tela)** | [@sfumato-ai](https://github.com/sfumato-ai) | 本地音视频生成引擎本体（`tela.exe`、abi v5、CLI 渲染链路）。画布上的每一次推理，最终都落到它这里 |
+| **[panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio)** | [@panxxpan](https://github.com/panxxpan) | Studio 服务层（FastAPI、`/api/generate/*`、WebUI）。本项目随包分发的后端即 `tela/studio/app.py`，画布的请求模型与字段口径均以它为基准对齐 |
+
+几点说明：
+
+- **H3-Canvas 只做画布这一层**：Electron 桌面端、节点编排、参数面板、素材与队列。上述两个项目的推理与训练代码不包含在本仓库内。
+- 引擎与 Studio 的版权、许可、模型权重归属各自作者；本项目按上游公开接口对接，不修改、也不替代它们的源码分发。
+- v1.2.10 那次「后端能力全面对齐」，就是以 `Tela-H3-Studio` 的 `studio/app.py` 为基准逐字段核对完成的（该版本源码与本机分发副本逐行一致）。
+
+再次感谢 **[@sfumato-ai](https://github.com/sfumato-ai)** 与 **[@panxxpan](https://github.com/panxxpan)** 把引擎和服务层开源出来。
 
