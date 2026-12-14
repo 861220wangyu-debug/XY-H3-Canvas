@@ -583,6 +583,11 @@ export function TelaExpert({
                   </select>
                 </span>
               </label>
+              {str('pix_fmt') === 'yuv420p10le' && (
+                <div className="col-span-4 -mt-1 text-[9.5px] leading-relaxed text-amber-300/80">
+                  10bit（High10）在画布的预览解码里普遍偏灰、偏软，容易误判成「画面糊」；文件本身是 10bit 更耐调色。要肉眼看准，先切回 yuv420p 再比。
+                </div>
+              )}
               <label className={label}>
                 重绘强度 denoise
                 <input

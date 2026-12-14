@@ -155,6 +155,8 @@ export function LayersParams({
                     className={NUM}
                     type="number"
                     step={0.05}
+                    min={0}
+                    max={1}
                     value={gen.latentUpscalerDenoise ?? 0.45}
                     onChange={(e) => setGen({ latentUpscalerDenoise: Number(e.target.value) })}
                   />
@@ -164,6 +166,11 @@ export function LayersParams({
                     ? missingHint('潜空间放大权重', 'models/latent_upscale_models')
                     : 'split 会在后半程换模型二采（引擎自动按 4→3+1 / 6→4+2 拆步）；已经开像素超分时两段会串联，显存不够先关一个。'}
                 </div>
+                {Number(gen.latentUpscalerDenoise ?? 0.45) > 0.6 && (
+                  <div className="col-span-4 text-[9.5px] leading-relaxed text-amber-300/80">
+                    重绘 denoise {Number(gen.latentUpscalerDenoise)} 偏高：二采会把一段画出来的细节大面积重画掉，成片会发软发糊。官方直跑默认 0.45，保细节建议 ≤0.5。
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -318,7 +325,7 @@ export function LayersParams({
                 >
                   <option value="auto">交给引擎（不加后缀）</option>
                   <option value="max">:max 按引擎上限</option>
-                  <option value="0.92mp">:0.92mp 压到 0.92MP</option>
+                  <option value="0.92mp">:0.92mp 压到 0.92MP（省显存，参考细节会掉）</option>
                   {kind === 'image' ? <option value="match">:match 对齐首帧</option> : null}
                 </select>
               </label>
@@ -341,6 +348,11 @@ export function LayersParams({
               <div className="col-span-4 text-[9.5px] leading-relaxed text-white/28">
                 参考图上限是「生成时喂给引擎的参考图分辨率」，压小能省显存、比例失真更少；目标尺寸只在开了潜空间放大时生效，格式 WxH（32 对齐），填错后端会退回自动。
               </div>
+              {gen.refSizeMode === '0.92mp' && (
+                <div className="col-span-4 text-[9.5px] leading-relaxed text-amber-300/80">
+                  当前把参考图压到 0.92MP 再送进模型：身份、服饰纹理、材质细节都会先丢一层，多参还原度明显下降。后端直跑是不压的，想对齐直跑效果请改回「交给引擎」。
+                </div>
+              )}
             </div>
           </section>
 

@@ -292,6 +292,23 @@ export function TelaParams({
             onChange={(e) => set({ steps: Number(e.target.value) })}
           />
         </label>
+        {(() => {
+          /**
+           * Sigmas 与步数的真实优先级：studio 是 `if valid_knots: --knots / elif steps: --steps`，
+           * 也就是 **填了 Sigmas 就跑 Sigmas，面板步数不生效**。以前这个行为是静默的，现在明说。
+           */
+          const kn = String(gen.recipeParams?.knots ?? '').trim()
+          const n = kn ? kn.split(',').filter((s) => s.trim()).length - 1 : 0
+          if (n < 2) return null
+          return (
+            <span
+              className="rounded bg-amber-400/12 px-1.5 py-0.5 text-[9.5px] text-amber-200/85"
+              title="Tela 的 --knots 优先于 --steps（后端编译顺序就是这样）：填了 Sigma knots 就按曲线跑，步数框不生效。要按步数跑，请到专家层清空 Sigma knots。"
+            >
+              实际按 Sigmas {n} 步跑（步数框不生效）
+            </span>
+          )
+        })()}
         <label className="flex items-center gap-1 text-[10.5px] text-white/40">
           CFG
           <input

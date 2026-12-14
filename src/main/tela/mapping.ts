@@ -76,9 +76,12 @@ function usesEmbeddedPdd(gen: NodeGen): boolean {
 }
 
 /**
- * 配方参数合并：配方里的 knots / spark / window 等原样透传，但**面板步数优先**。
- * Tela 的 `--knots` 与 `--steps` 互斥且后写的赢，配方 knots 会把面板的 4 步静默吞掉
- * （用户实测：面板 4 步，实际跑 6 步 Pika 调度）。这里只要用户在面板填了步数，就不发 knots。
+ * 配方参数合并：配方里的 knots / spark / window 等原样透传，Sigmas 与步数的优先级**按后端的来**。
+ *
+ * studio 的 compile 是 `if valid_knots: --knots / elif steps: --steps`（app.py 4017-4020），
+ * 也就是 **Sigmas 优先**。这里以前写反了（以为是「后写的赢」），于是只要面板填了步数，
+ * 就把玩家手填或配方自带的 Sigmas 静默删掉 —— 4 步蒸馏 LoRA（anyflow2 / pika / lightx2v）
+ * 对 sigma 曲线极敏感，删掉曲线等于用默认调度跑 4 步，出图明显发软发糊。
  */
 function applyRecipeBits(
   body: Record<string, unknown>,
@@ -97,10 +100,13 @@ function applyRecipeBits(
     body.sampler = 'auto'
     delete body.knots
   }
-  if (Number(gen.steps) > 0) {
-    delete body.knots // 面板步数优先，Sigmas 让位
-  } else if (typeof body.knots === 'string' && body.knots) {
-    body.steps = 0 // 走配方 Sigmas 时显式清零，避免两个调度器同时存在
+  const knotList =
+    typeof body.knots === 'string' ? body.knots.split(',').filter((s) => s.trim()) : []
+  if (knotList.length >= 2) {
+    // 有 Sigmas 就走 Sigmas：步数清零，否则两个调度器同时存在（后端也一律让 Sigmas 赢）
+    body.steps = 0
+  } else {
+    delete body.knots // 空曲线没有意义，别把空字符串发给后端
   }
 }
 
