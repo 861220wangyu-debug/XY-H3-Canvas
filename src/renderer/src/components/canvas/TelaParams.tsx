@@ -59,6 +59,9 @@ export function TelaParams({
   const samplerVal = gen.sampler ?? config?.gen.sampler ?? 'auto'
   const samplerOpt = SAMPLER_OPTIONS.find((o) => o.id === samplerVal)
   const samplerBlockedNow = !!samplerOpt && samplerBlocked(samplerOpt, caps)
+  /** 图片底座（H3-Image / Moss SFT）内嵌 6 步 PDD，官方要求省略步数与采样器；面板据此锁定这两项 */
+  const ckRaw = String(gen.recipeParams?.checkpoint ?? '').trim().toLowerCase()
+  const stepsLocked = !isVideo && (!ckRaw || ckRaw === 'auto' || ckRaw.includes('image'))
 
   const set = (patch: NodeGen): void => onPatch({ tela: { ...gen, ...patch } })
 
@@ -233,12 +236,15 @@ export function TelaParams({
         <label className="flex items-center gap-1 text-[10.5px] text-white/40">
           采样
           <select
-            className={SEL}
-            value={samplerVal}
+            className={SEL + (stepsLocked ? ' cursor-not-allowed opacity-40' : '')}
+            value={stepsLocked ? 'auto' : samplerVal}
+            disabled={stepsLocked}
             title={
-              samplerBlockedNow
-                ? `当前 Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+），生成会被拒绝`
-                : samplerOpt?.hint ?? '采样器'
+              stepsLocked
+                ? '图片底座内嵌 6 步 PDD（euler 1.0）：官方要求省略 --sampler，改采样器会让细节变软'
+                : samplerBlockedNow
+                  ? `当前 Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+），生成会被拒绝`
+                  : samplerOpt?.hint ?? '采样器'
             }
             onChange={(e) => pickSampler(e.target.value)}
           >
@@ -258,11 +264,16 @@ export function TelaParams({
         <label className="flex items-center gap-1 text-[10.5px] text-white/40">
           步数
           <input
-            className={`${SEL} w-12 tabular-nums`}
+            className={`${SEL} w-12 tabular-nums ${stepsLocked ? 'cursor-not-allowed opacity-40' : ''}`}
             type="number"
             min={0}
-            title="0 = 交给引擎：原生路线走 25 步，挂了蒸馏 LoRA 时由 LoRA 家族决定步数"
-            value={gen.steps ?? config?.gen.steps ?? 0}
+            disabled={stepsLocked}
+            title={
+              stepsLocked
+                ? '图片底座内嵌 6 步 PDD：官方要求省略 --steps/--sampler/--shift，面板步数已锁定（要手调请先在专家层换非 image 底座）'
+                : '0 = 交给引擎：原生路线走 25 步，挂了蒸馏 LoRA 时由 LoRA 家族决定步数'
+            }
+            value={stepsLocked ? 6 : gen.steps ?? config?.gen.steps ?? 0}
             onChange={(e) => set({ steps: Number(e.target.value) })}
           />
         </label>
@@ -308,11 +319,13 @@ export function TelaParams({
           </button>
         )}
       </div>
-      {(samplerBlockedNow || (!isVideo && samplerVal !== 'auto')) && (
+      {(stepsLocked || samplerBlockedNow || (!isVideo && samplerVal !== 'auto')) && (
         <div className={`px-0.5 text-[10px] leading-tight ${samplerBlockedNow ? 'text-rose-300/85' : 'text-white/35'}`}>
-          {samplerBlockedNow
-            ? `Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+，当前 ${caps?.best_version ? 'v' + caps.best_version : '版本未知'}），生成会被引擎直接拒绝`
-            : `已覆盖底座的自动采样：图片底座默认走内建 6 步 PDD，手动指定采样器后需自己配步数/CFG`}
+          {stepsLocked
+            ? '图片底座内嵌 6 步 PDD（euler · CFG 1.0）：步数与采样器已锁定，官方要求省略 --steps/--sampler，硬覆盖会让细节变软'
+            : samplerBlockedNow
+              ? `Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+，当前 ${caps?.best_version ? 'v' + caps.best_version : '版本未知'}），生成会被引擎直接拒绝`
+              : `已覆盖底座的自动采样：图片底座默认走内建 6 步 PDD，手动指定采样器后需自己配步数/CFG`}
         </div>
       )}
       {isVideo && samplerVal === 'piflow' && (

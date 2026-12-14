@@ -20,19 +20,56 @@ export interface RefBundle {
  */
 function stripStaleLora(lora: string, submode: string | undefined, fromRecipe: boolean): string {
   // 面板显示的就是发出去的值：空 = 不挂 LoRA，显式 auto / none 原样保留。
-  // 以前空值不传，后端 `requested_lora or "auto"` 会自己挑一条 6 步 Pika 挂上，
-  // 面板看着「未选」，实际跑了另一套 LoRA —— 这正是要根掉的隐藏参数。
+  // 后端把空串 `''` 当 falsy → `requested_lora or "auto"` 会自己挑一条加速 LoRA 挂上，
+  // 面板看着「未选」，实际跑了另一套 LoRA。所以这里一律给 `none`，不给后端留自动兜底的口子。
   if (!lora) return 'none'
-  if (lora === 'auto' || lora === 'none') return lora
+  if (lora === 'none') return 'none'
+  if (lora === 'auto') return fromRecipe ? lora : 'none'
   if (fromRecipe) return lora
   // 没选配方时，只有用户在专家面板手选的权重文件名才该留下；
-  // auto_xxx 这类别名只可能来自配方，属于取消后的残留。
-  if (!/\.(safetensors|ckpt|pt|pth|bin)$/i.test(lora)) return ''
+  // auto_xxx 这类别名只可能来自配方，属于取消后的残留，必须明确发 none（发空串会被后端当 auto）。
+  if (!/\.(safetensors|ckpt|pt|pth|bin)$/i.test(lora)) return 'none'
   const route = String(submode ?? '')
   const low = lora.toLowerCase()
-  if (route === 'fl2va' && low.includes('ref2va')) return ''
-  if (route === 'multiref' && low.includes('fl2va')) return ''
+  if (route === 'fl2va' && low.includes('ref2va')) return 'none'
+  if (route === 'multiref' && low.includes('fl2va')) return 'none'
   return lora
+}
+
+/** 图片底座（H3-Image / Moss 静帧 SFT）在 checkpoint 内嵌 6 步 PDD，官方要求省略 steps/sampler/shift。 */
+function usesEmbeddedPdd(gen: NodeGen): boolean {
+  const ck = String(gen.recipeParams?.checkpoint ?? '').trim().toLowerCase()
+  if (!ck || ck === 'auto') return true // 空/auto = 交给后端挑，后端挑的就是 image 底座
+  return ck.includes('image')
+}
+
+/**
+ * 配方参数合并：配方里的 knots / spark / window 等原样透传，但**面板步数优先**。
+ * Tela 的 `--knots` 与 `--steps` 互斥且后写的赢，配方 knots 会把面板的 4 步静默吞掉
+ * （用户实测：面板 4 步，实际跑 6 步 Pika 调度）。这里只要用户在面板填了步数，就不发 knots。
+ */
+function applyRecipeBits(
+  body: Record<string, unknown>,
+  gen: NodeGen,
+  kind: 'video' | 'image' | 'swap'
+): void {
+  if (kind === 'image' && usesEmbeddedPdd(gen)) {
+    // 静帧：官方明确 omit --steps/--sampler/--shift，任何覆盖都会让细节变软
+    body.steps = 0
+    body.sampler = 'auto'
+  }
+  Object.assign(body, recipeBits(gen))
+  if (kind === 'image' && usesEmbeddedPdd(gen)) {
+    // 配方同样不能给内嵌 PDD 底座塞步数/采样器/Sigmas
+    body.steps = 0
+    body.sampler = 'auto'
+    delete body.knots
+  }
+  if (Number(gen.steps) > 0) {
+    delete body.knots // 面板步数优先，Sigmas 让位
+  } else if (typeof body.knots === 'string' && body.knots) {
+    body.steps = 0 // 走配方 Sigmas 时显式清零，避免两个调度器同时存在
+  }
 }
 
 /**
@@ -280,7 +317,7 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     body.mask_grow = gen.maskGrow ?? 0
     body.mask_feather = gen.maskFeather ?? 0
   }
-  Object.assign(body, recipeBits(gen))
+  applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'video')
   Object.assign(body, proBits(gen, refs, 'video'))
   // 给了自定义尺寸就必须把画幅切成 custom，否则后端按「画幅 + 像素档」覆盖掉
   if (body.size) body.aspect = 'custom'
@@ -289,22 +326,24 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
 
 export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaImageRequest {
   const images = refs.images.filter(Boolean)
+  const embeddedPdd = usesEmbeddedPdd(gen)
   const body: TelaImageRequest = {
     prompt,
     prompt_neg: gen.negative || '',
     image_submode: (gen.submode === 'inpaint' ? 'inpaint' : 'standard') as TelaImageRequest['image_submode'],
     aspect: gen.aspect === 'auto' ? '16:9' : gen.aspect || '16:9',
     megapixels: gen.mp === 'auto' ? '4mp' : gen.mp || '4mp',
-    sampler: gen.sampler || 'auto',
-    steps: Number.isFinite(gen.steps) ? gen.steps : 0,
+    sampler: embeddedPdd ? 'auto' : gen.sampler || 'auto',
+    steps: embeddedPdd ? 0 : Number.isFinite(gen.steps) ? gen.steps : 0,
     cfg: Number.isFinite(gen.cfg) ? gen.cfg : 1,
     denoise: gen.denoise ?? 0.75,
     seed: Number.isFinite(gen.seed) ? gen.seed : -1,
     batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
     batch_seed_mode: gen.batchSeedMode || 'random'
   }
-  body.lora = gen.lora || 'none'
-  if (gen.lora && gen.lora !== 'none' && gen.lora !== 'auto') body.lora_strength = gen.loraStrength ?? 1
+  const imgLora = stripStaleLora(gen.lora ?? '', gen.submode, !!gen.recipeId)
+  body.lora = imgLora
+  if (imgLora !== 'none' && imgLora !== 'auto') body.lora_strength = gen.loraStrength ?? 1
   if (images.length === 1) body.ref_image = images[0]
   if (images.length > 1) body.ref_images = images.slice(0, 8)
   // 局部重绘：原图 + 遮罩
@@ -315,7 +354,7 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     body.mask_grow = gen.maskGrow ?? 0
     body.mask_feather = gen.maskFeather ?? 0
   }
-  Object.assign(body, recipeBits(gen))
+  applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'image')
   Object.assign(body, proBits(gen, refs, 'image'))
   if (body.size) body.aspect = 'custom'
   return body
@@ -359,7 +398,7 @@ export function buildSwapRequest(gen: NodeGen, prompt: string, refs: RefBundle):
     seed: Number.isFinite(gen.seed) ? gen.seed : -1,
     batch_count: Math.max(1, Math.min(10, gen.batchCount || 1))
   }
-  Object.assign(body, recipeBits(gen))
+  applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'swap')
   Object.assign(body, proBits(gen, refs, 'swap'))
   if (body.size) body.aspect = 'custom'
   return body

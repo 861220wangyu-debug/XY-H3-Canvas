@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="resources/brand/h3-mark-1024.png" width="128" alt="H3-Canvas" />
+  <img src="https://gh-proxy.org/https://raw.githubusercontent.com/861220wangyu-debug/XY-H3-Canvas/main/resources/brand/h3-mark-1024.png" width="128" alt="H3-Canvas" />
 </p>
 
 <h1 align="center">H3-Canvas</h1>
