@@ -54,17 +54,26 @@ export async function probeMediaSize(path: string): Promise<MediaSize | null> {
 }
 
 /** 节点显示尺寸：短边接近 460，竖图不会被压扁，横图不会超宽 */
-export function fitNodeSize(w: number, h: number, cap = 460): { w: number; h: number } {
-  const ratio = h / Math.max(1, w)
-  let nw = cap
-  let nh = nw * ratio
-  if (nh > cap) {
-    nh = cap
-    nw = nh / ratio
-  }
-  nw = Math.max(150, Math.round(nw))
-  nh = Math.max(80, Math.round(nw * ratio))
-  return { w: nw, h: nh }
+/**
+ * 画布统一节点尺寸：**最长边固定 340**，另一边按素材自身宽高比算。
+ *
+ * 16:9 横图 → 340×191，9:16 竖图 → 191×340，1:1 方图 → 340×340。
+ * 同一比例的素材不管原始分辨率是 720p 还是 4K，落在画布上都是同样大小的节点；
+ * 竖图也不会被按「宽固定」拉成 340×604 的长条。
+ */
+export const UNIFORM_NODE_W = 340
+
+/** 最长边（横图是宽，竖图是高）统一到这个像素 */
+const LONG_SIDE = UNIFORM_NODE_W
+const MIN_SIDE = 60
+
+export function fitNodeSize(w?: number, h?: number): { w: number; h: number } {
+  // 没有真实像素时按 16:9 横版占位（画布上的默认卡片形状）
+  const aw = w && w > 0 ? w : 16
+  const ah = h && h > 0 ? h : 9
+  const ratio = ah / aw
+  if (aw >= ah) return { w: LONG_SIDE, h: Math.max(MIN_SIDE, Math.round(LONG_SIDE * ratio)) }
+  return { w: Math.max(MIN_SIDE, Math.round(LONG_SIDE / ratio)), h: LONG_SIDE }
 }
 
 const ASPECTS: Array<{ label: string; value: number }> = [

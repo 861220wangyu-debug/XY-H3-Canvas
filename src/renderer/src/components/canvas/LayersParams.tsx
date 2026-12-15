@@ -17,6 +17,30 @@ function missingHint(what: string, where: string): string {
 }
 
 /**
+ * Split 二采的自动拆步，逐条对齐 studio 的 `_auto_split_latent_steps`：
+ * 引擎要求 S1+S2 == 本次 --steps，面板用它来显示「自动会拆成几+几」。
+ */
+function luAutoSplit(total: number): [number, number] {
+  const preset: Record<number, [number, number]> = {
+    2: [1, 1],
+    3: [2, 1],
+    4: [3, 1],
+    5: [3, 2],
+    6: [4, 2],
+    7: [5, 2],
+    8: [6, 2],
+    10: [7, 3],
+    15: [10, 5],
+    25: [17, 8]
+  }
+  if (!Number.isFinite(total) || total < 2) return [2, 1]
+  const hit = preset[Math.round(total)]
+  if (hit) return hit
+  const s2 = Math.max(1, Math.round(total * 0.3))
+  return [Math.max(1, total - s2), s2]
+}
+
+/**
  * 增强层参数（tela v0.5.20 能力）：潜空间放大 / 多 LoRA / 结构控制 / 转向向量 / 无级尺寸。
  * 这些位不是每个人都会用，但必须「在」——默认全部关闭，开着才有键发给后端。
  * 每项都带可用性标识：引擎没有这个位、或者本机没装权重，都会直接写在控件旁边。
@@ -67,6 +91,19 @@ export function LayersParams({
 
   const luOn = (gen.latentUpscaler ?? '') !== '' && gen.latentUpscaler !== 'off'
   const luMode = (gen.latentUpscalerMode ?? 'split') as 'split' | 'refine' | 'upscale_only'
+  /**
+   * 本次实际总步数：Sigmas（knots）优先于步数——studio 的编译顺序是 `if valid_knots: --knots / elif steps: --steps`。
+   * Split 的 S1+S2 必须等于这个值，否则引擎报 `does not match`，所以面板要能自己算出来。
+   */
+  const luTotalSteps = (() => {
+    const kn = String(gen.recipeParams?.knots ?? '').trim()
+    if (kn) {
+      const n = kn.split(',').filter((x) => x.trim()).length - 1
+      if (n >= 2) return n
+    }
+    const s = Number(gen.steps ?? 0)
+    return Number.isFinite(s) && s > 0 ? s : 0
+  })()
   const luSizeRaw = (gen.latentUpscalerSize ?? '').trim()
   const luScaleRaw = String(Number(gen.latentUpscalerScale ?? 2) || 2)
   /** 有显式 W×H 就是「自定义」，否则按倍率档显示 */
@@ -271,8 +308,43 @@ export function LayersParams({
                         }
                       />
                     </label>
-                    <div className="flex items-end text-[9px] leading-relaxed text-white/28">
-                      留空 = 引擎按总步数自动拆（4 步 → 3+1，6 步 → 4+2）
+                    <div className="col-span-4 text-[9px] leading-relaxed text-white/28">
+                      {(() => {
+                        const luTotal = luTotalSteps
+                        const a = Number(gen.latentUpscalerS1)
+                        const b = Number(gen.latentUpscalerS2)
+                        const given = Number.isFinite(a) && a > 0 && Number.isFinite(b) && b > 0
+                        if (given && luTotal > 0 && a + b !== luTotal) {
+                          return (
+                            <span className="text-amber-300/85">
+                              S1+S2 = {a + b}，与本次总步数 {luTotal} 不符，引擎会拒绝（`--steps {luTotal} does not match {a}+{b}`）
+                            </span>
+                          )
+                        }
+                        if (given) {
+                          return (
+                            <span className={luTotal > 0 ? 'text-white/40' : 'text-white/28'}>
+                              {luTotal > 0 ? `S1+S2 = ${a + b}，与总步数 ${luTotal} 一致` : `S1+S2 = ${a + b}（总步数在引擎侧，务必对齐）`}
+                            </span>
+                          )
+                        }
+                        const sp = luTotal > 0 ? luAutoSplit(luTotal) : null
+                        return (
+                          <>
+                            留空 = 引擎按本次总步数自动拆
+                            {sp && luTotal > 0 ? (
+                              <span className="text-white/45">
+                                 {' '}
+                                ：{luTotal} 步 → <b className="font-medium">{sp[0]}+{sp[1]}</b>
+                              </span>
+                            ) : (
+                              <span className="text-white/25">（总步数未定：先设「步数」或 Sigmas，这里才能算出拆法）</span>
+                            )}
+                            <br />
+                            常用档位：4→3+1、6→4+2、8→6+2、15→10+5、25→17+8；其他按 30% 取二段
+                          </>
+                        )
+                      })()}
                     </div>
                   </>
                 )}

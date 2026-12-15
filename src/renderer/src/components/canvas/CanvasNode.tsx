@@ -61,14 +61,14 @@ export interface CanvasNodeData {
 export const KIND_META: Record<NodeKind, { icon: string; label: string; ratio: number; width: number }> = {
   text: { icon: 'chat', label: '文本节点', ratio: 0.62, width: 320 },
   script: { icon: 'film', label: '脚本节点', ratio: 0.62, width: 320 },
-  image: { icon: 'image', label: '图片节点', ratio: 0.62, width: 320 },
-  video: { icon: 'video', label: '视频节点', ratio: 0.62, width: 320 },
+  image: { icon: 'image', label: '图片节点', ratio: 9 / 16, width: 340 },
+  video: { icon: 'video', label: '视频节点', ratio: 9 / 16, width: 340 },
   director: { icon: 'compass', label: '导演台（已移除）', ratio: 0.78, width: 360 },
   editor: { icon: 'scissors', label: '剪辑器', ratio: 0.62, width: 320 },
   audio: { icon: 'audio', label: '音频节点', ratio: 0.62, width: 320 },
   asset: { icon: 'folder', label: '素材节点', ratio: 0.7, width: 280 },
   config: { icon: 'grid', label: '生成配置', ratio: 0.55, width: 300 },
-  upscale: { icon: 'maximize', label: '超分', ratio: 0.62, width: 320 }
+  upscale: { icon: 'maximize', label: '超分', ratio: 9 / 16, width: 340 }
 }
 
 /** 节点本体（标题 + 预览 + 连接点）。控制面板由 NodePanel 在缩放层外渲染。 */
@@ -106,13 +106,10 @@ function NodeCardBase({
   onExtend?: () => void
 }): JSX.Element {
   const meta = KIND_META[node.kind]
-  const hasContent = !!node.assetPath
   const [playing, setPlaying] = useState(false)
-  const [previewRatio, setPreviewRatio] = useState<number | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
-  const baseH = hasContent && node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
-  // 生成中按预览帧的真实画幅撑开节点，避免新画幅被旧框挤压
-  const h = preview && previewRatio ? node.w * previewRatio : baseH
+  // 节点宽统一（340），高度按素材自身宽高比算：同比例的素材不管原分辨率多大，落在画布上一样大。
+  const h = node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
   const isBusy = node.status === 'running'
 
   return (
@@ -125,6 +122,7 @@ function NodeCardBase({
       </div>
 
       <div className="group relative" style={{ height: h }}>
+        {/* 节点尺寸由素材比例统一决定，不再提供手动缩放手柄 */}
         {/* 生成时长徽标：节点右上角（最近一次后端耗时） */}
         {typeof node.genElapsedSec === 'number' && node.genElapsedSec > 0 && (
           <span className="pointer-events-none absolute right-1.5 top-1.5 z-10 rounded bg-black/65 px-1.5 py-0.5 text-[10px] tabular-nums text-white/75 backdrop-blur-sm">
@@ -148,10 +146,6 @@ function NodeCardBase({
                 className="pointer-events-none h-full w-full object-contain"
                 style={{ imageRendering: 'pixelated' }}
                 draggable={false}
-                onLoad={(e) => {
-                  const t = e.currentTarget
-                  if (t.naturalWidth && t.naturalHeight) setPreviewRatio(t.naturalHeight / t.naturalWidth)
-                }}
               />
               <span className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-[#4df2c8]">
                 Tela 预览

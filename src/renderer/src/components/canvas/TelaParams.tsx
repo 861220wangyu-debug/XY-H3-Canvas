@@ -20,6 +20,8 @@ import { clearRecipePatch } from '../../lib/recipe'
 
 const SEL = 'h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
 const LBL = 'block space-y-0.5 text-[10px] text-white/40'
+/** 后端单次生成的安全秒数线（studio 的 MAX_SAFE_SINGLE_PASS_SECONDS），超过会自动分窗 */
+const MAX_SINGLE_PASS_SEC = 22
 
 /** 分区容器：新手 / 专家两档共用，标题行 + 右侧附加动作 */
 function Block({
@@ -129,6 +131,20 @@ export function TelaParams({
   const mpFallback = isVideo ? '0.98' : '4mp'
   const mpVal = mpList.includes(mpRaw) ? mpRaw : mpFallback
   const mpStale = !mpList.includes(mpRaw)
+  /**
+   * 时长：固定档位之外允许自定义。范围对齐工作台的秒数输入（0.5 起、0.1 步进），
+   * 画布是单镜生成，封顶 60 秒；超过后端 22 秒的单次安全线会自动分窗，面板给提示。
+   */
+  const CUSTOM_SEC = '__custom'
+  const secNow = Number(gen.seconds ?? config?.gen.seconds ?? 5)
+  const secPreset = (SECONDS as readonly number[]).includes(secNow)
+  const [secDraft, setSecDraft] = useState(String(secNow))
+  const [secOpen, setSecOpen] = useState(!secPreset)
+  // 外部改了秒数（分镜检测写入总时长、AI 优化、切节点）时同步草稿；正在输入框里打字就不覆盖
+  useEffect(() => {
+    const el = document.activeElement
+    if (!el || el.tagName !== 'INPUT') setSecDraft(String(secNow))
+  }, [secNow])
   const current = gen.submode ?? (isVideo ? config?.gen.videoSubmode : config?.gen.imageSubmode) ?? submodes[0].id
 
   const caps = useApp((s) => s.tela?.caps)
@@ -460,14 +476,26 @@ export function TelaParams({
               时长
               <select
                 className={SEL}
-                value={String(gen.seconds ?? config?.gen.seconds ?? 5)}
-                onChange={(e) => set({ seconds: Number(e.target.value) })}
+                value={secPreset ? String(secNow) : CUSTOM_SEC}
+                title={secPreset ? undefined : `自定义 ${secNow}s`}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === CUSTOM_SEC) {
+                    // 切到自定义：先把当前值当草稿，输入框里能接着改
+                    setSecDraft(String(secNow))
+                    setSecOpen(true)
+                    return
+                  }
+                  setSecOpen(false)
+                  set({ seconds: Number(v) })
+                }}
               >
                 {SECONDS.map((v) => (
                   <option key={v} value={v}>
                     {v}s
                   </option>
                 ))}
+                <option value={CUSTOM_SEC}>自定义</option>
               </select>
             </label>
           ) : (
@@ -487,6 +515,52 @@ export function TelaParams({
             </label>
           )}
         </div>
+        {isVideo && secOpen && (
+          <div className="mt-1.5 flex items-center gap-1.5">
+            <span className="shrink-0 text-[9.5px] text-white/40">自定义时长</span>
+            <input
+              className="h-6 w-16 shrink-0 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] tabular-nums text-white/80 outline-none"
+              type="number"
+              min={0.5}
+              max={60}
+              step={0.1}
+              value={secDraft}
+              placeholder="0.5–60"
+              onChange={(e) => {
+                const text = e.target.value
+                setSecDraft(text)
+                const v = Number(text)
+                // 只把合法值写进节点，输入中途的半截数字（"7." 之类）先留在草稿里
+                if (text !== '' && Number.isFinite(v) && v >= 0.5 && v <= 60) {
+                  set({ seconds: Math.round(v * 10) / 10 })
+                }
+              }}
+              onBlur={() => {
+                if (secDraft === '' || !Number.isFinite(Number(secDraft))) setSecDraft(String(secNow))
+              }}
+            />
+            <span className="shrink-0 text-[9.5px] text-white/35">秒</span>
+            <button
+              className="ml-auto shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[9.5px] text-white/55 hover:bg-white/15 hover:text-white"
+              onClick={() => {
+                // 退出自定义：沿用最近一个固定档（当前值不在档位里就回到 5s）
+                setSecOpen(false)
+                if (!secPreset) {
+                  setSecDraft('5')
+                  set({ seconds: 5 })
+                }
+              }}
+              title="回到固定档位选择"
+            >
+              收起
+            </button>
+          </div>
+        )}
+        {isVideo && secNow > MAX_SINGLE_PASS_SEC && (
+          <div className="mt-1 px-0.5 text-[9px] leading-tight text-amber-300/70">
+            当前 {secNow}s 超过单次 {MAX_SINGLE_PASS_SEC}s 安全线，后端会自动分窗，耗时与显存占用都会上升
+          </div>
+        )}
         {mpStale && (
           <div className="mt-1 px-0.5 text-[9px] leading-tight text-amber-300/70">
             这个节点存的是 {mpRaw}，{isVideo ? '视频' : '图片'}没有这一档，实际按 {mpVal} 跑

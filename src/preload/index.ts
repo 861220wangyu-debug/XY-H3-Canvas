@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult } from '@shared/ipc'
 import type {
   Asset,
@@ -191,6 +191,17 @@ const api = {
     saveFile: (opts?: { defaultPath?: string; filters?: { name: string; extensions: string[] }[] }): Promise<string | null> =>
       ipcRenderer.invoke(IPC.dialogSaveFile, opts ?? {}),
     pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(IPC.dialogDirectory),
+    /**
+     * 拖进画布的文件 → 真实磁盘路径。
+     * Electron 32 之后 File.path 已移除，必须走 webUtils.getPathForFile，否则拖入拿不到路径。
+     */
+    pathForFile: (file: File): string => {
+      try {
+        return webUtils.getPathForFile(file) || ''
+      } catch {
+        return ''
+      }
+    },
     /** 取缩略图（大图只在这里解码一次，返回可直接给 img 的小图路径） */
     thumb: (filePath: string, size?: number): Promise<{ ok: boolean; path: string; video?: boolean }> =>
       ipcRenderer.invoke(IPC.thumbGet, { path: filePath, size }),

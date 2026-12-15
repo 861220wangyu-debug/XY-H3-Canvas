@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { Icon } from '../components/Icon'
 import { Button, Modal, Tag } from '../components/ui'
 import { CanvasAgent } from '../components/canvas/CanvasAgent'
@@ -252,10 +253,21 @@ export default function Workspace({
           } catch {
             /* 任务索引读取失败就保持原状态 */
           }
-          setNodes(restored)
+          // 统一尺寸兜底：不管 canvas.json 里存的是什么尺寸，加载时就把媒体类节点（图片/视频/超分）
+          // 按「最长边 340」归一：横图 340×191、竖图 191×340，一边长按素材自身比例算。
+          // 这样同比例的素材在画布上一定一样大，也不会出现超分节点比图片节点宽一圈、竖图拉成长条。
+          const sized = restored.map((n) => {
+            if (n.kind !== 'image' && n.kind !== 'video' && n.kind !== 'upscale') return n
+            const fit =
+              n.assetWidth && n.assetHeight
+                ? fitNodeSize(n.assetWidth, n.assetHeight)
+                : fitNodeSize(n.assetPath ? n.w : undefined, n.assetPath ? n.h : undefined)
+            return n.w === fit.w && n.h === fit.h ? n : { ...n, w: fit.w, h: fit.h }
+          })
+          setNodes(sized)
           setEdges(Array.isArray(remote.edges) ? remote.edges : [])
           setView(remote.view ?? { x: 0, y: 0, k: 1 })
-          probeNodeSizes(restored as CanvasNodeData[])
+          probeNodeSizes(sized as CanvasNodeData[])
         } else {
           setNodes([])
           setEdges([])
@@ -355,29 +367,38 @@ export default function Workspace({
   /** 尺寸兜底探测：图片读 naturalWidth、视频读 videoWidth，补 assetWidth/Height 并按真实画幅重排节点 */
   const probeNodeSizes = useCallback(
     (list: CanvasNodeData[], opts: { syncAspect?: boolean } = {}) => {
-      const applyFit = (id: string, w: number, h: number, syncAspect: boolean): void => {
-        const live = stateRef.current.nodes.find((x) => x.id === id)
-        if (!live) return
-        const fit = fitNodeSize(w, h)
-        const patch: Partial<CanvasNodeData> = { assetWidth: w, assetHeight: h, w: fit.w, h: fit.h }
-        if (syncAspect) patch.tela = { ...(live.tela ?? {}), aspect: aspectOf(w, h) }
-        patchNode(id, patch)
+      // 注意：不能用 stateRef 里查 live —— 加载项目时 setNodes 刚提交、stateRef 还没刷新，
+      // live 会查不到，静默 return 导致老节点永远不会被归一（这正是「节点大小不一」的成因）。
+      const applyFit = (n: CanvasNodeData, w?: number, h?: number, syncAspect?: boolean): void => {
+        const aw = w && w > 0 ? w : n.assetWidth
+        const ah = h && h > 0 ? h : n.assetHeight
+        const fit = fitNodeSize(aw, ah)
+        const patch: Partial<CanvasNodeData> = { w: fit.w, h: fit.h }
+        if (aw && ah) {
+          patch.assetWidth = aw
+          patch.assetHeight = ah
+        }
+        if (syncAspect && aw && ah) patch.tela = { ...(n.tela ?? {}), aspect: aspectOf(aw, ah) }
+        patchNode(n.id, patch)
       }
       for (const n of list) {
-        if (!n.assetPath || !(IMAGE_EXT.test(n.assetPath) || VIDEO_EXT.test(n.assetPath))) continue
+        // 媒体类（图片/视频/超分）一律按同一规则归一；超分产物可能是 png/mp4 之外的格式，
+        // 所以按 kind 判断而不是按扩展名判断
+        if (!n.assetPath || !(n.kind === 'image' || n.kind === 'video' || n.kind === 'upscale')) continue
         const sync = opts.syncAspect !== false && n.kind === 'image'
         if (n.assetWidth && n.assetHeight) {
-          // 已有真实像素但节点比例是旧模板（320×198 之类）→ 按真实画幅重排
-          const real = n.assetHeight / n.assetWidth
-          const shown = n.h / Math.max(1, n.w)
-          if (Math.abs(shown - real) > 0.02) applyFit(n.id, n.assetWidth, n.assetHeight, sync)
+          // 统一尺寸：宽度一律 340、高度按素材自身比例；已建好的老节点也按这条规则归一
+          const want = fitNodeSize(n.assetWidth, n.assetHeight)
+          if (Math.abs(n.w - want.w) > 1 || Math.abs(n.h - want.h) > 1) applyFit(n, n.assetWidth, n.assetHeight, sync)
           continue
         }
+        // 没有真实像素：先按现有框比例把宽度归一到 340（立刻统一），探测回真实尺寸再精修
+        const guess = fitNodeSize(n.w, n.h)
+        if (Math.abs(n.w - guess.w) > 1) applyFit(n, undefined, undefined, false)
         const path = n.assetPath
         void probeMediaSize(path).then((size) => {
           if (!size) return
-          const live = stateRef.current.nodes.find((x) => x.id === n.id)
-          if (!live) return
+          const live = stateRef.current.nodes.find((x) => x.id === n.id) ?? n
           const fit = fitNodeSize(size.w, size.h)
           const patch: Partial<CanvasNodeData> = {
             assetWidth: size.w,
@@ -402,6 +423,7 @@ export default function Workspace({
       const live = stateRef.current.nodes.find((n) => n.id === id)
       if (!live) return
       const fit = fitNodeSize(size.w, size.h)
+      // 产物落地：同样按统一规则定尺寸（宽 340、高按素材比例）
       const patch: Partial<CanvasNodeData> = { assetWidth: size.w, assetHeight: size.h, w: fit.w, h: fit.h }
       if (opts.syncAspect !== false && live.kind === 'image') patch.tela = { ...(live.tela ?? {}), aspect: aspectOf(size.w, size.h) }
       patchNode(id, patch)
@@ -600,6 +622,7 @@ export default function Workspace({
     onEnd: () => void
   ): void => {
     let done = false
+    let pressedAt = Date.now()
     const finish = (): void => {
       if (done) return
       done = true
@@ -610,10 +633,16 @@ export default function Workspace({
       onEnd()
     }
     const move = (ev: PointerEvent): void => {
-      // 指针已经松开（松开事件被视频控件/系统吃掉时）立即收尾，避免节点黏在鼠标上
+      // 指针已经松开（松开事件被视频控件/系统吃掉时）立即收尾，避免节点黏在鼠标上。
+      // 但必须滞后确认：真实拖动中偶发的 buttons=0 单帧（高回报率鼠标、跨元素、窗口边缘）不能算松手，
+      // 否则拖动会在半路被误判结束，节点当场停在原地，看起来就是「脱离指针不跟手」。
       if (ev.buttons === 0) {
-        finish()
-        return
+        if (Date.now() - pressedAt > 220) {
+          finish()
+          return
+        }
+      } else {
+        pressedAt = Date.now()
       }
       onMove(ev)
     }
@@ -722,6 +751,8 @@ export default function Workspace({
     const hit = e.target as HTMLElement
     if (hit.closest('video') || hit.closest('[data-nodrag]')) return
     e.stopPropagation()
+    // 阻止文本选择/原生图片拖拽：否则拖动几千像素后会变成选字或 ghost image，指针事件被系统接管
+    e.preventDefault()
     const rightBtn = e.button === 2
     if (rightBtn) e.preventDefault()
 
@@ -752,13 +783,65 @@ export default function Workspace({
     const sy = e.clientY
     const ox = target.x
     const oy = target.y
-    const k = view.k
     // 小于 4px 的位移算点击，不算拖动：避免点播放按钮/句柄时节点抖动
     let moved = false
+    /**
+     * 拖动期间**完全不走 React**：直接改写节点 DOM 的 transform（GPU 合成），
+     * 相关连线的 d 也直接写 SVG。这样：
+     *  - 指针多久动一次就动一次，不会因为每帧整画布重渲而忽快忽慢；
+     *  - 松手时节点就停在指针处，不存在「落后一帧/少一段位移」的漂移。
+     * 松手后再把最终坐标一次性写回状态并落盘。
+     */
+    const el = (areaRef.current?.querySelector(`[data-node-id="${target.id}"]`) as HTMLElement) || null
+    /**
+     * 节点在拖动途中可能被 React 重新挂载（选中态切换、状态回填都会重建子树），
+     * 一旦拿到的是脱离文档的旧元素，写进去的 transform 就没人看得见 —— 表现就是「节点不跟手、脱离指针」。
+     * 所以每帧都验一次 isConnected，失效就重新查回来。
+     */
+    let elRef = el
+    const resolveEl = (): HTMLElement | null => {
+      if (elRef && elRef.isConnected) return elRef
+      elRef = (areaRef.current?.querySelector(`[data-node-id="${target.id}"]`) as HTMLElement) || null
+      return elRef
+    }
+    // 指针捕获：拖动期间即使划过 <video> 控件、其他节点或画布外沿，pointermove 也只送到这里
+    try {
+      resolveEl()?.setPointerCapture(e.pointerId)
+    } catch {
+      /* 合成事件或已捕获过，忽略 */
+    }
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.userSelect = 'none'
+    const relPaths: Array<{ el: SVGPathElement; from: string; to: string }> = []
+    if (areaRef.current) {
+      areaRef.current.querySelectorAll<SVGPathElement>('path[data-edge-id]').forEach((p) => {
+        const eid = p.getAttribute('data-edge-id')
+        const edge = edges.find((x) => x.id === eid)
+        if (edge && (edge.from === target.id || edge.to === target.id)) {
+          relPaths.push({ el: p, from: edge.from, to: edge.to })
+        }
+      })
+    }
+    let lastX = ox
+    let lastY = oy
+    let paintId = 0
+    const paintEdges = (): void => {
+      paintId = 0
+      if (!relPaths.length) return
+      const now = stateRef.current.nodes
+      for (const r of relPaths) {
+        const a = r.from === target.id ? { ...target, x: lastX, y: lastY } : now.find((n) => n.id === r.from)
+        const b = r.to === target.id ? { ...target, x: lastX, y: lastY } : now.find((n) => n.id === r.to)
+        if (!a || !b) continue
+        r.el.setAttribute('d', buildPath(portPos(a, 'right'), portPos(b, 'left')))
+      }
+    }
     dragWithWindow(
       (ev) => {
-        const dx = (ev.clientX - sx) / k
-        const dy = (ev.clientY - sy) / k
+        // 缩放比例每帧取实时的：拖动途中滚轮缩放/键盘缩放改过 view.k，用按下时的旧值会让位移比例失真
+        const kNow = stateRef.current.view.k || 1
+        const dx = (ev.clientX - sx) / kNow
+        const dy = (ev.clientY - sy) / kNow
         if (!moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return
         if (!moved) {
           moved = true
@@ -766,19 +849,51 @@ export default function Workspace({
           setSelected(null)
           armClickSuppress()
         }
-        setNodes((prev) =>
-          prev.map((n) => (n.id === target.id ? { ...n, x: ox + dx, y: oy + dy } : n))
-        )
+        lastX = ox + dx
+        lastY = oy + dy
+        const node = resolveEl()
+        if (node) {
+          node.style.transform = `translate3d(${lastX - ox}px, ${lastY - oy}px, 0)`
+          node.style.willChange = 'transform'
+          // 拖起来的节点压在最上面，避免被别的节点盖住而看起来「丢了」
+          node.style.zIndex = '999'
+        }
+        // 连线用 rAF 合并，指针 200Hz 时也不会狂写 SVG
+        if (!paintId) paintId = requestAnimationFrame(paintEdges)
       },
       () => {
+        if (paintId) {
+          cancelAnimationFrame(paintId)
+          paintId = 0
+        }
+        document.body.style.userSelect = prevUserSelect
+        const node = resolveEl()
+        try {
+          node?.releasePointerCapture(e.pointerId)
+        } catch {
+          /* 已释放 */
+        }
         if (!moved) {
           // 纯点击（无拖动）才弹面板：视频节点切到选中态（显示原生控件），其余节点普通选中
           if (!rightBtn) setSelected(target.id)
           return
         }
-        // 拖完松手：把紧随其后的那个 click 一并吃掉，卡片保持收起
+        paintEdges()
+        // 同一帧里：先把最终位置提交进 React（flushSync 保证 DOM 已更新到新坐标），
+        // 再撤掉临时 transform。顺序反了会看到节点闪回起点或双倍位移。
+        const finalList = stateRef.current.nodes.map((n) => (n.id === target.id ? { ...n, x: lastX, y: lastY } : n))
+        flushSync(() => {
+          setNodes(finalList)
+        })
+        stateRef.current = { ...stateRef.current, nodes: finalList }
+        const after = resolveEl()
+        if (after) {
+          after.style.transform = ''
+          after.style.willChange = ''
+          after.style.zIndex = ''
+        }
         armClickSuppress()
-        persist(stateRef.current.nodes, stateRef.current.edges, stateRef.current.view)
+        persist(finalList, stateRef.current.edges, stateRef.current.view)
       }
     )
   }
@@ -995,6 +1110,56 @@ export default function Workspace({
       })
     }
     return base
+  }
+
+  /* ---------- 从系统直接拖入图片 / 视频 ---------- */
+  const [dropHot, setDropHot] = useState(false)
+  const onCanvasDragOver = (e: React.DragEvent): void => {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    // 不 preventDefault 的话浏览器会拒收，画布拿不到 drop
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    if (!dropHot) setDropHot(true)
+  }
+  const onCanvasDragLeave = (e: React.DragEvent): void => {
+    if (e.currentTarget === e.target) setDropHot(false)
+  }
+  /** 落点即节点位置；同一次拖多个文件按 34px 阶梯错开，不叠成一坨 */
+  const onCanvasDrop = (e: React.DragEvent): void => {
+    e.preventDefault()
+    setDropHot(false)
+    const files = Array.from(e.dataTransfer?.files ?? [])
+    if (!files.length) return
+    const rect = areaRef.current?.getBoundingClientRect()
+    if (!rect) return
+    let placed = 0
+    for (const f of files) {
+      const path = window.api.system.pathForFile(f)
+      if (!path) continue
+      const isVideo = VIDEO_EXT.test(path)
+      const isImage = IMAGE_EXT.test(path)
+      if (!isVideo && !isImage) continue
+      const n = spawn(isVideo ? 'video' : 'image', {
+        x: (e.clientX - rect.left - view.x) / view.k + placed * 34,
+        y: (e.clientY - rect.top - view.y) / view.k + placed * 34
+      })
+      patchNode(n.id, { assetPath: path, assetName: path.split(/[\\/]/).pop() ?? '素材' })
+      void probeMediaSize(path).then((size) => {
+        if (!size) return
+        const fit = fitNodeSize(size.w, size.h)
+        const live = stateRef.current.nodes.find((x) => x.id === n.id)
+        patchNode(n.id, {
+          assetWidth: size.w,
+          assetHeight: size.h,
+          w: fit.w,
+          h: fit.h,
+          tela: { ...(live?.tela ?? {}), aspect: aspectOf(size.w, size.h) }
+        })
+      })
+      placed++
+    }
+    if (placed) toast(`已拖入 ${placed} 个素材`, 'ok')
+    else toast('没读到文件路径：先用「素材导入」按钮添加', 'warn')
   }
 
   /** 整理画布：按连线依赖分层，从左到右排列 */
@@ -2152,6 +2317,9 @@ export default function Workspace({
             backgroundPosition: `${view.x}px ${view.y}px`
           }}
           onWheel={onWheel}
+          onDragOver={onCanvasDragOver}
+          onDragLeave={onCanvasDragLeave}
+          onDrop={onCanvasDrop}
           onPointerDown={(e) => (toolMode === 'pan' || e.button === 1 ? startPan(e) : startMarquee(e))}
           onDoubleClick={(e) => {
             const rect = areaRef.current?.getBoundingClientRect()
@@ -2163,6 +2331,13 @@ export default function Workspace({
             })
           }}
         >
+          {dropHot && (
+            <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-[#4df2c8]/55 bg-[#4df2c8]/[0.05]">
+              <span className="rounded-md bg-black/60 px-3 py-1.5 text-[12px] text-[#8ef7dd]">
+                松手就放进画布：图片 → 图片节点，视频 → 视频节点
+              </span>
+            </div>
+          )}
           <svg className="pointer-events-none absolute inset-0 h-full w-full" style={{ overflow: 'visible' }}>
             <g transform={`translate(${view.x}, ${view.y}) scale(${view.k})`}>
               {edgePaths.map((p) => (
@@ -2179,6 +2354,7 @@ export default function Workspace({
                     />
                   )}
                   <path
+                    data-edge-id={p.id}
                     d={p.d}
                     fill="none"
                     stroke={p.active ? '#13d5ff' : 'rgba(255,255,255,0.35)'}
