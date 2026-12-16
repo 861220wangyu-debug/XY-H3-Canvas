@@ -150,7 +150,8 @@ export function LayersParams({
 
   const canLatent = kind !== 'image'
   const canControl = kind !== 'image'
-  const canSpark = kind !== 'image'
+  // Spark 复用是 tela v0.5.20 起才有的开关；老引擎留着这个下拉只会让人以为改了参数
+  const canSpark = kind !== 'image' && caps?.spark_reblock_reuse !== false
 
   return (
     <div className="rounded-lg border border-white/8 bg-black/20 px-2 py-1.5">
@@ -871,7 +872,7 @@ export function LayersParams({
               </button>
 
               {canSpark && (
-                <label className={LABEL + ' col-span-2'} title="Spark 带权 block 复用，省时间；个别画面会轻微变化，默认交给引擎自动">
+                <label className={LABEL + ' col-span-2'} title="Spark 带权 block 复用，省时间；个别画面会轻微变化。默认 auto 交给引擎：≥7.5MP 会自动开启（需 tela v0.5.20+）">
                   Spark 复用
                   <select
                     className={SEL}

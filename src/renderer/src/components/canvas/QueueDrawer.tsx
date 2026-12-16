@@ -186,6 +186,21 @@ export function QueueDrawer({
               const p = j.resultPaths?.[0] ?? ''
               const on = sel.includes(p)
               const order = sel.indexOf(p) + 1
+              // 后端真实步数与总耗时：蒸馏/加速底座跑 4~8 步，跟面板填的 25 步不是一回事，
+              // 拼接列表里标出来才好判断这段是不是「快出」跑出来的
+              const n = j.nodeId ? nodeById.get(j.nodeId) : undefined
+              const steps = n?.genStepsTotal
+              const sec = n?.genElapsedSec
+              const tail = [
+                steps ? `${steps}步` : '',
+                sec && sec > 0
+                  ? sec >= 60
+                    ? `${Math.floor(sec / 60)}分${Math.round(sec % 60)}秒`
+                    : `${Math.round(sec)}秒`
+                  : ''
+              ]
+                .filter(Boolean)
+                .join(' · ')
               return (
                 <button
                   key={j.id}
@@ -205,6 +220,7 @@ export function QueueDrawer({
                   </span>
                   <Thumb path={p} size={96} className="h-8 w-14 shrink-0 rounded bg-black/40 object-cover" />
                   <span className="min-w-0 flex-1 truncate">{clipName(j.nodeId)}</span>
+                  {tail && <span className="shrink-0 tabular-nums text-[9px] text-white/30">{tail}</span>}
                   <span className="shrink-0 text-[9px] text-white/25">{j.kind === 'tela-swap' ? '换脸' : '视频'}</span>
                 </button>
               )

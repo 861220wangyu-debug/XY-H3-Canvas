@@ -150,6 +150,8 @@ export interface TelaEvent {
   assetPaths?: string[]
   /** 后端本次生成耗时（秒） */
   elapsedSec?: number
+  /** 后端实际解析出的总步数（progress_text 里 step N/M 的 M，蒸馏/加速底座会与面板填的不同） */
+  stepsTotal?: number
   error?: string
 }
 

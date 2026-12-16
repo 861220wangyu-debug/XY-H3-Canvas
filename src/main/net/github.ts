@@ -22,7 +22,23 @@ interface CacheEntry {
 const CACHE_TTL_MS = 10 * 60_000
 /** 一次检查最多换三条通道：系统代理 → 直连(DoH) → 强制代理 */
 const CHANNELS = ['auto', 'direct', 'proxy'] as const
-type Channel = (typeof CHANNELS)[number]
+
+/**
+ * 最后一跳：公共 GitHub 加速前缀（前面三条都不通时用）。
+ * 只做转发，内容仍来自 github.com；两个前缀都挂会依次轮一遍。
+ */
+const MIRROR_PREFIXES = ['https://gh-proxy.org/', 'https://hk.gh-proxy.com/']
+
+/** 最近一次成功的镜像前缀，给「打开发布页」复用 */
+let lastGoodMirror = ''
+
+type Channel = (typeof CHANNELS)[number] | 'mirror'
+
+/** 把 github.com 链接套到最近可用的镜像前缀上；没成功过镜像就原样返回 */
+export function mirrorUrl(url: string): string {
+  if (!lastGoodMirror || !/^https:\/\/github\.com\//i.test(url)) return url
+  return lastGoodMirror + url
+}
 
 function cacheFile(): string {
   try {
@@ -127,6 +143,29 @@ export async function githubText(
     }
   }
 
+  // 三条常规通道都失败：套公共加速前缀再试。没装代理、hosts 被改、代理节点无网
+  // 这几种情况下只有这条能读出来，否则界面只能报「读取 GitHub 失败」。
+  for (const prefix of MIRROR_PREFIXES) {
+    try {
+      const res = await request(prefix + url, {
+        channel: 'auto',
+        headers: { Accept: opts.accept ?? 'application/vnd.github+json, application/atom+xml' },
+        timeoutMs: opts.timeoutMs ?? 20_000
+      })
+      if (res.status >= 200 && res.status < 300) {
+        const body = res.body.toString('utf8')
+        // 缓存仍按原始 url 记，避免镜像/直连各存一份
+        cache[url] = { at: Date.now(), body }
+        writeCache(cache)
+        lastGoodMirror = prefix
+        return { body, channel: 'mirror', cached: false }
+      }
+      lastErr = new Error(explainGitHubFailure(res.status, res.body.toString('utf8'), prefix + url))
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e))
+    }
+  }
+
   throw rateLimitErr ?? lastErr ?? new Error(`读取 GitHub 失败：${url}`)
 }
 
@@ -142,9 +181,17 @@ export async function githubJson<T>(
   }
 }
 
-/** 最近一次请求走的是代理、直连还是缓存（给界面提示用） */
+/** 最近一次请求走的是代理、直连、镜像还是缓存（给界面提示用） */
 export function channelLabel(c: Channel | 'cache'): string {
-  return c === 'proxy' ? '代理' : c === 'direct' ? '直连/DoH' : c === 'auto' ? '自动通道' : '本地缓存'
+  return c === 'proxy'
+    ? '代理'
+    : c === 'direct'
+      ? '直连/DoH'
+      : c === 'mirror'
+        ? '镜像加速'
+        : c === 'auto'
+          ? '自动通道'
+          : '本地缓存'
 }
 
 function decodeXml(s: string): string {

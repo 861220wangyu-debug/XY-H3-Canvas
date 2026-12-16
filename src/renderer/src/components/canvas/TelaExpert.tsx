@@ -489,16 +489,20 @@ export function TelaExpert({
                   onChange={(e) => set('knots', e.target.value)}
                 />
               </label>
-              <label className={label}>
-                Spark
-                <select className={SEL} value={str('spark_mode') || 'auto'} onChange={(e) => set('spark_mode', e.target.value)}>
-                  {SPARK.map((v) => (
-                    <option key={String(v)} value={v}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {/* 图片链路后端固定按分辨率决定 spark（≥7.5MP 自动开），传进来的值会被覆盖，
+                  所以图片节点不给这个下拉，免得改了没反应 */}
+              {!isImage && (
+                <label className={label} title="auto：交给引擎按分辨率决定；手动选 off 会覆盖引擎判断">
+                  Spark
+                  <select className={SEL} value={str('spark_mode') || 'auto'} onChange={(e) => set('spark_mode', e.target.value)}>
+                    {SPARK.map((v) => (
+                      <option key={String(v)} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <label className={label}>
                 Spark tau
                 <input className={NUM} type="number" step={0.1} value={num('spark_tau')} onChange={(e) => set('spark_tau', Number(e.target.value))} />

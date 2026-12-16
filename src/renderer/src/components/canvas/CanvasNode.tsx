@@ -58,6 +58,8 @@ export interface CanvasNodeData {
   tela?: NodeGen
   /** 最近一次生成的后端耗时（秒），用于节点右上角展示 */
   genElapsedSec?: number
+  /** 后端实际解析出的总步数（蒸馏/加速底座与面板填的步数不一致时以此为准） */
+  genStepsTotal?: number
 }
 
 export const KIND_META: Record<NodeKind, { icon: string; label: string; ratio: number; width: number }> = {
@@ -127,6 +129,7 @@ function NodeCardBase({
             title={node.progressText}
           >
             {node.progressText || `${Math.round((node.progress ?? 0) * 100)}%`}
+            {typeof node.genStepsTotal === 'number' && node.genStepsTotal > 0 ? ` · ${node.genStepsTotal}步` : ''}
           </span>
         )}
         {node.status === 'error' && (
@@ -151,6 +154,7 @@ function NodeCardBase({
         {/* 生成时长徽标：节点右上角（最近一次后端耗时） */}
         {typeof node.genElapsedSec === 'number' && node.genElapsedSec > 0 && (
           <span className="pointer-events-none absolute right-1.5 top-1.5 z-10 rounded bg-black/65 px-1.5 py-0.5 text-[10px] tabular-nums text-white/75 backdrop-blur-sm">
+            {typeof node.genStepsTotal === 'number' && node.genStepsTotal > 0 ? `${node.genStepsTotal}步 · ` : ''}
             {node.genElapsedSec >= 60
               ? `${Math.floor(node.genElapsedSec / 60)}分${Math.round(node.genElapsedSec % 60)}秒`
               : `${Math.round(node.genElapsedSec)}秒`}

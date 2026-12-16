@@ -1126,7 +1126,7 @@ function AppUpdateCard(): JSX.Element {
                   ? '拉取 → 重建 → 自动重启'
                   : '当前目录不是源码工作区，无法自动更新'
                 : avail
-                  ? '打开最新发布页下载整包'
+                  ? '下载新版整包（没梯子也能下）'
                   : '已经是最新版本'
             }
             onClick={() => void install()}
@@ -1165,8 +1165,8 @@ function AppUpdateCard(): JSX.Element {
       )}
       {!!msg && <Notice text={msg} />}
       <div className="mt-2 text-[10.5px] leading-relaxed text-white/25">
-        检查会自动换通道：发布/提交 feed → 接口（本地缓存 10 分钟）→ 系统代理 → 直连 + DoH。
-        开不开代理都能读；整机断网或代理端口不通时，上面会直接写出是哪一步失败。
+        检查会自动换通道：发布/提交 feed → 接口（本地缓存 10 分钟）→ 系统代理 → 直连 + DoH → 公共加速镜像。
+        开不开代理都能读；镜像通道生效时「下载新版」直接给镜像直链，整机断网时上面会写出是哪一步失败。
         <br />
         分发版按 Release 版本号比对，源码版按提交比对；更新日志：userData\app-update.log
       </div>

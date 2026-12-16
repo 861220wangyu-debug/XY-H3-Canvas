@@ -512,9 +512,15 @@ export default function Workspace({
           !cur ||
           cur.status !== 'running' ||
           Math.abs((cur.progress ?? 0) - p) >= 0.01 ||
-          cur.progressText !== e.message
+          cur.progressText !== e.message ||
+          (typeof e.stepsTotal === 'number' && e.stepsTotal !== cur.genStepsTotal)
         ) {
-          patchNode(nodeId, { status: 'running', progress: p, progressText: e.message })
+          patchNode(nodeId, {
+            status: 'running',
+            progress: p,
+            progressText: e.message,
+            ...(typeof e.stepsTotal === 'number' && e.stepsTotal > 0 ? { genStepsTotal: e.stepsTotal } : {})
+          })
         }
       } else if (e.type === 'succeeded') {
         const path = e.assetPaths?.[0]
@@ -522,7 +528,8 @@ export default function Workspace({
           status: 'done',
           progress: 1,
           ...(path ? { assetPath: path, assetName: path.split(/[\\/]/).pop() } : {}),
-          ...(typeof e.elapsedSec === 'number' ? { genElapsedSec: e.elapsedSec } : {})
+          ...(typeof e.elapsedSec === 'number' ? { genElapsedSec: e.elapsedSec } : {}),
+          ...(typeof e.stepsTotal === 'number' && e.stepsTotal > 0 ? { genStepsTotal: e.stepsTotal } : {})
         })
         // 9:16 / 3:4 这类竖版产物：按真实像素重排节点，否则会被 16:9 的固定框裁掉
         if (path) void applyNodeGeometry(nodeId, path)

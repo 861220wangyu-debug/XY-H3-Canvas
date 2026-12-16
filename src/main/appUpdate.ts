@@ -2,7 +2,7 @@ import { app, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { latestCommitFromAtom, latestReleaseFromAtom, channelLabel, githubJson } from './net/github'
+import { latestCommitFromAtom, latestReleaseFromAtom, channelLabel, githubJson, mirrorUrl } from './net/github'
 
 /** 画布本体（这个 Electron 应用）的更新通道：直接对着 GitHub 仓库走 */
 const REPO = '861220wangyu-debug/XY-H3-Canvas'
@@ -28,8 +28,7 @@ export interface AppUpdateInfo {
   reason: string
 }
 
-/** 比较 "1.2.15" 这类版本号；任一侧解析不出数字时按 0 处理 */
-function cmpVersion(a: string, b: string): number {
+/** 比较 "1.2.15" 这类版本号；任一侧解析不出数字时按 0 处理 */function cmpVersion(a: string, b: string): number {
   const pa = a.split('.').map((x) => Number.parseInt(x.replace(/[^\d]/g, ''), 10) || 0)
   const pb = b.split('.').map((x) => Number.parseInt(x.replace(/[^\d]/g, ''), 10) || 0)
   const n = Math.max(pa.length, pb.length)
@@ -42,6 +41,18 @@ function cmpVersion(a: string, b: string): number {
 
 /** 最近一次检查拿到的 Release 页，供「下载新版」按钮直接打开 */
 let releaseUrlCache = `https://github.com/${REPO}/releases/latest`
+
+/**
+ * 整包的镜像直链。只有本次检查是靠镜像读到 feed 时才填：
+ * 镜像只转发文件、不转发网页，打开发布页在无代理环境里是白屏，直接给包地址更实在。
+ */
+let distZipCache = ''
+
+/** 本仓库的整包命名规则（与打包脚本一致） */
+function zipUrlOf(tag: string): string {
+  const ver = tag.replace(/^v/i, '').trim()
+  return `https://github.com/${REPO}/releases/download/${tag}/H3-Canvas-v${ver}-windows-x64.zip`
+}
 
 /** 开发/源码模式返回仓库根目录；打包后返回安装目录 */
 function projectRoot(): string {
@@ -118,6 +129,9 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
       const rel = await latestReleaseFromAtom(REPO)
       info.remoteVersion = rel.tag.replace(/^v/i, '').trim()
       info.releaseUrl = rel.url || info.releaseUrl
+      // 走镜像读出来的，说明 github.com 网页本身打不开（镜像只转发文件、不转发网页），
+      // 所以「下载新版」直接给整包的镜像直链，而不是让人去点一个打不开的发布页
+      distZipCache = rel.channel === 'mirror' ? mirrorUrl(zipUrlOf(rel.tag)) : ''
       info.remoteChannel = `发布 feed · ${channelLabel(rel.channel)}`
       info.remoteDate = rel.publishedAt
       info.updateAvailable = Boolean(info.remoteVersion && cmpVersion(info.remoteVersion, info.version) > 0)
@@ -176,15 +190,18 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
 export function installAppUpdate(): { ok: boolean; message: string } {
   const root = projectRoot()
   if (!fs.existsSync(path.join(root, '.git'))) {
-    // 分发版没有 git 工作区，不能就地重建：直接把人送到发布页下载整包覆盖
+    // 分发版没有 git 工作区，不能就地重建：能给镜像直链就直接下载整包
+    const target = distZipCache || releaseUrlCache || `https://github.com/${REPO}/releases/latest`
     try {
-      void shell.openExternal(releaseUrlCache || `https://github.com/${REPO}/releases/latest`)
+      void shell.openExternal(target)
     } catch {
       /* ignore */
     }
     return {
       ok: true,
-      message: `已在浏览器打开最新发布页：下载 H3-Canvas-*-windows-x64.zip，解压覆盖当前安装目录即可（保留 userData 里的项目与素材）`
+      message: distZipCache
+        ? '已在浏览器开始下载新版压缩包：解压覆盖当前安装目录即可（保留 userData 里的项目与素材）'
+        : '已在浏览器打开最新发布页：下载 H3-Canvas-*-windows-x64.zip，解压覆盖当前安装目录即可（保留 userData 里的项目与素材）'
     }
   }
   if (!fs.existsSync(path.join(root, 'node_modules', 'electron-vite'))) {

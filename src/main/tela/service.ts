@@ -1,6 +1,7 @@
 import path from 'node:path'
 import type { TelaEvent, TelaGenerateArgs } from '@shared/ipc'
 import type { Asset, BackendStatus, Job, NodeGen } from '@shared/types'
+import type { TelaCaps } from '@shared/tela'
 import { defaultGen } from '../store'
 import type { TelaClient } from './client'
 import { buildImageRequest, buildSwapRequest, buildUpscaleRequest, buildVideoRequest, type RefBundle } from './mapping'
@@ -32,7 +33,9 @@ export class TelaService {
     private client: TelaClient,
     private repo: Repo,
     private emit: (e: TelaEvent) => void,
-    private runtime: () => TelaRuntimeConfig
+    private runtime: () => TelaRuntimeConfig,
+    /** 主进程给界面的一句提示（不绑任务），能力位不满足之类的运维提醒用它 */
+    private notice: (text: string, level?: 'ok' | 'error') => void = () => undefined
   ) {}
 
   /** 订阅 Tela 实时流：预览帧（kitty 真帧优先，退回 HUD 字符画）→ PNG；line → 日志行 */
@@ -121,6 +124,30 @@ export class TelaService {
     return this.ratioLock
   }
 
+  /**
+   * 能力位（doctor.tela_caps），带 60 秒缓存。
+   * status 会触发一次 doctor，不能在每次提交都调，所以只在真要用到能力位时才取。
+   */
+  private capsCache: { at: number; caps: TelaCaps | null } | null = null
+
+  private async caps(): Promise<TelaCaps | null> {
+    if (this.capsCache && Date.now() - this.capsCache.at < 60_000) return this.capsCache.caps
+    try {
+      // status 会触发 doctor，慢的时候能拖十几秒；提交不能被它卡住，8 秒拿不到就当未知
+      const s = await Promise.race([
+        this.client.status(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000))
+      ])
+      const caps = (s?.env?.doctor?.tela_caps ?? null) as TelaCaps | null
+      this.capsCache = { at: Date.now(), caps }
+      return caps
+    } catch {
+      // 取不到就别当拦路虎：请求原样发出去，后端自己会处理
+      this.capsCache = { at: Date.now(), caps: null }
+      return null
+    }
+  }
+
   async status(): Promise<BackendStatus> {
     try {
       const s = await this.client.status()
@@ -168,6 +195,16 @@ export class TelaService {
     }
     // 未显式给的采样参数仍用全局默认；空字符串 lora 代表不套
     if (!raw.lora) gen.lora = ''
+
+    // spark-reblock-reuse 是 tela v0.5.20 才认的参数。低版本引擎收到会当成未知开关，
+    // 表现为「跑完但结果没变」，所以这里按能力位先判一次：没这个位就当没填。
+    if (gen.sparkReblockReuse) {
+      const caps = await this.caps()
+      if (caps && caps.spark_reblock_reuse !== true) {
+        delete gen.sparkReblockReuse
+        this.notice('当前引擎不支持 Spark 复用（需 tela v0.5.20+），本次已按 auto 处理')
+      }
+    }
 
     const now = Date.now()
     const jobKind: Job['kind'] =
@@ -315,6 +352,8 @@ export class TelaService {
     let lastVal = -1
     let lastText = ''
     let lastTextAt = 0
+    /** 后端这轮真正跑的总步数，完成事件里一并回写 */
+    let lastSteps = 0
     const tick = async (): Promise<void> => {
       try {
         if (Date.now() - started > (this.runtime().timeoutMs || 1000 * 60 * 90)) {
@@ -329,6 +368,10 @@ export class TelaService {
           const pretty = text.replace(/[█▓▒░▀▄·]+/g, ' ').replace(/\s+/g, ' ').trim()
           const pct = /(\d{1,3})\s*%/.exec(text)
           const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(text)
+          // step N/M 的 M 就是后端真正在跑的步数：蒸馏/加速底座会把 25 步压到 4~8 步，
+          // 面板填的数字不可信，只有这个才准
+          const stepsTotal = step ? Number(step[2]) : undefined
+          if (stepsTotal && stepsTotal > 0) lastSteps = stepsTotal
           const value = pct
             ? Math.min(0.96, Number(pct[1]) / 100)
             : step
@@ -345,7 +388,14 @@ export class TelaService {
               lastTextAt = Date.now()
             }
             this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 }, log: pretty ? [pretty] : job.log })
-            this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message: pretty || '生成中' })
+            this.emit({
+              jobId: job.id,
+              nodeId: job.nodeId ?? '',
+              type: 'progress',
+              progress: value,
+              message: pretty || '生成中',
+              stepsTotal
+            })
           }
         } else if (q.pending.some((t) => t.id === remoteId)) {
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: 0.06, message: '排队中' })
@@ -379,7 +429,8 @@ export class TelaService {
               type: 'succeeded',
               progress: 1,
               assetPaths: asset ? [asset.filePath] : [],
-              elapsedSec: typeof task.elapsed_sec === 'number' ? task.elapsed_sec : undefined
+              elapsedSec: typeof task.elapsed_sec === 'number' ? task.elapsed_sec : undefined,
+              stepsTotal: lastSteps || undefined
             })
             return
           }
