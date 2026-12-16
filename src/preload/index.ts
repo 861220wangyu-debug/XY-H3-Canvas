@@ -233,6 +233,10 @@ const api = {
       version: string
       localCommit: string
       remoteCommit: string
+      /** 最新 Release 的版本号（去掉 v 前缀），分发版靠它比对 */
+      remoteVersion: string
+      /** 最新 Release 页面，分发版「下载新版」直接打开 */
+      releaseUrl: string
       remoteMessage: string
       remoteDate: string
       remoteUrl: string

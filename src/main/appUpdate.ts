@@ -1,8 +1,8 @@
-import { app } from 'electron'
+import { app, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { latestCommitFromAtom, channelLabel, githubJson } from './net/github'
+import { latestCommitFromAtom, latestReleaseFromAtom, channelLabel, githubJson } from './net/github'
 
 /** 画布本体（这个 Electron 应用）的更新通道：直接对着 GitHub 仓库走 */
 const REPO = '861220wangyu-debug/XY-H3-Canvas'
@@ -14,6 +14,10 @@ export interface AppUpdateInfo {
   version: string
   localCommit: string
   remoteCommit: string
+  /** 仓库最新 Release 的版本号（去掉前缀 v），分发版靠它比对 */
+  remoteVersion: string
+  /** 最新 Release 页面地址，分发版点「下载新版」直接打开 */
+  releaseUrl: string
   remoteMessage: string
   remoteDate: string
   remoteUrl: string
@@ -23,6 +27,21 @@ export interface AppUpdateInfo {
   canAutoUpdate: boolean
   reason: string
 }
+
+/** 比较 "1.2.15" 这类版本号；任一侧解析不出数字时按 0 处理 */
+function cmpVersion(a: string, b: string): number {
+  const pa = a.split('.').map((x) => Number.parseInt(x.replace(/[^\d]/g, ''), 10) || 0)
+  const pb = b.split('.').map((x) => Number.parseInt(x.replace(/[^\d]/g, ''), 10) || 0)
+  const n = Math.max(pa.length, pb.length)
+  for (let i = 0; i < n; i += 1) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (d !== 0) return d
+  }
+  return 0
+}
+
+/** 最近一次检查拿到的 Release 页，供「下载新版」按钮直接打开 */
+let releaseUrlCache = `https://github.com/${REPO}/releases/latest`
 
 /** 开发/源码模式返回仓库根目录；打包后返回安装目录 */
 function projectRoot(): string {
@@ -81,6 +100,8 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
     version: app.getVersion(),
     localCommit: lc,
     remoteCommit: '',
+    remoteVersion: '',
+    releaseUrl: releaseUrlCache,
     remoteMessage: '',
     remoteDate: '',
     remoteUrl: `https://github.com/${REPO}`,
@@ -89,6 +110,27 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
     canAutoUpdate: isSource && Boolean(lc),
     reason: ''
   }
+
+  // 分发版（zip 解压出来的目录）没有 .git，拿不到本地 commit，
+  // 所以这里改用 Release 版本号比对，而不是硬要求本地有 git 记录
+  if (info.mode === 'installed') {
+    try {
+      const rel = await latestReleaseFromAtom(REPO)
+      info.remoteVersion = rel.tag.replace(/^v/i, '').trim()
+      info.releaseUrl = rel.url || info.releaseUrl
+      info.remoteChannel = `发布 feed · ${channelLabel(rel.channel)}`
+      info.remoteDate = rel.publishedAt
+      info.updateAvailable = Boolean(info.remoteVersion && cmpVersion(info.remoteVersion, info.version) > 0)
+      // 版本号相同就是最新；读不到版本才报原因，避免"没 git 记录"这种误报
+      info.reason = info.remoteVersion ? '' : '发布 feed 里没解析出版本号'
+      releaseUrlCache = info.releaseUrl
+      return info
+    } catch (e) {
+      info.reason = `读取发布列表失败：${(e as Error).message}`
+      return info
+    }
+  }
+
   try {
     // 先走 Atom feed：不计 API 限额，开不开代理都能读
     let sha = ''
@@ -134,7 +176,16 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
 export function installAppUpdate(): { ok: boolean; message: string } {
   const root = projectRoot()
   if (!fs.existsSync(path.join(root, '.git'))) {
-    return { ok: false, message: '当前是安装版（没有 .git），请到仓库 Releases 下载新安装包' }
+    // 分发版没有 git 工作区，不能就地重建：直接把人送到发布页下载整包覆盖
+    try {
+      void shell.openExternal(releaseUrlCache || `https://github.com/${REPO}/releases/latest`)
+    } catch {
+      /* ignore */
+    }
+    return {
+      ok: true,
+      message: `已在浏览器打开最新发布页：下载 H3-Canvas-*-windows-x64.zip，解压覆盖当前安装目录即可（保留 userData 里的项目与素材）`
+    }
   }
   if (!fs.existsSync(path.join(root, 'node_modules', 'electron-vite'))) {
     return { ok: false, message: '缺少 node_modules，无法在本机重建' }

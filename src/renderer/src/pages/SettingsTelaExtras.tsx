@@ -1090,7 +1090,7 @@ function AppUpdateCard(): JSX.Element {
     try {
       const r = await window.api.system.updateInstall()
       setMsg(r.message)
-      if (r.ok) toast('正在拉取仓库最新代码，完成后自动重启', 'ok')
+      if (r.ok) toast(r.message, 'ok')
       else toast(r.message, 'error')
     } catch (e) {
       setMsg(e instanceof Error ? e.message : String(e))
@@ -1109,7 +1109,7 @@ function AppUpdateCard(): JSX.Element {
           <div className="mt-0.5 text-[10.5px] text-white/35">
             {info?.mode === 'source'
               ? '源码模式：与 GitHub 仓库 main 分支直接比对，可拉取最新代码并重建'
-              : '安装版：只能检查仓库版本，更新请下载安装包'}
+              : '分发版：按 GitHub Release 版本号比对，有新版会打开下载页（整包覆盖即可）'}
           </div>
         </div>
         <div className="flex shrink-0 gap-2">
@@ -1119,23 +1119,35 @@ function AppUpdateCard(): JSX.Element {
           <Button
             variant="primary"
             loading={busy === 'install'}
-            disabled={Boolean(busy) || !info?.canAutoUpdate}
-            title={info?.canAutoUpdate ? '拉取 → 重建 → 自动重启' : '当前目录不是源码工作区，无法自动更新'}
+            disabled={Boolean(busy) || (info?.mode === 'source' ? !info?.canAutoUpdate : !avail)}
+            title={
+              info?.mode === 'source'
+                ? info?.canAutoUpdate
+                  ? '拉取 → 重建 → 自动重启'
+                  : '当前目录不是源码工作区，无法自动更新'
+                : avail
+                  ? '打开最新发布页下载整包'
+                  : '已经是最新版本'
+            }
             onClick={() => void install()}
           >
-            {avail ? '更新并重启' : '已是最新'}
+            {avail ? (info?.mode === 'source' ? '更新并重启' : '下载新版') : '已是最新'}
           </Button>
         </div>
       </div>
 
       <div className="mt-3 grid grid-cols-3 gap-3 text-[11.5px]">
         <div>
-          <div className="text-[10.5px] text-white/40">本地提交</div>
-          <div className="mono mt-1 text-white/80">{info?.localCommit || '—'}</div>
+          <div className="text-[10.5px] text-white/40">{info?.mode === 'source' ? '本地提交' : '本地版本'}</div>
+          <div className="mono mt-1 text-white/80">
+            {info?.mode === 'source' ? info?.localCommit || '—' : `v${info?.version ?? '—'}`}
+          </div>
         </div>
         <div>
-          <div className="text-[10.5px] text-white/40">仓库最新</div>
-          <div className="mono mt-1 text-white/80">{info?.remoteCommit || '—'}</div>
+          <div className="text-[10.5px] text-white/40">{info?.mode === 'source' ? '仓库最新' : '最新发布'}</div>
+          <div className="mono mt-1 text-white/80">
+            {info?.mode === 'source' ? info?.remoteCommit || '—' : info?.remoteVersion ? `v${info.remoteVersion}` : '—'}
+          </div>
         </div>
         <div>
           <div className="text-[10.5px] text-white/40">状态</div>
@@ -1153,10 +1165,10 @@ function AppUpdateCard(): JSX.Element {
       )}
       {!!msg && <Notice text={msg} />}
       <div className="mt-2 text-[10.5px] leading-relaxed text-white/25">
-        检查会自动换通道：提交 feed → 接口（本地缓存 10 分钟）→ 系统代理 → 直连 + DoH。
+        检查会自动换通道：发布/提交 feed → 接口（本地缓存 10 分钟）→ 系统代理 → 直连 + DoH。
         开不开代理都能读；整机断网或代理端口不通时，上面会直接写出是哪一步失败。
         <br />
-        更新日志：userData\app-update.log
+        分发版按 Release 版本号比对，源码版按提交比对；更新日志：userData\app-update.log
       </div>
     </div>
   )
