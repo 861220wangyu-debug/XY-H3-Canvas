@@ -172,7 +172,9 @@ function NodeCardBase({
             <div className="relative h-full w-full bg-[#0f0f0f]">
               <img
                 src={preview}
-                className="pointer-events-none h-full w-full object-fill"
+                // object-cover：按比例裁切铺满。object-fill 会把帧拉伸到节点框，
+                // 帧比例和节点比例差一点就变成"一会拉长一会压扁"
+                className="pointer-events-none h-full w-full object-cover"
                 style={{ imageRendering: 'auto' }}
                 draggable={false}
               />

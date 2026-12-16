@@ -26,8 +26,15 @@ export type { EngineCheckResult, EngineProgress, EngineUpdateResult }
  */
 
 const REPO = 'sfumato-ai/tela'
-const PREFERRED_ASSET = 'tela-windows-x86_64-cu128.zip'
-const FALLBACK_ASSET = 'tela-windows-x86_64.zip'
+/**
+ * v0.5.22 起官方把 Windows 包拆成两个 CUDA 变体：
+ *   cu134 —— 驱动 CUDA 13.0+（R580+），带 L2::cache_hint，新卡吃这档
+ *   cu128 —— 驱动 CUDA 12.8+（R570+），回退档
+ * 不带后缀的老文件名是 cu128 的别名。以前写死 cu128，R580+ 的机器永远拿不到 cu134。
+ */
+const CU134_ASSET = 'tela-windows-x86_64-cu134.zip'
+const CU128_ASSET = 'tela-windows-x86_64-cu128.zip'
+const LEGACY_ASSET = 'tela-windows-x86_64.zip'
 /** 更新包里的这些顶层目录才替换，其余（lib/include/LICENSE）不动 */
 const SWAP_DIRS = ['bin', 'assets', 'presets']
 
@@ -495,6 +502,37 @@ function unzipTo(src: string, dest: string): Promise<void> {
   })
 }
 
+/**
+ * 本机 NVIDIA 驱动主版本（R570 → 570）。读不到（无 N 卡 / 没装 nvidia-smi）返回 0。
+ * 只用来决定拿 cu134 还是 cu128，判错最多掉到回退包，不会让引擎起不来。
+ */
+async function nvidiaDriverMajor(): Promise<number> {
+  try {
+    const out = await execFileP('nvidia-smi', ['--query-gpu=driver_version', '--format=csv,noheader'])
+    const m = /(\d+)\.\d+/.exec(out)
+    return m ? Number(m[1]) : 0
+  } catch {
+    return 0
+  }
+}
+
+/** 按驱动能力挑包：R580+ 且有 cu134 就用 cu134，其余一律 cu128 → 老文件名兜底 */
+function pickEngineAsset(
+  assets: Array<Record<string, unknown>>,
+  driverMajor: number
+): { asset: Record<string, unknown> | null; note: string } {
+  const find = (name: string): Record<string, unknown> | undefined => assets.find((a) => a['name'] === name)
+  const cu134 = find(CU134_ASSET)
+  const cu128 = find(CU128_ASSET) ?? find(LEGACY_ASSET)
+  if (driverMajor >= 580 && cu134) {
+    return { asset: cu134, note: `驱动 ${driverMajor} 支持 CUDA 13，使用 cu134 包` }
+  }
+  if (cu134 && driverMajor > 0 && driverMajor < 580 && cu128) {
+    return { asset: cu128, note: `驱动 ${driverMajor} 未到 R580，回退 cu128 包` }
+  }
+  return { asset: cu128 ?? cu134 ?? null, note: cu128 ? '' : '未找到 Windows 引擎包' }
+}
+
 export async function checkEngine(root: string): Promise<EngineCheckResult> {
   const binDir = path.join(root, 'bin')
   const current = await readLocalEngineVersion(binDir)
@@ -519,8 +557,8 @@ export async function checkEngine(root: string): Promise<EngineCheckResult> {
     })
     const latest = String(rel['tag_name'] ?? '').replace(/^v/i, '')
     const assets = (rel['assets'] as Array<Record<string, unknown>> | undefined) ?? []
-    const asset =
-      assets.find((a) => a['name'] === PREFERRED_ASSET) ?? assets.find((a) => a['name'] === FALLBACK_ASSET) ?? null
+    const picked = pickEngineAsset(assets, await nvidiaDriverMajor())
+    const asset = picked.asset
     const digest = String(asset?.['digest'] ?? '')
     const sha = digest.startsWith('sha256:') ? digest.slice(7) : ''
     return {
@@ -534,7 +572,7 @@ export async function checkEngine(root: string): Promise<EngineCheckResult> {
       sha256: sha,
       publishedAt: String(rel['published_at'] ?? ''),
       notes: String(rel['body'] ?? '').slice(0, 1200),
-      channel: 'API · 缓存 10 分钟'
+      channel: picked.note ? `API · 缓存 10 分钟 · ${picked.note}` : 'API · 缓存 10 分钟'
     }
   } catch (e) {
     const apiErr = e instanceof Error ? e.message : String(e)

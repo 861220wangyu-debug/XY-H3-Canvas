@@ -64,6 +64,21 @@ export class TelaService {
       }
       const lines = ev['hud_lines']
       if (!Array.isArray(lines) || lines.length === 0) return
+      // Studio 广播的是整屏 hud_lines，kitty 真帧（\x1b_G…\x1b\）就藏在其中一行里，
+      // 一行即一张完整图（m=1 分块全在同一行）。取最后一条含 APC 的行＝最新帧。
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const l = lines[i]
+        if (typeof l === 'string' && l.includes('\x1b_G')) {
+          const f = kittyToPng(l)
+          if (f) {
+            if (now - this.lastPreviewAt < 120) return
+            this.lastPreviewAt = now
+            this.emitPreview(f)
+            return
+          }
+          break
+        }
+      }
       if (now - this.lastPreviewAt < 120) return
       this.lastPreviewAt = now
       const ratio = this.previewRatio()

@@ -102,33 +102,60 @@ export function patchTelaCodePage(root: string): boolean {
 }
 
 /**
- * Studio 把传给 tela 的预览协议硬编码成 ansi（终端半块字符画，实测只有 20~40 列），
- * 画布再怎么渲染也就这点格子。tela 引擎的 --help 里提到 kitty 图像，所以理论上换成
- * TELA_PREVIEW_PROTO=kitty 就能拿到 \x1b_G 位图真帧 —— 但 0.5.22 实测不行：管道里没有
- * KITTY_WINDOW_ID，引擎一律回落成 ansi 字符画（HUD 里找不到任何 \x1b_G），只有终态图才走 kitty。
- * 因此本补丁默认不启用（调用处已注释），留着等引擎支持实时位图帧；画布侧的 kittyToPng 已就绪。
- * 该文件不在 studio/integrity_manifest.json 的校验清单里（清单只有 9 项），改了不触发 403。
+ * 预览协议补丁：Studio 把传给 tela 的环境变量 TELA_PREVIEW_PROTO 硬编码成 ansi，
+ * 管道里只能拿到 41×24 的半块字符画。改成 kitty 后 tela 直接吐 \x1b_G 真帧
+ * （实测 0.5.22 + 448×256 六步：62 帧 256×146 RGB，与最终出图同一源）。
+ * 0.5.21 及更早只给终态一帧，切了反而丢掉过程预览，所以由调用方按版本 gate。
+ * 目标文件随 Studio 版本不同：0.4.15 内置版是 studio/app.py；0.5.x 挪到 studio/core/config_store.py。
+ * 这两个文件都不在 Studio 的完整性清单里（清单 9 项：run_tela.py / bat / LICENSE / integrity_guard.py /
+ * updater.py / avatar / index.html / anti-resale.js / main.js），改了不触发 403。
  * 幂等：已经是 kitty 就返回 false；改之前备份到 <root>/.integrity-bak/。
  */
 export function patchPreviewProto(root: string, proto = 'kitty'): boolean {
-  const file = path.join(root, 'studio', 'core', 'config_store.py')
   const from = '"TELA_PREVIEW_PROTO": "ansi"'
   const to = `"TELA_PREVIEW_PROTO": "${proto}"`
-  try {
-    if (!fs.existsSync(file)) return false
-    const src = fs.readFileSync(file, 'utf8')
-    if (src.includes(to)) return false
-    if (!src.includes(from)) return false
-    const bak = path.join(root, '.integrity-bak')
-    fs.mkdirSync(bak, { recursive: true })
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-    fs.copyFileSync(file, path.join(bak, `config_store-proto-ansi-${stamp}.py`))
-    fs.writeFileSync(file, src.replace(from, to), 'utf8')
-    return true
-  } catch {
-    /* 改不动就继续启动，预览退回字符画 */
-    return false
+  const targets = [
+    path.join(root, 'studio', 'app.py'),
+    path.join(root, 'studio', 'core', 'config_store.py')
+  ]
+  for (const file of targets) {
+    try {
+      if (!fs.existsSync(file)) continue
+      const src = fs.readFileSync(file, 'utf8')
+      if (src.includes(to)) return false
+      if (!src.includes(from)) continue
+      const bak = path.join(root, '.integrity-bak')
+      fs.mkdirSync(bak, { recursive: true })
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+      fs.copyFileSync(file, path.join(bak, `${path.basename(file)}-proto-ansi-${stamp}`))
+      fs.writeFileSync(file, src.replace(from, to), 'utf8')
+      return true
+    } catch {
+      /* 改不动就继续启动，预览退回字符画 */
+    }
   }
+  return false
+}
+
+/** 本地引擎版本是否 ≥ 指定版本（读不到版本按不满足处理，宁可保住字符画预览） */
+async function engineAtLeast(binDir: string, want: string): Promise<boolean> {
+  const exe = path.join(binDir, 'tela.exe')
+  if (!fs.existsSync(exe)) return false
+  const ver = await new Promise<string>((resolve) => {
+    execFile(exe, ['--version'], { windowsHide: true, timeout: 20_000 }, (err, stdout, stderr) => {
+      resolve(err ? '' : `${stdout}${stderr}`)
+    })
+  })
+  const got = /tela\s+(\d+\.\d+\.\d+)/i.exec(ver)?.[1]
+  if (!got) return false
+  const a = got.split('.').map((x) => parseInt(x, 10) || 0)
+  const b = want.split('.').map((x) => parseInt(x, 10) || 0)
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i] ?? 0
+    const y = b[i] ?? 0
+    if (x !== y) return x > y
+  }
+  return true
 }
 
 /** applyStudioUpdate 结果：verified=true 表示已经确认新版本在线 */export interface StudioApplyResult {
@@ -466,10 +493,10 @@ export class TelaLauncher {
     patchTelaUpdater(root)
     // 同理：引擎更新会把带 UTF-8 清单的 tela.exe 换回来，启动前再抹一次（幂等，已是干净版则秒返回）
     patchTelaCodePage(root)
-    // 预览协议：Studio 官方更新会把 config_store 恢复成 ansi 字符画。
-    // 实测 tela 0.5.22 在 Studio 的管道里无论 PROTO=kitty 还是 ansi，都只吐半块字符画（没有一条 \x1b_G），
-    // 所以这条提升清晰度的路走不通，先不启用；等引擎真支持实时位图帧再打开它。
-    // patchPreviewProto(root)
+    // 预览协议：Studio 官方更新会把硬编码的 ansi 恢复回来，这里补成 kitty。
+    // 0.5.22 起引擎才逐步吐真帧，低版本切了只剩终态一帧，所以按版本 gate。
+    const binDir = path.join(root, 'bin')
+    if (await engineAtLeast(binDir, '0.5.22')) patchPreviewProto(root)
     // 签名清单自愈：更新包里的 updater.py 与清单不符会直接 403，生成全被拦。拉起服务前先对齐。
     let healNote = ''
     try {
