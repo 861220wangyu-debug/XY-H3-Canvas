@@ -43,7 +43,8 @@ export class TelaService {
       const lines = ev['hud_lines']
       if (!Array.isArray(lines) || lines.length === 0) return
       const now = Date.now()
-      if (now - this.lastPreviewAt < 350) return
+      // 后端 --preview on:fps=12，这里按 ~8fps 出帧：既跟得上 TAEH3 刷新，也不给主进程堆无用的重绘
+      if (now - this.lastPreviewAt < 120) return
       this.lastPreviewAt = now
       const img = hudToPng(lines as string[])
       if (!img) return

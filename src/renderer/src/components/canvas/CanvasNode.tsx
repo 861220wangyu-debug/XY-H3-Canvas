@@ -160,11 +160,12 @@ function NodeCardBase({
               <img
                 src={preview}
                 className="pointer-events-none h-full w-full object-contain"
-                style={{ imageRendering: 'pixelated' }}
+                style={{ imageRendering: 'auto' }}
                 draggable={false}
               />
-              <span className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-[#4df2c8]">
-                Tela 预览
+              <span className="absolute left-1.5 top-1.5 flex items-center gap-1 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-[#4df2c8]">
+                <span className="h-1 w-1 animate-pulse rounded-full bg-[#4df2c8]" />
+                TAEH3 实时预览
               </span>
             </div>
           ) : node.assetPath ? (
@@ -236,10 +237,18 @@ function NodeCardBase({
             </div>
           )}
 
+          {/* 首帧还没到的那几秒：说清楚现在画面是参考图，别让人以为预览坏了 */}
+          {isBusy && !preview && (node.kind === 'video' || node.kind === 'image') && (
+            <span className="pointer-events-none absolute bottom-2 right-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white/55">
+              等待 TAEH3 首帧…
+            </span>
+          )}
+
           {/* Tela 生成中预览已在上面顶替内容区，这里不再叠一层 */}
 
-          {/* 上游引用预览：连线进来且自己没有内容时，铺满显示上游内容（LibTV 连线即引用） */}
-          {!node.assetPath && (upstream?.length ?? 0) > 0 && (
+          {/* 上游引用预览：连线进来且自己没有内容时，铺满显示上游内容（LibTV 连线即引用）。
+              生成中已有 Tela 实时帧时让位，否则实时预览会被这张静态参考图盖住 */}
+          {!preview && !node.assetPath && (upstream?.length ?? 0) > 0 && (
             <div className="pointer-events-none absolute inset-0">
               {(upstream ?? []).slice(0, 1).map((u, i) =>
                 /\.(mp4|mov|webm|mkv)$/i.test(u) ? (
