@@ -130,6 +130,50 @@ export async function request(url: string, options: RequestOptions = {}): Promis
   }
 }
 
+/**
+ * 把后端错误体压成一句人能读的话。
+ * Studio 的 4xx 有三种形状：
+ *   {detail:{code,message,...}}  —— 统一错误（含正版校验 integrity 明细）
+ *   {detail:[{loc,msg}]}         —— FastAPI 参数校验
+ *   {error|message} / 纯文本      —— 兜底
+ * 以前整段 JSON 塞进节点 error，界面上根本看不清真正的原因。
+ */
+export function describeErrorBody(raw: string): string {
+  const t = raw.trim()
+  if (!t) return '（后端返回空响应）'
+  try {
+    const j = JSON.parse(t) as Record<string, unknown>
+    const d = (j.detail ?? j.error ?? j) as unknown
+    if (typeof d === 'string') return d
+    if (Array.isArray(d)) {
+      const parts = d.slice(0, 8).map((x) => {
+        const it = x as { loc?: unknown[]; msg?: string }
+        if (Array.isArray(it?.loc)) return `${it.loc.slice(1).join('.')}: ${it.msg ?? ''}`.trim()
+        return typeof it === 'string' ? it : JSON.stringify(x)
+      })
+      return parts.join('；') || t.slice(0, 400)
+    }
+    if (d && typeof d === 'object') {
+      const o = d as { code?: string; message?: string; tampered_files?: unknown; integrity?: { tampered_files?: unknown } }
+      const msg = typeof o.message === 'string' ? o.message : ''
+      if (msg) {
+        const code = o.code ? ` [${o.code}]` : ''
+        // 正版校验把明细挂在 detail.integrity 里，不在 detail 顶层
+        const list = Array.isArray(o.tampered_files)
+          ? o.tampered_files
+          : Array.isArray(o.integrity?.tampered_files)
+            ? o.integrity!.tampered_files
+            : []
+        const bad = list.length ? `（异常文件：${(list as unknown[]).join('、')}）` : ''
+        return `${msg}${code}${bad}`
+      }
+    }
+  } catch {
+    /* 不是 JSON，按原文截断 */
+  }
+  return t.slice(0, 400)
+}
+
 export async function requestJson<T>(
   url: string,
   options: Parameters<typeof request>[1] = {}
@@ -137,11 +181,11 @@ export async function requestJson<T>(
   const res = await request(url, options)
   const text = res.body.toString('utf8')
   if (res.status < 200 || res.status >= 300) {
-    throw new Error(`HTTP ${res.status} ${url}\n${text.slice(0, 600)}`)
+    throw new Error(`HTTP ${res.status} ${url.split('?')[0]}\n${describeErrorBody(text)}`)
   }
   try {
     return JSON.parse(text) as T
   } catch {
-    throw new Error(`响应不是 JSON: ${url}\n${text.slice(0, 300)}`)
+    throw new Error(`响应不是 JSON: ${url.split('?')[0]}\n${text.slice(0, 300)}`)
   }
 }

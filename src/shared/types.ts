@@ -115,7 +115,7 @@ export interface PromptHistoryEntry {
   kind?: string
 }
 
-export type TelaVideoSubmode = 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots'
+export type TelaVideoSubmode = 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots' | 'dub' | 'extend'
 export type TelaImageSubmode = 'standard' | 'inpaint'
 export type SeedMode = 'random' | 'increment' | 'same'
 
@@ -137,6 +137,11 @@ export interface NodeGen {
   batchCount?: number
   batchSeedMode?: SeedMode
   recipeId?: string
+  /**
+   * 选中的「我的配方」id（面板里自己存的一套参数快照，存在渲染层 localStorage）。
+   * 只用于面板回显，不进 CLI，也不透传给后端。
+   */
+  customRecipeId?: string
   /** 采样配方原始参数（knots / spark_* / step_cache / window_* 等）原样透传给 Tela */
   recipeParams?: Record<string, unknown>
   negative?: string
@@ -148,6 +153,14 @@ export interface NodeGen {
   upscalerInterval?: number
   upscalerColorFix?: string
   upscalerTile?: number
+  /** SeedVR2 族的分片/时序参数（UpscaleReq 同名，留空走引擎默认） */
+  upscalerOverlap?: number
+  upscalerTileOverlap?: number
+  upscalerNoise?: number
+  upscalerBatchSize?: number
+  /** 超分输出封装（仅视频）：CRF 与像素格式 */
+  upscalerCrf?: number
+  upscalerPixFmt?: string
   /** 生成后像素超分：视频/图片节点勾上就把 upscaler* 一起发给后端（生成完直接出放大结果） */
   postUpscale?: boolean
   /** 音轨模式（仅视频）：generate=AI 生成 32kHz 立体声 / forced=继承参考视频原声 / custom_file=外部音轨 / none=静音 */
@@ -219,6 +232,18 @@ export interface NodeGen {
   /** 分镜多段：后续镜头是否继承第一镜的采样参数（studio 的 shots_follow_first） */
   shotsFollowFirst?: boolean
 
+  // ── 视频子模式 dub（无损配音）/ extend（视频续写），studio VideoGenReq 同名 ──
+  /** 源视频绝对路径（配音的原片 / 续写的底片）；空 = 用节点连入的视频 */
+  srcVideo?: string
+  /** extend：续写帧数（0 = 引擎按 auto 决定） */
+  extendFrames?: number
+  /** extend：在第几帧处续写（-1 或空 = 末尾追加） */
+  extendAt?: number
+  /** extend：续写段不带音轨 */
+  extendNoAudio?: boolean
+  /** extend：软拼接（不做边界重编码，速度快但接缝可能可见） */
+  extendSoft?: boolean
+
   // ── 换人（SwapGenReq）进阶参数，studio 同名 ──
   /** 参考 token 策略：full | codec | pcrg… */
   swapRefTokens?: string
@@ -254,6 +279,8 @@ export interface GenDefaults
       | 'backend'
       | 'submode'
       | 'recipeParams'
+      // 自定义配方 id 只给面板回显，不是可下发的生成参数
+      | 'customRecipeId'
       // 超分与遮罩参数是节点级选择，不进全局默认值
       | 'upscaler'
       | 'upscalerScale'
@@ -262,6 +289,12 @@ export interface GenDefaults
       | 'upscalerInterval'
       | 'upscalerColorFix'
       | 'upscalerTile'
+      | 'upscalerOverlap'
+      | 'upscalerTileOverlap'
+      | 'upscalerNoise'
+      | 'upscalerBatchSize'
+      | 'upscalerCrf'
+      | 'upscalerPixFmt'
       | 'postUpscale'
       | 'audioMode'
       | 'controlnetMedia'
@@ -294,6 +327,12 @@ export interface GenDefaults
       | 'shotsPlan'
       // 续拍的首帧软锁是节点级选择（带具体路径），不进全局默认值
       | 'softFirstFrame'
+      // dub / extend 的源片与续写控制也是节点级
+      | 'srcVideo'
+      | 'extendFrames'
+      | 'extendAt'
+      | 'extendNoAudio'
+      | 'extendSoft'
       // RefMod / 参考分辨率 / 潜放大目标尺寸 / 分镜跟随 / 换人进阶：全是节点级选择
       | 'refmods'
       | 'refSizeMode'

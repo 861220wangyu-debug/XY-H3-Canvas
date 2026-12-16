@@ -817,8 +817,12 @@ function GeneratePanel({
         onResult={(t) => setPrompt(t, mentions)}
         onSwitchSubmode={(submode) =>
           onPatch({
-            // 换底座就换路线了，旧配方（尤其 LoRA）留着会被 Tela 防呆拦下
-            tela: { ...(node.tela ?? {}), ...clearRecipePatch(node.tela ?? {}, undefined, { submode }) }
+            // 换底座就换路线了，旧配方（尤其 LoRA）留着会被 Tela 防呆拦下；
+            // 「我的配方」标记也一起撤，否则下拉会挂着一条对不上的配方名
+            tela: {
+              ...(node.tela ?? {}),
+              ...clearRecipePatch(node.tela ?? {}, undefined, { submode, customRecipeId: undefined })
+            }
           })
         }
       />

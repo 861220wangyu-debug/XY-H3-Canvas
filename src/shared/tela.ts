@@ -6,7 +6,16 @@
 export interface TelaVideoRequest {
   prompt?: string
   prompt_neg?: string
-  video_submode?: 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots'
+  video_submode?: 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots' | 'dub' | 'extend'
+  /** dub：待配音的原片（视频流 copy、只换音轨） */
+  dub_video?: string
+  /** extend：待续写的底片 */
+  extend_clip?: string
+  extend_frames?: number
+  /** 在第几帧处续写；-1 = 末尾追加 */
+  extend_at?: number
+  extend_no_audio?: boolean
+  extend_soft?: boolean
   aspect?: string
   mp?: string
   seconds?: number
@@ -339,7 +348,9 @@ export interface TelaSettingsBody {
   ram_budget_mode?: 'auto' | 'custom'
   ram_budget_custom_gb?: number
   spill_dir?: string
-  text_quant?: 'auto' | 'w4a8' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8'
+  text_quant?: 'auto' | 'w4a8' | 'w4a16' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8'
+  /** 预览解码：auto=有 TAEH3 就用神经预览，未装回落 linear（tela v0.5.22+） */
+  preview_mode?: 'auto' | 'taeh3_12' | 'taeh3_24' | 'linear' | 'off'
   gpu_limit?: number
 }
 

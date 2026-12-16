@@ -61,7 +61,9 @@ export const VIDEO_SUBMODES: SubmodeOption[] = [
   { id: 'multiref', label: '全能参考', hint: '多图 / 视频 / 音频一起参考，保人物服装道具一致' },
   { id: 'fl2va', label: '首尾帧', hint: '首帧 + 尾帧插值出运动' },
   { id: 'inpaint', label: '局部重绘', hint: '画布遮罩 + 重绘强度，只改选区' },
-  { id: 'shots', label: '分镜多段', hint: '多段镜头一次排产，按顺序接龙' }
+  { id: 'shots', label: '分镜多段', hint: '多段镜头一次排产，按顺序接龙' },
+  { id: 'dub', label: '有声配音', hint: '给已有成片换一条 AI 音轨：视频流原样拷贝，不做重编码（省时、不掉画质）' },
+  { id: 'extend', label: '视频续写', hint: '从某一片段继续往下生成：画幅继承底片，可指定续写帧数与拼接位置' }
 ]
 
 export const IMAGE_SUBMODES: SubmodeOption[] = [

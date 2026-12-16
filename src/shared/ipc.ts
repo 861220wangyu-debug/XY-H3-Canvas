@@ -38,6 +38,8 @@ export const IPC = {
   telaCancel: 'tela:cancel',
   telaUpload: 'tela:upload',
   telaEvent: 'tela:event',
+  /** 主进程 Tela 运维提示（如：签名清单自愈结果）→ 渲染层 toast */
+  telaNotice: 'tela:notice',
   telaSettings: 'tela:settings',
   telaLaunch: 'tela:launch',
   telaLifecycle: 'tela:lifecycle',
@@ -149,6 +151,12 @@ export interface TelaEvent {
   /** 后端本次生成耗时（秒） */
   elapsedSec?: number
   error?: string
+}
+
+/** 主进程 Tela 运维提示：不需要绑节点，只要一句能弹给用户的话 */
+export interface TelaNotice {
+  text: string
+  level?: 'ok' | 'error'
 }
 
 export interface TelaGenerateArgs {

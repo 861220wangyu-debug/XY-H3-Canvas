@@ -456,8 +456,14 @@ export function TelaExpert({
                   <option value="auto">auto（默认 int8）</option>
                   <option value="int8">int8（默认无缝羽化）</option>
                   <option value="int8:bf16">int8:bf16（BF16 高画质）</option>
+                  <option value="fp16">fp16（原生半精度 · 需 fp16 VAE 权重）</option>
                   <option value="int4">int4（仅 30 系省显存）</option>
                 </select>
+                {str('vae_dec_quant') === 'fp16' && (
+                  <span className="mt-0.5 block text-[9px] leading-tight text-amber-300/80">
+                    需 models/vae 下有 minimax_h3_video_vae_fp16.safetensors；缺失时引擎会直接报缺权重
+                  </span>
+                )}
               </label>
               <label className={label}>
                 CUDA Graph
@@ -596,6 +602,111 @@ export function TelaExpert({
                   step={0.05}
                   value={gen.denoise ?? 0.75}
                   onChange={(e) => onChange({ denoise: Number(e.target.value) })}
+                />
+              </label>
+
+              {/* Spark 进阶三件：留空（null）就不下发，交给引擎按模式自选 */}
+              <label className={label} title="预热到这个进度才开始复用 block，留空交给引擎">
+                Spark warmup
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={num('spark_warmup')}
+                  placeholder="自动"
+                  onChange={(e) => set('spark_warmup', e.target.value === '' ? null : Number(e.target.value))}
+                />
+              </label>
+              <label className={label} title="潜空间行数低于该值就不启用 Spark 复用（短视频保护）">
+                Spark min rows
+                <input
+                  className={NUM}
+                  type="number"
+                  step={1}
+                  value={num('spark_min_rows')}
+                  placeholder="自动"
+                  onChange={(e) => set('spark_min_rows', e.target.value === '' ? null : Number(e.target.value))}
+                />
+              </label>
+              <label className={label} title="稀疏 topk 比例，留空走引擎默认">
+                Spark topk
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.05}
+                  value={num('spark_topk')}
+                  placeholder="自动"
+                  onChange={(e) => set('spark_topk', e.target.value === '' ? null : Number(e.target.value))}
+                />
+              </label>
+              <label className={label} title="参考潜空间的缓存策略：dna 复用上一条参考编码，多镜同角色最省时">
+                参考缓存
+                <select className={SEL} value={str('ref_cache') || 'off'} onChange={(e) => set('ref_cache', e.target.value)}>
+                  {['off', 'auto', 'dna'].map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className={label}>
+                注意力量化
+                <select className={SEL} value={str('attn_quant') || 'auto'} onChange={(e) => set('attn_quant', e.target.value)}>
+                  {ATTN.map((v) => (
+                    <option key={String(v)} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label} title="auto = 按显存决定；on = 参考 VLM 编码用完即丢，省显存">
+                Ref VLM 丢弃
+                <select className={SEL} value={str('ref_vlm_drop') || 'auto'} onChange={(e) => set('ref_vlm_drop', e.target.value)}>
+                  {['auto', 'on', 'off'].map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label} title="精修阶段的权重常驻位置：host = 放到内存，省显存但换模型慢">
+                Refiner 驻留
+                <select className={SEL} value={str('refiner_residency') || 'auto'} onChange={(e) => set('refiner_residency', e.target.value)}>
+                  <option value="auto">auto</option>
+                  <option value="host">host（内存常驻，省显存）</option>
+                </select>
+              </label>
+              <label className={label} title="embed = 写进视频元数据；sidecar = 另存 .json；none = 不记录">
+                参数元数据
+                <select className={SEL} value={str('metadata_mode') || 'embed'} onChange={(e) => set('metadata_mode', e.target.value)}>
+                  {['embed', 'sidecar', 'none'].map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className={label} title="CFG 之外的独立引导强度，留空用 cfg 的线性策略">
+                Guidance
+                <input className={NUM} value={str('guidance')} placeholder="留空 = 不单独指定" onChange={(e) => set('guidance', e.target.value)} />
+              </label>
+              <label className={label} title="Skipped Layer Guidance，形如 7,0.5 起止层与权重；留空关闭">
+                SLG
+                <input className={NUM} value={str('slg')} placeholder="留空 = 关闭" onChange={(e) => set('slg', e.target.value)} />
+              </label>
+              <label className={label} title="0 或留空 = 不限；10~100 = 限制显卡功耗百分比">
+                GPU 限流 %
+                <input className={NUM} type="number" value={num('gpu_limit')} placeholder="0" onChange={(e) => set('gpu_limit', Number(e.target.value))} />
+              </label>
+              <label className="col-span-4 space-y-0.5 text-[10px] text-white/40">
+                额外 CLI 参数
+                <input
+                  className={NUM}
+                  value={str('extra_args')}
+                  placeholder="原样追加到命令末尾，如 --no-fast"
+                  onChange={(e) => set('extra_args', e.target.value)}
                 />
               </label>
             </>

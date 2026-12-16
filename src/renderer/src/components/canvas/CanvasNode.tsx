@@ -107,6 +107,8 @@ function NodeCardBase({
 }): JSX.Element {
   const meta = KIND_META[node.kind]
   const [playing, setPlaying] = useState(false)
+  /** 失败详情默认收起：标题行只占一个标签，点开才展开全文（错误常有 3~5 行） */
+  const [errOpen, setErrOpen] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   // 节点宽统一（340），高度按素材自身宽高比算：同比例的素材不管原分辨率多大，落在画布上一样大。
   const h = node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
@@ -118,7 +120,21 @@ function NodeCardBase({
         <Icon name={meta.icon} size={12} className="text-white/45" />
         <span className="text-[12px] text-white/40">{meta.label} {node.seq}</span>
         {isBusy && <span className="ml-auto text-[11px] text-[#13d5ff]">{Math.round((node.progress ?? 0) * 100)}%</span>}
-        {node.status === 'error' && <span className="ml-auto text-[11px] text-rose-400">失败</span>}
+        {node.status === 'error' && (
+          <button
+            data-nodrag
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation()
+              onSelect()
+              setErrOpen((v) => !v)
+            }}
+            title={node.error || '任务失败，后端没有返回原因'}
+            className="ml-auto shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] text-rose-300 hover:bg-rose-500/25 hover:text-rose-200"
+          >
+            失败{node.error ? (errOpen ? ' ·收起' : ' ·原因') : ''}
+          </button>
+        )}
       </div>
 
       <div className="group relative" style={{ height: h }}>
@@ -276,6 +292,30 @@ function NodeCardBase({
         <Handle side="left" active={selected} onStart={(e) => onStartLink('left', e)} />
         <Handle side="right" active={selected} onStart={(e) => onStartLink('right', e)} />
       </div>
+
+      {/* 失败详情：后端原话（已由主进程压成一句人话）+ 可复制 */}
+      {node.status === 'error' && errOpen && (
+        <div
+          data-nodrag
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+          className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-rose-200"
+        >
+          <div className="mb-1 flex items-center gap-1.5">
+            <span className="text-[9.5px] text-rose-300/70">失败原因</span>
+            <button
+              className="ml-auto rounded bg-white/10 px-1.5 py-0.5 text-[9.5px] text-white/70 hover:bg-white/20"
+              onClick={(e) => {
+                e.stopPropagation()
+                void navigator.clipboard.writeText(node.error ?? '')
+              }}
+            >
+              复制
+            </button>
+          </div>
+          {node.error || '任务失败，后端没有返回原因（可到「队列」里看这条任务的日志）'}
+        </div>
+      )}
     </div>
   )
 }

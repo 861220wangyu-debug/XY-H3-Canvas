@@ -385,6 +385,17 @@ export function LayersParams({
                     重绘 denoise {Number(gen.latentUpscalerDenoise)} 偏高：二采会把一段画出来的细节大面积重画掉，成片会发软发糊。官方直跑默认 0.45，保细节建议 ≤0.5。
                   </div>
                 )}
+                {/* L3 硬冲突前置提示：split 与长视频分窗底层互斥，提交后才报错就是白跑一轮 */}
+                {luOn && luMode === 'split' && Number(gen.seconds ?? 0) > 22 && (
+                  <div className="col-span-4 text-[9.5px] leading-relaxed text-rose-300/85">
+                    {gen.seconds}s 超过 22s 安全线会自动分窗；split 二采依赖 `--stop-after-step`，引擎明确禁止与分窗同用，现在提交会被直接拦下。改成 refine（同模型二采），或把时长压回 22s 以内。
+                  </div>
+                )}
+                {luOn && gen.submode === 'shots' && caps?.shots_upscaler_fixed === false && (
+                  <div className="col-span-4 text-[9.5px] leading-relaxed text-amber-300/85">
+                    分镜多段 + 潜空间二采需引擎 v0.5.20+，当前引擎没报这个能力位，提交会被拦。先升引擎，或只给单镜开二采。
+                  </div>
+                )}
               </div>
             </section>
           )}

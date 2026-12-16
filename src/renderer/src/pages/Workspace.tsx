@@ -468,6 +468,14 @@ export default function Workspace({
   )
 
   /* ---------- 生成事件 ---------- */
+  /* 主进程 Tela 运维提示（签名清单自愈成功/失败等）直接弹 toast */
+  useEffect(() => {
+    const off = window.api.tela.onNotice((n) => {
+      if (n?.text) useApp.getState().toast(n.text, n.level === 'error' ? 'error' : 'ok')
+    })
+    return off
+  }, [])
+
   useEffect(() => {
     const off = window.api.comfy.on((e) => {
       const nodeId = jobNodeMap.current.get(e.jobId)
@@ -528,6 +536,9 @@ export default function Workspace({
         })
       } else if (e.type === 'failed') {
         patchNode(nodeId, { status: 'error', error: e.error ?? '任务失败' })
+        // 失败必须有主动提示：以前只有节点上一行「失败」两个字，用户根本不知道后端说了什么
+        const short = (e.error ?? '任务失败').replace(/^HTTP\s+\d+\s+\S+\n/, '')
+        useApp.getState().toast(`生成失败：${short.slice(0, 120)}`, 'error')
         setPreviews((prev) => {
           const next = { ...prev }
           delete next[nodeId]

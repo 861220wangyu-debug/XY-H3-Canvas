@@ -177,6 +177,94 @@ export function UpscaleParams({
         </select>
       </div>
 
+      {/* 高级：默认收起。SeedVR2 族才有意义；不动就走引擎默认值 */}
+      <details className="rounded-lg bg-white/[0.03] px-2 py-1.5">
+        <summary className="cursor-pointer text-[10.5px] text-white/45 hover:text-white/70">
+          高级：分片重叠 / 时序噪声 / 视频封装
+        </summary>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <label className="flex items-center gap-1 text-[10.5px] text-white/40" title="SeedVR2 时序重叠帧数，越大越稳越慢；默认 2">
+            时序重叠
+            <input
+              className={NUM}
+              type="number"
+              min={0}
+              step={1}
+              placeholder="2"
+              value={gen.upscalerOverlap ?? ''}
+              onChange={(e) => set({ upscalerOverlap: e.target.value === '' ? undefined : Number(e.target.value) })}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[10.5px] text-white/40" title="分块之间的重叠像素，默认 64；接缝可见时调大">
+            分块重叠
+            <input
+              className={NUM}
+              type="number"
+              min={0}
+              step={16}
+              placeholder="64"
+              value={gen.upscalerTileOverlap ?? ''}
+              onChange={(e) => set({ upscalerTileOverlap: e.target.value === '' ? undefined : Number(e.target.value) })}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[10.5px] text-white/40" title="SeedVR2 noise_scale，默认 1.0；调低更干净、调高更锐">
+            时序噪声
+            <input
+              className={NUM}
+              type="number"
+              min={0}
+              step={0.05}
+              placeholder="1.0"
+              value={gen.upscalerNoise ?? ''}
+              onChange={(e) => set({ upscalerNoise: e.target.value === '' ? undefined : Number(e.target.value) })}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[10.5px] text-white/40" title="一次处理的帧数批，0 = 自动；显存不够时调小">
+            批大小
+            <input
+              className={NUM}
+              type="number"
+              min={0}
+              step={1}
+              placeholder="0 = 自动"
+              value={gen.upscalerBatchSize ?? ''}
+              onChange={(e) => set({ upscalerBatchSize: e.target.value === '' ? undefined : Number(e.target.value) })}
+            />
+          </label>
+          {upstream?.kind === 'video' && (
+            <>
+              <label className="flex items-center gap-1 text-[10.5px] text-white/40" title="重编码质量，越小画质越好体积越大；默认 16">
+                CRF
+                <input
+                  className={NUM}
+                  type="number"
+                  min={0}
+                  max={51}
+                  step={1}
+                  placeholder="16"
+                  value={gen.upscalerCrf ?? ''}
+                  onChange={(e) => set({ upscalerCrf: e.target.value === '' ? undefined : Number(e.target.value) })}
+                />
+              </label>
+              <label className="flex items-center gap-1 text-[10.5px] text-white/40">
+                像素格式
+                <select
+                  className={SEL}
+                  value={gen.upscalerPixFmt ?? 'yuv420p'}
+                  onChange={(e) => set({ upscalerPixFmt: e.target.value })}
+                >
+                  {['yuv420p', 'yuv444p', 'yuv420p10le'].map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </>
+          )}
+        </div>
+      </details>
+
       {/* 运行 */}
       <div className="flex items-center gap-1.5">
         <button

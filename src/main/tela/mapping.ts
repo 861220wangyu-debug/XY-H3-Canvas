@@ -325,6 +325,8 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   if (submode === 'fl2va') {
     body.first_frame = refImages[0] ?? ''
     body.last_frame = refImages[1] ?? ''
+  } else if (submode === 'dub' || submode === 'extend') {
+    // 配音 / 续写只吃一片底片：参考图一律不派发，否则引擎会把它当首帧把原片画面改写掉
   } else if (submode === 'multiref' || images.length > 1) {
     submode = 'multiref'
     body.ref_items = refImages.slice(0, 9)
@@ -342,7 +344,26 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     body.audio_file = refs.audio
     body.audio_mode = 'custom_file'
   }
-  if (refs.video) {
+  /**
+   * dub（无损配音）/ extend（视频续写）：这两条路线的「底片」是主角，
+   * 走各自的原生字段（dub_video / extend_clip），不能再塞进 ref_items 当参考素材，
+   * 否则引擎会把原片当成参考图去编码，画面直接被改写。面板手填的路径优先于连入视频。
+   */
+  const srcVideo = (gen.srcVideo ?? '').trim() || (refs.video ?? '').trim()
+  if (submode === 'dub') {
+    if (srcVideo) body.dub_video = srcVideo
+    // 配音 = 换音轨：没选音轨模式时默认让引擎生成一条，配 custom_file 则用外部音轨
+    if (!body.audio_mode) body.audio_mode = 'generate'
+  } else if (submode === 'extend') {
+    if (srcVideo) body.extend_clip = srcVideo
+    const ef = Number(gen.extendFrames ?? 0)
+    if (Number.isFinite(ef) && ef > 0) body.extend_frames = Math.round(ef)
+    const ea = Number(gen.extendAt ?? -1)
+    if (Number.isFinite(ea) && ea >= 0) body.extend_at = Math.round(ea)
+    if (gen.extendNoAudio) body.extend_no_audio = true
+    if (gen.extendSoft) body.extend_soft = true
+  }
+  if (refs.video && submode !== 'dub' && submode !== 'extend') {
     // 上游视频作为参考素材：多参考（multiref）和文生（standard）都要带，否则连进来的视频被静默丢掉
     body.ref_items = [...(body.ref_items ?? []), refs.video]
   }
@@ -454,7 +475,7 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
  * Tela 的独立超分不注入 checkpoint / prompt，只吃一个已有媒体文件，保留原帧率与原音轨。
  */
 export function buildUpscaleRequest(gen: NodeGen, inputPath: string): TelaUpscaleRequest {
-  return {
+  const body: TelaUpscaleRequest = {
     input_path: inputPath,
     upscaler: gen.upscaler || 'relayvsr',
     scale: gen.upscalerScale ?? 2,
@@ -467,6 +488,19 @@ export function buildUpscaleRequest(gen: NodeGen, inputPath: string): TelaUpscal
     batch_count: Math.max(1, Math.min(10, gen.batchCount || 1)),
     batch_seed_mode: gen.batchSeedMode || 'random'
   }
+  // SeedVR2 族的分片/时序参数：面板填过才发，留空交给引擎默认（0 表示「自动」的项不发）
+  const ov = Number(gen.upscalerOverlap ?? 0)
+  if (Number.isFinite(ov) && ov > 0) body.overlap = Math.round(ov)
+  const to = Number(gen.upscalerTileOverlap ?? 0)
+  if (Number.isFinite(to) && to > 0) body.tile_overlap = Math.round(to)
+  const bs = Number(gen.upscalerBatchSize ?? 0)
+  if (Number.isFinite(bs) && bs > 0) body.batch_size = Math.round(bs)
+  const nz = Number(gen.upscalerNoise ?? -1)
+  if (Number.isFinite(nz) && nz >= 0) body.noise = nz
+  const crf = Number(gen.upscalerCrf ?? 0)
+  if (Number.isFinite(crf) && crf > 0) body.crf = Math.round(crf)
+  if (gen.upscalerPixFmt) body.pix_fmt = gen.upscalerPixFmt
+  return body
 }
 
 /** 换人节点 → /api/generate/swap（role_image 角色参考 + guide_video 引导视频） */

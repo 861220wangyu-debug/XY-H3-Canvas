@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, execFile, execSync, type ChildProcess } from 'node:child_process'
 import { app } from 'electron'
+import { healStudioUpdater } from './integrity'
 
 /**
  * 内置 Tela 服务启动器：打包后 tela 运行时随应用一起分发（<应用目录>\tela 或 resources\tela）。
@@ -19,6 +20,11 @@ export function patchTelaUpdater(root: string): boolean {
   const file = path.join(root, 'studio', 'updater.py')
   try {
     if (!fs.existsSync(file)) return false
+    // v0.5.0+ 起 studio 带签名清单：这个文件（以及 studio/ 下所有核心文件）哪怕只多一行注释，
+    // 本地 sha 比对都会判「被非法修改」，随后 /api/generate/* 全部 403。
+    // 而 0.5.x 的官方包里已经没有白名单外文件（77 项里无 studio_config.json / __pycache__），
+    // 当年的补丁在这里只剩副作用 —— 有清单就一律不动，改由 integrity.ts 做校验与自愈。
+    if (fs.existsSync(path.join(root, 'studio', 'integrity_manifest.json'))) return false
     const src = fs.readFileSync(file, 'utf8')
     const callMark = `skipped.append(info.filename)  # ${UPDATER_PATCH_MARK}`
     const contMark = `continue  # ${UPDATER_PATCH_MARK}`
@@ -427,13 +433,28 @@ export class TelaLauncher {
     const root = this.resolveRoot()
     if (!root) return { ok: false, message: '找不到内置 Tela 运行时（tela\\run_tela.py）' }
     // 每次启动都检查一遍：装完新版后官方 updater.py 会覆盖回有 bug 的版本，这里补回来
+    // （0.5.x 有签名清单时这个补丁会自动跳过，改由下面 healStudioUpdater 处理）
     patchTelaUpdater(root)
     // 同理：引擎更新会把带 UTF-8 清单的 tela.exe 换回来，启动前再抹一次（幂等，已是干净版则秒返回）
     patchTelaCodePage(root)
+    // 签名清单自愈：更新包里的 updater.py 与清单不符会直接 403，生成全被拦。拉起服务前先对齐。
+    let healNote = ''
+    try {
+      const heal = await healStudioUpdater(root, (l) => console.log(l))
+      if (heal.changed || !heal.ok) healNote = heal.message
+    } catch (e) {
+      healNote = `Studio 完整性自检异常：${(e as Error).message}`
+    }
     // 已经在跑（用户自己开的或上一次启动的）就直接复用，避免起第二个端口
     try {
       const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`)
-      if (alive.ok) return { ok: true, message: 'Tela 服务已在线，直接复用', root }
+      if (alive.ok) {
+        return {
+          ok: true,
+          message: healNote ? `Tela 服务已在线，直接复用；${healNote}` : 'Tela 服务已在线，直接复用',
+          root
+        }
+      }
     } catch {
       /* 未在线，继续启动 */
     }
@@ -484,7 +505,8 @@ export class TelaLauncher {
         const res = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`)
         if (res.ok) {
           const json = (await res.json()) as { version?: string }
-          return { ok: true, message: `Tela ${json.version ?? ''} 已启动（端口 ${port}）`, root }
+          const base = `Tela ${json.version ?? ''} 已启动（端口 ${port}）`
+          return { ok: true, message: healNote ? `${base}；${healNote}` : base, root }
         }
       } catch {
         /* 还在启动 */

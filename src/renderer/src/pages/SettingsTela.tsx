@@ -26,6 +26,8 @@ interface PerfDraft {
   ramGb: number
   spill: string
   textQuant: string
+  /** 预览解码通道：auto / taeh3_12 / taeh3_24 / linear / off（tela v0.5.22+） */
+  previewMode: string
   gpuLimit: number
 }
 
@@ -63,6 +65,7 @@ export function TelaTab(): JSX.Element {
       ramGb: Number(c['ram_budget_custom_gb'] ?? 0),
       spill: String(c['spill_dir'] ?? ''),
       textQuant: String(c['text_quant'] ?? 'auto'),
+      previewMode: String(c['preview_mode'] ?? 'auto'),
       gpuLimit: Number(c['gpu_limit'] ?? 0)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -187,7 +190,8 @@ export function TelaTab(): JSX.Element {
         ram_budget_mode: perf.ramMode as 'auto' | 'custom',
         ram_budget_custom_gb: perf.ramGb,
         spill_dir: perf.spill.trim(),
-        text_quant: perf.textQuant as 'auto' | 'w4a8' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8',
+        text_quant: perf.textQuant as 'auto' | 'w4a8' | 'w4a16' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8',
+        preview_mode: perf.previewMode as 'auto' | 'taeh3_12' | 'taeh3_24' | 'linear' | 'off',
         gpu_limit: perf.gpuLimit
       })
       setTelaStatus(s)
@@ -503,18 +507,19 @@ export function TelaTab(): JSX.Element {
             </div>
 
             <div className="mt-3 grid grid-cols-3 gap-3">
-              <Field label="Qwen3-VL 文本编码精度" hint="省显存优先 int4；50 系可用 nvfp4" className="col-span-2">
+              <Field label="Qwen3-VL 文本编码精度" hint="通用选 w4a8；50 系可用 nvfp4 系" className="col-span-2">
                 <select
                   className={SELC}
                   value={perf.textQuant}
                   onChange={(e) => setPerf({ ...perf, textQuant: e.target.value })}
                 >
-                  <option value="auto">auto (自动识别 NVFP4/W4A8/INT8)</option>
-                  <option value="w4a8">w4a8 (14.7G INT4 原生编码器 · 通用)</option>
-                  <option value="int4">int4 (27G INT8 加载压缩 · 省内存)</option>
-                  <option value="nvfp4a8">nvfp4a8 (RTX 50系 极速编码)</option>
-                  <option value="nvfp4">nvfp4 (50系 / 30·40系需 v0.5.11+)</option>
-                  <option value="int8">int8 (全精度 ConvRot)</option>
+                  <option value="auto">auto（自动识别 NVFP4 / W4A8 / INT8）</option>
+                  <option value="w4a8">w4a8（14.7G 预置 INT4 编码器 · 通用首选）</option>
+                  <option value="w4a16">w4a16（27G INT8 现场压成 W4A16 · 不额外下载）</option>
+                  <option value="int4">int4（要求 14.7G 预置编码器，缺失会被预检拦下）</option>
+                  <option value="nvfp4a8">nvfp4a8（RTX 50 系 极速编码）</option>
+                  <option value="nvfp4">nvfp4（50 系 / 30·40 系需引擎 v0.5.11+）</option>
+                  <option value="int8">int8（全精度 ConvRot）</option>
                 </select>
               </Field>
               <div className="flex items-end">
@@ -522,6 +527,25 @@ export function TelaTab(): JSX.Element {
                   保存引擎设置
                 </Button>
               </div>
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <Field
+                label="实时预览解码"
+                hint="装了就 12fps 神经预览；未装自动回落 linear（普通关键帧预览）"
+                className="col-span-2"
+              >
+                <select
+                  className={SELC}
+                  value={perf.previewMode}
+                  onChange={(e) => setPerf({ ...perf, previewMode: e.target.value })}
+                >
+                  <option value="auto">auto（检测到 TAEH3 就用 12fps，未装回落 linear）</option>
+                  <option value="taeh3_12">taeh3_12（12fps 神经预览）</option>
+                  <option value="taeh3_24">taeh3_24（24fps 神经预览 · 更吃显存）</option>
+                  <option value="linear">linear（普通关键帧插值预览）</option>
+                  <option value="off">off（关闭预览，只等成片）</option>
+                </select>
+              </Field>
             </div>
             <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
               显存/内存档位由 Tela 的 doctor 实测值算出；改了显卡或安全线后，正在跑的任务不会中断，下一单才用新预算。
@@ -596,13 +620,13 @@ export function TelaDefaults(): JSX.Element {
         <Tag tone="ok">当前通道：Tela 本地引擎</Tag>
       </div>
       <div className="grid grid-cols-3 gap-3">
-        <Field label="视频子模式">
+        <Field label="视频子模式" hint="配音 / 续写要指定底片，只能按节点选，不做全局默认">
           <select
             className="h-8 w-full rounded-lg border border-white/8 bg-[#16161b] px-2 text-[12px] text-white/85 outline-none"
             value={g.videoSubmode}
             onChange={(e) => set({ videoSubmode: e.target.value as typeof g.videoSubmode })}
           >
-            {VIDEO_SUBMODES.map((s) => (
+            {VIDEO_SUBMODES.filter((s) => s.id !== 'dub' && s.id !== 'extend').map((s) => (
               <option key={s.id} value={s.id}>
                 {s.label}
               </option>

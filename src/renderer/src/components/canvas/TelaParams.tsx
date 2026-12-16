@@ -23,6 +23,42 @@ const LBL = 'block space-y-0.5 text-[10px] text-white/40'
 /** 后端单次生成的安全秒数线（studio 的 MAX_SAFE_SINGLE_PASS_SECONDS），超过会自动分窗 */
 const MAX_SINGLE_PASS_SEC = 22
 
+/**
+ * 我的配方：把节点上一整套显式参数（采样/LoRA/二采/超分/音轨…）存成一份快照，
+ * 新节点选中就整块套上去，不用每建一个节点重调一遍。
+ *
+ * 存渲染层 localStorage，不进 Tela 后端：后端 recipe 只认 CLI 采样参数，
+ * 存不了档位/画幅/超分这些画布自己的语义，套用时也扳不动它们。
+ */
+interface MyRecipe {
+  id: string
+  name: string
+  at: number
+  /** 视频配方只给视频节点、图片配方只给图片节点，避免跨类套用（图片没有采样流派） */
+  video: boolean
+  gen: Partial<NodeGen>
+}
+const MY_RECIPE_KEY = 'h3-canvas.myRecipes'
+
+function loadMyRecipes(): MyRecipe[] {
+  try {
+    const raw = localStorage.getItem(MY_RECIPE_KEY)
+    const arr = raw ? (JSON.parse(raw) as unknown) : []
+    return Array.isArray(arr) ? (arr as MyRecipe[]) : []
+  } catch {
+    return []
+  }
+}
+
+function saveMyRecipes(list: MyRecipe[]): void {
+  try {
+    localStorage.setItem(MY_RECIPE_KEY, JSON.stringify(list))
+  } catch {
+    /* 写不进去就只在本面板内存里生效 */
+  }
+}
+
+
 /** 分区容器：新手 / 专家两档共用，标题行 + 右侧附加动作 */
 function Block({
   title,
@@ -105,6 +141,10 @@ export function TelaParams({
     if (config) void patchConfig({ gen: { ...config.gen, expertMode: true } })
   }
   const [recipes, setRecipes] = useState<TelaRecipe[]>([])
+  /** 我的配方（本地快照）；新建节点选中即一键套用 */
+  const [myRecipes, setMyRecipes] = useState<MyRecipe[]>(() => loadMyRecipes())
+  const [mySaving, setMySaving] = useState(false)
+  const [myName, setMyName] = useState('')
   const scan = useTelaScan()
   const gen = node.tela ?? {}
   const backend = gen.backend ?? config?.gen.backend ?? 'tela'
@@ -146,6 +186,15 @@ export function TelaParams({
     if (!el || el.tagName !== 'INPUT') setSecDraft(String(secNow))
   }, [secNow])
   const current = gen.submode ?? (isVideo ? config?.gen.videoSubmode : config?.gen.imageSubmode) ?? submodes[0].id
+  /**
+   * 引擎侧的硬冲突：dub 直接复用原片画面，跟超分 / 结构控制 / DWD 这类改写模块互斥；
+   * extend 的硬掩码续写跟潜空间二采互斥。都在提交后才发现就是白跑一轮，这里前置标出来。
+   */
+  const dubClash =
+    (gen.upscaler ?? 'off') !== 'off' ||
+    (gen.controlnetMode ?? 'off') !== 'off' ||
+    String(gen.recipeParams?.dwd_adapter ?? '') !== ''
+  const extendClash = !gen.extendSoft && (gen.latentUpscaler ?? '') !== '' && gen.latentUpscaler !== 'off'
 
   const caps = useApp((s) => s.tela?.caps)
   const samplerVal = gen.sampler ?? config?.gen.sampler ?? 'auto'
@@ -236,6 +285,8 @@ export function TelaParams({
     Object.assign(rp, p)
     set({
       recipeId: id,
+      // 选了后端配方就清掉「我的配方」标记，否则下拉会同时挂着两个选中态
+      customRecipeId: undefined,
       // 原样透传：knots / spark_* / step_cache / window_* 等采样细节由 Tela 解释
       recipeParams: rp,
       // 新配方没带的采样项回落到全局默认，不继承上一个配方的值
@@ -250,6 +301,64 @@ export function TelaParams({
     })
   }
 
+  /* ---------- 我的配方：存快照 / 一键套用 ---------- */
+  const myForNode = myRecipes.filter((r) => r.video === isVideo)
+
+  const applyMyRecipe = (id: string): void => {
+    const hit = myForNode.find((r) => r.id === id)
+    if (!hit) {
+      set({ customRecipeId: undefined })
+      return
+    }
+    // 后端采样配方带进来的键先撤掉：它和快照是两套参数，留着会互相覆盖
+    const prevParams = (recipes.find((r) => r.id === gen.recipeId)?.params ?? {}) as Record<string, unknown>
+    const rp = { ...(gen.recipeParams ?? {}) }
+    for (const k of Object.keys(prevParams)) delete rp[k]
+    onPatch({
+      tela: {
+        ...gen,
+        ...hit.gen,
+        recipeId: undefined,
+        customRecipeId: id,
+        // 快照里带了 recipeParams 就用它，否则用刚清干净的那份
+        ...(hit.gen.recipeParams ? {} : { recipeParams: rp })
+      }
+    })
+  }
+
+  const saveMyRecipe = (): void => {
+    const name = myName.trim() || `配方 ${myForNode.length + 1}`
+    const snap: Partial<NodeGen> = { ...gen }
+    // 「选了哪个配方」不是配方参数，存进去下次套用会自指
+    delete snap.recipeId
+    delete snap.customRecipeId
+    // 指向具体素材的字段不存：套到新节点等于拿上一个镜头的遮罩/底片去跑，直接出错片
+    const FILES: Array<keyof NodeGen> = [
+      'maskPath',
+      'softFirstFrame',
+      'controlnetMedia',
+      'controlnetMediaName',
+      'srcVideo',
+      'shotsPlan',
+      'shotOnly'
+    ]
+    for (const k of FILES) delete snap[k]
+    const item: MyRecipe = { id: `m${Date.now().toString(36)}`, name, at: Date.now(), video: isVideo, gen: snap }
+    const next = [...myRecipes, item]
+    setMyRecipes(next)
+    saveMyRecipes(next)
+    set({ customRecipeId: item.id })
+    setMyName('')
+    setMySaving(false)
+  }
+
+  const deleteMyRecipe = (id: string): void => {
+    const next = myRecipes.filter((r) => r.id !== id)
+    setMyRecipes(next)
+    saveMyRecipes(next)
+    if (gen.customRecipeId === id) set({ customRecipeId: undefined })
+  }
+
   if (backend !== 'tela') {
     return (
       <div className="rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-white/45">
@@ -259,6 +368,8 @@ export function TelaParams({
   }
 
   /* ---------- 复用片段 ---------- */
+  /** 配方下拉的当前值：t:<后端配方> / m:<我的配方> / 空 = 自动 */
+  const recipeValue = gen.customRecipeId ? `m:${gen.customRecipeId}` : gen.recipeId ? `t:${gen.recipeId}` : ''
   const loraList = scan?.available_loras ?? []
   const refCount = (node.refs ?? []).length + (isVideo ? (node.video?.refImages ?? []).length : 0)
   const refmodCount = (gen.refmods ?? []).filter((m) => m?.name).length
@@ -429,7 +540,7 @@ export function TelaParams({
               onChange={(e) => {
                 const next = e.target.value
                 // 换底座 = 换路线，旧配方（含它的 LoRA）大概率跨线，留着只会被 Tela 拦下
-                if (gen.recipeId) clearRecipe({ submode: next })
+                if (gen.recipeId || gen.customRecipeId) clearRecipe({ submode: next, customRecipeId: undefined })
                 else set({ submode: next })
               }}
             >
@@ -566,11 +677,214 @@ export function TelaParams({
             这个节点存的是 {mpRaw}，{isVideo ? '视频' : '图片'}没有这一档，实际按 {mpVal} 跑
           </div>
         )}
+
+        {/* 配方常驻：内置采样配方 + 我的配方，选中即整块套参数，不用翻「更多参数」 */}
+        <div className="mt-1.5">
+          {mySaving ? (
+            <div className="flex items-center gap-1.5">
+              <input
+                className={SEL + ' min-w-0 flex-1'}
+                autoFocus
+                value={myName}
+                placeholder={`配方名（如「${isVideo ? '8步快出' : '16MP人像'}」）`}
+                onChange={(e) => setMyName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') saveMyRecipe()
+                  if (e.key === 'Escape') {
+                    setMySaving(false)
+                    setMyName('')
+                  }
+                }}
+              />
+              <button
+                className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[9.5px] text-white/70 hover:bg-white/20 hover:text-white"
+                onClick={saveMyRecipe}
+                title="把当前节点这套参数存成我的配方"
+              >
+                保存
+              </button>
+              <button
+                className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[9.5px] text-white/45 hover:bg-white/15"
+                onClick={() => {
+                  setMySaving(false)
+                  setMyName('')
+                }}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <span className="shrink-0 text-[9.5px] text-white/40">配方</span>
+              <select
+                className={SEL + ' min-w-0 flex-1'}
+                value={recipeValue}
+                title={
+                  gen.customRecipeId
+                    ? `我的配方：${myForNode.find((r) => r.id === gen.customRecipeId)?.name ?? '（已删除）'}`
+                    : gen.recipeId
+                      ? `Tela 采样配方：${recipes.find((r) => r.id === gen.recipeId)?.name ?? gen.recipeId}`
+                      : '自动：由底座 / LoRA 家族决定，不满意可以存一份自己的'
+                }
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (!v) {
+                    clearRecipe({ customRecipeId: undefined })
+                    return
+                  }
+                  if (v.startsWith('m:')) applyMyRecipe(v.slice(2))
+                  else if (v.startsWith('t:')) applyRecipe(v.slice(2))
+                }}
+              >
+                <option value="">自动（不用配方）</option>
+                {isVideo && recipes.length > 0 && (
+                  <optgroup label="Tela 采样配方">
+                    {recipes.map((r) => (
+                      <option key={r.id} value={`t:${r.id}`} title={r.desc}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {myForNode.length > 0 && (
+                  <optgroup label="我的配方">
+                    {myForNode.map((r) => (
+                      <option key={r.id} value={`m:${r.id}`}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <button
+                className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[9.5px] text-white/55 hover:bg-white/15 hover:text-white"
+                onClick={() => {
+                  setMyName('')
+                  setMySaving(true)
+                }}
+                title="把当前节点这套参数（模式/档位/采样/LoRA/二采/超分…）存成我的配方，新节点一键套用"
+              >
+                存为配方
+              </button>
+              {gen.customRecipeId && (
+                <button
+                  className="shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[9.5px] text-rose-300 hover:bg-rose-500/25"
+                  onClick={() => deleteMyRecipe(gen.customRecipeId as string)}
+                  title="删除这条我的配方（不影响节点现有参数）"
+                >
+                  删
+                </button>
+              )}
+            </div>
+          )}
+          {gen.customRecipeId && !myForNode.some((r) => r.id === gen.customRecipeId) && (
+            <div className="mt-0.5 px-0.5 text-[9px] leading-tight text-amber-300/70">
+              这条我的配方已经不存在（被删掉了），节点上的参数仍然有效，重新存一份即可。
+            </div>
+          )}
+        </div>
       </section>
+
+      {/* 配音 / 续写：这两条路线不吃参考图，只吃一片「底片」，所以单独给一块常驻输入 */}
+      {isVideo && (current === 'dub' || current === 'extend') && (
+        <section className="space-y-1.5 rounded-md bg-white/[0.035] px-1.5 py-1.5">
+          <div className="flex items-center gap-1.5">
+            <span className="shrink-0 text-[10.5px] font-medium text-white/60">{current === 'dub' ? '配音底片' : '续写底片'}</span>
+            <span className="min-w-0 flex-1 truncate text-[9px] text-white/25">
+              {hasRefVideo ? '留空 = 用左侧连入的视频' : '左侧未连视频，需指定路径'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              className="h-6 min-w-0 flex-1 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[10.5px] text-white/80 outline-none"
+              value={gen.srcVideo ?? ''}
+              placeholder={hasRefVideo ? '留空 = 连入视频' : '视频绝对路径'}
+              title={gen.srcVideo || undefined}
+              onChange={(e) => set({ srcVideo: e.target.value })}
+            />
+            <button
+              className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[9.5px] text-white/55 hover:bg-white/15 hover:text-white"
+              onClick={() => {
+                void window.api.system
+                  .openFile({ filters: [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi'] }] })
+                  .then((p) => {
+                    if (p?.[0]) set({ srcVideo: p[0] })
+                  })
+              }}
+            >
+              选择
+            </button>
+          </div>
+          {current === 'dub' ? (
+            <>
+              <div className="text-[9px] leading-tight text-white/30">
+                视频流按 `-c:v copy` 原样复制（不重编码、不掉画质），只换一条音轨；音轨从哪来在下面「音轨」里选。
+              </div>
+              {dubClash && (
+                <div className="text-[9px] leading-tight text-rose-300/85">
+                  配音直接复用原片画面，与超分 / 结构控制 / DWD 这类改写模块互斥，提交会被拦下；先在「增强层」里把它们关掉。
+                </div>
+              )}
+            </>
+          ) : (            <>
+              <div className="grid grid-cols-3 gap-1.5">
+                <label className={LBL}>
+                  续写帧数
+                  <input
+                    className="h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] tabular-nums text-white/80 outline-none"
+                    type="number"
+                    min={0}
+                    step={17}
+                    placeholder="0 = 自动"
+                    value={gen.extendFrames ?? 0}
+                    onChange={(e) => set({ extendFrames: Number(e.target.value) })}
+                  />
+                </label>
+                <label className={LBL} title="留空或 -1 = 从末尾接着写">
+                  续写位置（帧）
+                  <input
+                    className="h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] tabular-nums text-white/80 outline-none"
+                    type="number"
+                    step={1}
+                    placeholder="0 = 从末尾"
+                    value={gen.extendAt ?? -1}
+                    onChange={(e) => set({ extendAt: Number(e.target.value) })}
+                  />
+                </label>
+                <label className={LBL} title="不做边界重编码，速度快但接缝可能可见">
+                  拼接
+                  <select
+                    className={SEL}
+                    value={gen.extendSoft ? 'soft' : 'hard'}
+                    onChange={(e) => set({ extendSoft: e.target.value === 'soft' })}
+                  >
+                    <option value="hard">硬拼接（重编码对齐）</option>
+                    <option value="soft">软拼接（快，接缝可见）</option>
+                  </select>
+                </label>
+              </div>
+              <label className="flex items-center gap-1.5 text-[10px] text-white/45">
+                <input
+                  type="checkbox"
+                  className="h-3.5 w-3.5 rounded border border-white/20 bg-white/[0.06] accent-[#7c5cff]"
+                  checked={!!gen.extendNoAudio}
+                  onChange={(e) => set({ extendNoAudio: e.target.checked })}
+                />
+                续写段不带音轨（沿用底片原有音轨）
+              </label>
+              {extendClash && (
+                <div className="text-[9px] leading-tight text-rose-300/85">
+                  硬掩码续写与潜空间二采互斥（引擎底层禁止两段共用同一条 stop-after-step 链）。切「软拼接」，或把二采关掉。
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
 
       {expert ? (
         <>
-          <Fold title="更多参数" hint="音轨 · 批量 · 采样 · 配方 · 增强层 · 模型">
+          <Fold title="更多参数" hint="音轨 · 批量 · 采样 · 增强层 · 模型">
             <Block title="生成补充" hint="音轨 / 批量 / 种子">
             <div className="grid grid-cols-3 gap-1.5">
               {isVideo && (
@@ -617,28 +931,8 @@ export function TelaParams({
             </div>
           </Block>
 
-          {/* ② 采样与调度：决定怎么去噪 */}
-          <Block
-            title="采样与调度"
-            hint="Sigmas 优先于步数"
-            right={
-              isVideo ? (
-                <select
-                  className="h-6 max-w-[150px] rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[10.5px] text-white/70 outline-none"
-                  value={gen.recipeId ?? ''}
-                  title="采样配方（Tela /api/recipes）：选中后覆盖下面的采样项"
-                  onChange={(e) => (e.target.value ? applyRecipe(e.target.value) : clearRecipe())}
-                >
-                  <option value="">配方：自动</option>
-                  {recipes.map((r) => (
-                    <option key={r.id} value={r.id} title={r.desc}>
-                      {r.name}
-                    </option>
-                  ))}
-                </select>
-              ) : undefined
-            }
-          >
+          {/* ② 采样与调度：决定怎么去噪（配方下拉已上移到常驻区） */}
+          <Block title="采样与调度" hint="Sigmas 优先于步数">
             <div className="grid grid-cols-4 gap-1.5">
               <label className={LBL + ' col-span-2'}>
                 采样器
@@ -737,7 +1031,7 @@ export function TelaParams({
         </>
       ) : (
         <>
-          <Fold title="更多参数" hint="素材 · 音轨 · 连跑 · 配方 · LoRA · 放大">
+          <Fold title="更多参数" hint="素材 · 音轨 · 连跑 · LoRA · 放大">
             <Block title="素材" hint={isVideo ? '参考图走连线和 @，不用在这里加' : '参考图走连线和 @'}>
             <div className="flex flex-wrap items-center gap-2 text-[9.5px] text-white/35">
               <span>参考 {refCount} 项</span>
@@ -809,26 +1103,9 @@ export function TelaParams({
             </div>
           </Block>
 
-          {/* 新手 ③ 画质配方 · LoRA · 放大 */}
-          <Block title="画质配方 · 放大" hint={isVideo ? '配方 = 采样流派，选中会覆盖采样项' : '图片走底座内嵌 6 步'}>
+          {/* 新手 ③ LoRA · 放大（配方下拉已上移到常驻区） */}
+          <Block title="LoRA · 放大" hint={isVideo ? '放大器与生成串一趟跑完' : '图片走底座内嵌 6 步'}>
             <div className="grid grid-cols-2 gap-1.5">
-              {isVideo && (
-                <label className={LBL + ' col-span-2'}>
-                  推理流派 / 画质配方
-                  <select
-                    className={SEL}
-                    value={gen.recipeId ?? ''}
-                    onChange={(e) => (e.target.value ? applyRecipe(e.target.value) : clearRecipe())}
-                  >
-                    <option value="">自动推荐（不用配方）</option>
-                    {recipes.map((r) => (
-                      <option key={r.id} value={r.id} title={r.desc}>
-                        {r.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
               {loraSelect}
               {loraStrengthInput}
               {isVideo && latentBlock}

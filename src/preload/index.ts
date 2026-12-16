@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult } from '@shared/ipc'
+import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult, type TelaNotice } from '@shared/ipc'
 import type {
   Asset,
   AppConfig,
@@ -128,6 +128,12 @@ const api = {
       }
       ipcRenderer.on(IPC.telaEvent, handler)
       return () => ipcRenderer.removeListener(IPC.telaEvent, handler)
+    },
+    /** 主进程的 Tela 运维提示（签名清单自愈结果等），由界面弹 toast */
+    onNotice: (cb: (n: TelaNotice) => void): (() => void) => {
+      const handler = (_: unknown, n: TelaNotice): void => cb(n)
+      ipcRenderer.on(IPC.telaNotice, handler)
+      return () => ipcRenderer.removeListener(IPC.telaNotice, handler)
     },
     updateStatus: (): Promise<import('@shared/tela').TelaUpdateStatus> => ipcRenderer.invoke(IPC.telaUpdateStatus),
     updateCheck: (force?: boolean): Promise<Record<string, unknown>> => ipcRenderer.invoke(IPC.telaUpdateCheck, force),

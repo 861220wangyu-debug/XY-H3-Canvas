@@ -25,6 +25,7 @@ import { ComfyService } from './comfy/service'
 import { TelaClient } from './tela/client'
 import { TelaService } from './tela/service'
 import { TelaLauncher, patchTelaUpdater } from './tela/launcher'
+import { healStudioUpdater, verifyOnline } from './tela/integrity'
 import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
 import { cancelFastDownload, getFastState, resolveDownloader, runFastDownload } from './tela/downloader'
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
@@ -69,6 +70,12 @@ function emitComfy(e: ComfyEvent): void {
 
 function emitTela(e: TelaEvent): void {
   win?.webContents.send(IPC.telaEvent, e)
+}
+
+/** 主进程给界面的一句提示（不绑任务/节点）：完整性自愈、405 之类的运维结果都用它 */
+function notifyTela(text: string, level: 'ok' | 'error' = 'ok'): void {
+  if (!text) return
+  win?.webContents.send(IPC.telaNotice, { text, level })
 }
 
 /**
@@ -359,6 +366,9 @@ function registerIpc(): void {
   })
   ipcMain.handle(IPC.telaLaunch, async () => {
     const r = await telaLauncher.start()
+    // 自愈信息同时推一条 toast：设置页会自己 toast 返回的 message，但画布页看不到
+    if (r.message.includes('已自动修复')) notifyTela(r.message, 'ok')
+    else if (r.message.includes('完整性校验未通过')) notifyTela(r.message, 'error')
     return { ...r, lifecycle: telaLauncher.statusText() }
   })
   ipcMain.handle(IPC.telaLifecycle, async () => ({ ...telaLauncher.statusText(), baseUrl: store.all().tela.baseUrl }))
@@ -609,7 +619,34 @@ function registerIpc(): void {
   })
   ipcMain.handle(IPC.telaUpdateCheck, async (_e, force?: boolean) => telaClient.updateCheck(!!force))
   ipcMain.handle(IPC.telaUpdatePrepare, async (_e, mirror?: string) => telaClient.updatePrepare(mirror))
-  ipcMain.handle(IPC.telaUpdateRestart, async () => telaLauncher.applyStudioUpdate())
+  /**
+   * 应用 Studio 更新并重启。
+   * 更新包里自带的 studio/updater.py 与签名清单不符（官方 v0.5.2 的既知问题），
+   * 装完如果不立刻对齐，所有 /api/generate/* 会被 403 拦住，界面只显示「生成失败」。
+   * 这里在返回前补一次自愈，结果直接弹给用户。
+   */
+  const applyUpdateWithHeal = async (): Promise<unknown> => {
+    const r = await telaLauncher.applyStudioUpdate()
+    try {
+      const root = telaLauncher.resolveRoot()
+      const done = r as { ok?: boolean }
+      if (root && done.ok) {
+        const heal = await healStudioUpdater(root, (l) => console.log(l))
+        if (heal.changed) notifyTela(heal.message, 'ok')
+        else if (!heal.ok) notifyTela(heal.message, 'error')
+        if (root) {
+          const v = await verifyOnline(store.all().tela.baseUrl)
+          if (!v.ok && v.tampered.length) {
+            notifyTela(`后端完整性校验仍未通过：${v.tampered.join('、')}（生成会被拦，请重启画布再试）`, 'error')
+          }
+        }
+      }
+    } catch (e) {
+      notifyTela(`更新后完整性自检异常：${(e as Error).message}`, 'error')
+    }
+    return r
+  }
+  ipcMain.handle(IPC.telaUpdateRestart, async () => applyUpdateWithHeal())
   ipcMain.handle(IPC.telaUpdateRollback, async (_e, backupName?: string) => {
     // 不传就从备份列表里取最新的一个：Studio 的 /api/update/rollback 必须带文件名，
     // 界面以前不带，按钮点了只会收到「备份文件名无效」。
@@ -633,7 +670,7 @@ function registerIpc(): void {
     const r = (await telaClient.updateRollback(name)) as Record<string, unknown>
     if (r && r['ok'] === false) throw new Error(String(r['error'] || '准备回滚包失败'))
     // 回滚和更新一样只是「把包暂存好」，必须再走一次应用+重启，否则界面说重启了其实什么都没发生
-    return await telaLauncher.applyStudioUpdate()
+    return await applyUpdateWithHeal()
   })
   ipcMain.handle(IPC.telaUpdateSkip, async (_e, version: string) => telaClient.updateSkip(version))
 
@@ -826,6 +863,15 @@ app.whenReady().then(() => {
     const telaRoot = telaLauncher.resolveRoot()
     // 真改动了才需要让正在运行的 Tela 重新加载（否则内存里还是旧的 bug 版）
     if (telaRoot && patchTelaUpdater(telaRoot)) void telaLauncher.restartAfterPatch()
+    // 签名清单自愈：更新包写坏的 updater.py 会拦住所有生成，这里开机就对齐（不依赖是否自启服务）
+    if (telaRoot) {
+      void healStudioUpdater(telaRoot, (l) => console.log(l))
+        .then((h) => {
+          if (h.changed) notifyTela(h.message, 'ok')
+          else if (!h.ok) notifyTela(h.message, 'error')
+        })
+        .catch(() => undefined)
+    }
   }
   telaService = new TelaService(telaClient, repo, emitTela, () => ({
     autoUploadRefs: store.all().tela.autoUploadRefs,
@@ -840,6 +886,8 @@ app.whenReady().then(() => {
   if (store.all().tela.launchOnStart) {
     void telaLauncher.start().then((r) => {
       if (!r.ok) emitTela({ jobId: '', nodeId: '', type: 'log', message: r.message })
+      else if (r.message.includes('已自动修复')) notifyTela(r.message, 'ok')
+      else if (r.message.includes('完整性校验未通过')) notifyTela(r.message, 'error')
     })
   }
 
