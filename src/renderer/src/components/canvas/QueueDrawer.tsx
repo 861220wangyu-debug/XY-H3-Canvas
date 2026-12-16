@@ -1,13 +1,24 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Icon } from '../Icon'
+import { Thumb } from '../Thumb'
 import { useApp } from '../../lib/store'
 import type { TelaQueueSnapshot } from '@shared/tela'
+import { KIND_META, type CanvasNodeData } from './CanvasNode'
 
 /**
  * Tela 队列抽屉：看正在跑的任务、排队中的任务，支持暂停 / 上移下移 / 清空。
  * 这些都由 Tela 的 /api/queue 系列接口提供，画布只做展示和转发。
  */
-export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => void }): JSX.Element | null {
+export function QueueDrawer({
+  open,
+  onClose,
+  nodes = []
+}: {
+  open: boolean
+  onClose: () => void
+  /** 画布节点，用于分镜拼接里显示节点名与顺序 */
+  nodes?: CanvasNodeData[]
+}): JSX.Element | null {
   const [snap, setSnap] = useState<TelaQueueSnapshot | null>(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -21,6 +32,13 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
   const clips = jobs
     .filter((j) => j.status === 'succeeded' && /tela-(video|swap)/.test(j.kind) && (j.resultPaths?.length ?? 0) > 0)
     .slice(0, 14)
+  const nodeById = new Map(nodes.map((n) => [n.id, n]))
+  /** 拼接列表里显示节点名（视频节点 37），比提示词更容易对上顺序 */
+  const clipName = (nodeId?: string): string => {
+    const n = nodeId ? nodeById.get(nodeId) : undefined
+    if (!n) return '未知节点'
+    return `${KIND_META[n.kind]?.label ?? n.kind} ${n.seq}`
+  }
 
   const refresh = useCallback(async (): Promise<void> => {
     try {
@@ -162,11 +180,12 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
           <span className="text-[10px] text-white/25">勾选已完成的片段合并成一条</span>
         </button>
         {concatOpen && (
-          <div className="max-h-48 space-y-0.5 overflow-y-auto px-2 pb-1">
+          <div className="max-h-56 space-y-0.5 overflow-y-auto px-2 pb-1">
             {clips.length === 0 && <div className="px-1 py-1 text-[10.5px] text-white/30">还没有已完成的视频片段</div>}
             {clips.map((j) => {
               const p = j.resultPaths?.[0] ?? ''
               const on = sel.includes(p)
+              const order = sel.indexOf(p) + 1
               return (
                 <button
                   key={j.id}
@@ -174,10 +193,18 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
                     on ? 'bg-[#7c5cff]/20 text-white' : 'text-white/55 hover:bg-white/6'
                   }`}
                   onClick={() => setSel((s) => (s.includes(p) ? s.filter((x) => x !== p) : [...s, p]))}
-                  title={j.prompt}
+                  title={`${clipName(j.nodeId)} · ${j.prompt}`}
                 >
-                  <span className={`h-3 w-3 shrink-0 rounded border ${on ? 'border-[#7c5cff] bg-[#7c5cff]' : 'border-white/20'}`} />
-                  <span className="min-w-0 flex-1 truncate">{j.prompt || j.id}</span>
+                  {/* 拼接顺序：勾选后显示 1、2、3… */}
+                  <span
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-[9px] tabular-nums ${
+                      on ? 'bg-[#7c5cff] text-white' : 'border border-white/20 text-transparent'
+                    }`}
+                  >
+                    {on ? order : ''}
+                  </span>
+                  <Thumb path={p} size={96} className="h-8 w-14 shrink-0 rounded bg-black/40 object-cover" />
+                  <span className="min-w-0 flex-1 truncate">{clipName(j.nodeId)}</span>
                   <span className="shrink-0 text-[9px] text-white/25">{j.kind === 'tela-swap' ? '换脸' : '视频'}</span>
                 </button>
               )
@@ -195,7 +222,7 @@ export function QueueDrawer({ open, onClose }: { open: boolean; onClose: () => v
               </button>
             </div>
             <div className="px-0.5 text-[9.5px] leading-relaxed text-white/25">
-              无损流拷贝优先，源片段参数不一致时自动重编码；结果进素材库。
+              按序号顺序拼接（取消再勾选可调整先后）；缩略图取自片段首帧。无损流拷贝优先，参数不一致时自动重编码。
             </div>
           </div>
         )}

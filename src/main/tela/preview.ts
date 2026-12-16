@@ -21,7 +21,7 @@ export interface HudImage {
   png: Buffer
 }
 
-export function hudToPng(lines: string[]): HudImage | null {
+export function hudToPng(lines: string[], ratio?: number): HudImage | null {
   const rows: Cell[][] = []
   for (const line of lines) {
     CELL_RE.lastIndex = 0
@@ -38,11 +38,52 @@ export function hudToPng(lines: string[]): HudImage | null {
   }
   if (rows.length === 0) return null
 
-  const width = Math.max(...rows.map((r) => r.length))
-  const height = rows.length * 2
+  // tela 的 HUD 画面左右各有 1 列固定色边框（终端留白），拉伸到节点框后会变成一条亮竖线。
+  // 整列同色、且与相邻列不同色时判为边框，裁掉。
+  const cellKey = (c: Cell | undefined): string => (c ? `${c.top.join(',')}|${c.bottom.join(',')}` : '')
+  let body = rows
+  // 最多裁 3 列，防呆：真实画面边缘若恰好是纯色也不会一路裁空
+  for (let i = 0; i < 3 && body[0].length > 2; i += 1) {
+    const first = cellKey(body[0][0])
+    if (!first || first === cellKey(body[0][1]) || !body.every((r) => cellKey(r[0]) === first)) break
+    body = body.map((r) => r.slice(1))
+  }
+  for (let i = 0; i < 3 && body[0].length > 2; i += 1) {
+    const last = cellKey(body[0][body[0].length - 1])
+    if (!last || last === cellKey(body[0][body[0].length - 2]) || !body.every((r) => cellKey(r[r.length - 1]) === last))
+      break
+    body = body.map((r) => r.slice(0, -1))
+  }
+
+  // tela 每帧的字符画行列数会随终端探测和状态文字变化（同一任务里 45 行、30 行都会出现），
+  // 帧比例一变，铺满节点时画面就一会拉长一会压扁。按目标画幅比例居中裁切，锁定取景比例。
+  const colsOf = (b: Cell[][]): number => Math.min(...b.map((r) => r.length))
+  let body2 = body
+  if (ratio && ratio > 0 && body2.length > 2) {
+    const cols = colsOf(body2)
+    const rowsN = body2.length
+    const cur = cols / (rowsN * 2)
+    if (cur > ratio * 1.02) {
+      // 比目标更宽：左右居中裁
+      const target = Math.max(2, Math.round(rowsN * 2 * ratio))
+      const cut = Math.max(0, Math.floor((cols - target) / 2))
+      body2 = body2.map((r) => r.slice(cut, cut + target))
+    } else if (cur < ratio * 0.98) {
+      // 比目标更窄（太高）：上下居中裁
+      const targetRows = Math.max(2, Math.round(cols / ratio / 2))
+      const cut = Math.max(0, Math.floor((rowsN - targetRows) / 2))
+      body2 = body2.slice(cut, cut + targetRows)
+    }
+  }
+
+  // 各行 cell 数偶尔不齐（tela 末端行会少几格）：按最短行取宽，
+  // 比补齐更干净——补齐会把右边缘涂成一条纯色带，看起来像切割
+  const width = colsOf(body2)
+  const height = body2.length * 2
   const rgba = Buffer.alloc(width * height * 4)
-  rows.forEach((cells, ry) => {
+  body2.forEach((cells, ry) => {
     cells.forEach((cell, cx) => {
+      if (cx >= width) return
       const topIdx = (ry * 2 * width + cx) * 4
       rgba[topIdx] = cell.top[0]
       rgba[topIdx + 1] = cell.top[1]
@@ -55,7 +96,41 @@ export function hudToPng(lines: string[]): HudImage | null {
       rgba[botIdx + 3] = 255
     })
   })
-  return { width, height, png: encodePng(width, height, rgba) }
+  // 原始字符画每格只有上下 2 像素，直接拉伸会有硬块/切割感；先做一次 2× 双线性，
+  // 让浏览器放大时过渡更连续（分辨率不变差，只是把插值放在这里做）
+  const up = upscale2x(width, height, rgba)
+  return { width: width * 2, height: height * 2, png: encodePng(width * 2, height * 2, up) }
+}
+
+/** 2× 双线性放大（RGBA8） */
+function upscale2x(width: number, height: number, rgba: Buffer): Buffer {
+  const w2 = width * 2
+  const h2 = height * 2
+  const out = Buffer.alloc(w2 * h2 * 4)
+  for (let y = 0; y < h2; y += 1) {
+    const sy = Math.max(0, (y + 0.5) / 2 - 0.5)
+    const y0 = Math.floor(sy)
+    const y1 = Math.min(height - 1, y0 + 1)
+    const fy = sy - y0
+    for (let x = 0; x < w2; x += 1) {
+      const sx = Math.max(0, (x + 0.5) / 2 - 0.5)
+      const x0 = Math.floor(sx)
+      const x1 = Math.min(width - 1, x0 + 1)
+      const fx = sx - x0
+      const i00 = (y0 * width + x0) * 4
+      const i10 = (y0 * width + x1) * 4
+      const i01 = (y1 * width + x0) * 4
+      const i11 = (y1 * width + x1) * 4
+      const o = (y * w2 + x) * 4
+      for (let c = 0; c < 3; c += 1) {
+        const a = rgba[i00 + c] * (1 - fx) + rgba[i10 + c] * fx
+        const b = rgba[i01 + c] * (1 - fx) + rgba[i11 + c] * fx
+        out[o + c] = Math.round(a * (1 - fy) + b * fy)
+      }
+      out[o + 3] = 255
+    }
+  }
+  return out
 }
 
 /**
@@ -154,7 +229,7 @@ export function encodePng(width: number, height: number, rgba: Buffer): Buffer {
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', ihdr),
-    chunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
+    chunk('IDAT', zlib.deflateSync(raw, { level: 5 })),
     chunk('IEND', Buffer.alloc(0))
   ])
 }

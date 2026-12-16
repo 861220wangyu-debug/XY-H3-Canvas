@@ -28,6 +28,8 @@ export interface CanvasNodeData {
   seq: number
   status?: 'idle' | 'running' | 'done' | 'error'
   progress?: number
+  /** 后端进度原文（step 3/4 · 34s），进度百分比不动时靠它证明任务还在跑 */
+  progressText?: string
   assetPath?: string
   /** 节点内容的显示名（上传文件名），无则显示「图片节点 N」 */
   assetName?: string
@@ -119,7 +121,14 @@ function NodeCardBase({
       <div className="group/title mb-1.5 flex h-[24px] cursor-move items-center gap-1.5 px-1" onPointerDown={onPointerDown}>
         <Icon name={meta.icon} size={12} className="text-white/45" />
         <span className="text-[12px] text-white/40">{meta.label} {node.seq}</span>
-        {isBusy && <span className="ml-auto text-[11px] text-[#13d5ff]">{Math.round((node.progress ?? 0) * 100)}%</span>}
+        {isBusy && (
+          <span
+            className="ml-auto min-w-0 max-w-[62%] truncate text-right text-[11px] tabular-nums text-[#13d5ff]"
+            title={node.progressText}
+          >
+            {node.progressText || `${Math.round((node.progress ?? 0) * 100)}%`}
+          </span>
+        )}
         {node.status === 'error' && (
           <button
             data-nodrag
@@ -159,7 +168,7 @@ function NodeCardBase({
             <div className="relative h-full w-full bg-[#0f0f0f]">
               <img
                 src={preview}
-                className="pointer-events-none h-full w-full object-contain"
+                className="pointer-events-none h-full w-full object-fill"
                 style={{ imageRendering: 'auto' }}
                 draggable={false}
               />

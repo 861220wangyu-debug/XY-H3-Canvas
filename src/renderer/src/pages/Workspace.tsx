@@ -506,9 +506,15 @@ export default function Workspace({
       } else if (e.type === 'queued' || e.type === 'progress') {
         const p = e.progress ?? 0.2
         const cur = stateRef.current.nodes.find((x) => x.id === nodeId)
-        // 进度没实际变化就不 setNodes：一次 setNodes 会重渲染整张画布
-        if (!cur || cur.status !== 'running' || Math.abs((cur.progress ?? 0) - p) >= 0.01) {
-          patchNode(nodeId, { status: 'running', progress: p })
+        // 进度没实际变化就不 setNodes：一次 setNodes 会重渲染整张画布；
+        // 但进度文本变了要跟着更新（step 3/4 · 34s 在动，才不像卡死）
+        if (
+          !cur ||
+          cur.status !== 'running' ||
+          Math.abs((cur.progress ?? 0) - p) >= 0.01 ||
+          cur.progressText !== e.message
+        ) {
+          patchNode(nodeId, { status: 'running', progress: p, progressText: e.message })
         }
       } else if (e.type === 'succeeded') {
         const path = e.assetPaths?.[0]
@@ -1126,7 +1132,9 @@ export default function Workspace({
   /* ---------- 从系统直接拖入图片 / 视频 ---------- */
   const [dropHot, setDropHot] = useState(false)
   const onCanvasDragOver = (e: React.DragEvent): void => {
-    if (!e.dataTransfer?.types?.includes('Files')) return
+    const types = e.dataTransfer?.types ?? []
+    // Files = 系统文件；application/x-h3-asset = 素材广场里拖出来的素材
+    if (!types.includes('Files') && !types.includes('application/x-h3-asset')) return
     // 不 preventDefault 的话浏览器会拒收，画布拿不到 drop
     e.preventDefault()
     e.dataTransfer.dropEffect = 'copy'
@@ -1139,10 +1147,51 @@ export default function Workspace({
   const onCanvasDrop = (e: React.DragEvent): void => {
     e.preventDefault()
     setDropHot(false)
-    const files = Array.from(e.dataTransfer?.files ?? [])
-    if (!files.length) return
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
+    const dropAt = (dx = 0, dy = 0): { x: number; y: number } => ({
+      x: (e.clientX - rect.left - view.x) / view.k + dx,
+      y: (e.clientY - rect.top - view.y) / view.k + dy
+    })
+
+    // 素材广场拖入：按素材类型落成对应节点（图片/视频/音频/文本/其他）
+    const assetId = e.dataTransfer?.getData('application/x-h3-asset') ?? ''
+    if (assetId) {
+      const a = assets.find((x) => x.id === assetId)
+      if (!a) {
+        toast('素材库里找不到这条素材了', 'warn')
+        return
+      }
+      const kind: NodeKind =
+        a.kind === 'video'
+          ? 'video'
+          : a.kind === 'audio'
+            ? 'audio'
+            : a.kind === 'text'
+              ? 'text'
+              : a.kind === 'image'
+                ? 'image'
+                : 'asset'
+      const n = spawn(kind, dropAt())
+      patchNode(n.id, { assetPath: a.filePath, assetName: a.fileName })
+      const applySize = (w: number, h: number): void => {
+        const fit = fitNodeSize(w, h)
+        patchNode(n.id, {
+          assetWidth: w,
+          assetHeight: h,
+          w: fit.w,
+          h: fit.h,
+          tela: { ...(n.tela ?? {}), aspect: aspectOf(w, h) }
+        })
+      }
+      if (a.width && a.height) applySize(a.width, a.height)
+      else void probeMediaSize(a.filePath).then((size) => (size ? applySize(size.w, size.h) : undefined))
+      toast(`已从素材广场拖入「${a.fileName}」`, 'ok')
+      return
+    }
+
+    const files = Array.from(e.dataTransfer?.files ?? [])
+    if (!files.length) return
     let placed = 0
     for (const f of files) {
       const path = window.api.system.pathForFile(f)
@@ -1150,10 +1199,7 @@ export default function Workspace({
       const isVideo = VIDEO_EXT.test(path)
       const isImage = IMAGE_EXT.test(path)
       if (!isVideo && !isImage) continue
-      const n = spawn(isVideo ? 'video' : 'image', {
-        x: (e.clientX - rect.left - view.x) / view.k + placed * 34,
-        y: (e.clientY - rect.top - view.y) / view.k + placed * 34
-      })
+      const n = spawn(isVideo ? 'video' : 'image', dropAt(placed * 34, placed * 34))
       patchNode(n.id, { assetPath: path, assetName: path.split(/[\\/]/).pop() ?? '素材' })
       void probeMediaSize(path).then((size) => {
         if (!size) return
@@ -2345,7 +2391,7 @@ export default function Workspace({
           {dropHot && (
             <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-[#4df2c8]/55 bg-[#4df2c8]/[0.05]">
               <span className="rounded-md bg-black/60 px-3 py-1.5 text-[12px] text-[#8ef7dd]">
-                松手就放进画布：图片 → 图片节点，视频 → 视频节点
+                松手就放进画布：图片 → 图片节点，视频 → 视频节点，素材按类型归类
               </span>
             </div>
           )}
@@ -2632,7 +2678,7 @@ export default function Workspace({
         </div>
 
         {/* Tela 队列抽屉 */}
-        <QueueDrawer open={queueOpen} onClose={() => setQueueOpen(false)} />
+        <QueueDrawer open={queueOpen} onClose={() => setQueueOpen(false)} nodes={nodes} />
 
         {/* 右下角呼吸智能球：对话式操控画布 */}
         <CanvasAgent

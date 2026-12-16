@@ -157,9 +157,16 @@ export function EffectsPanel({
               {assetList.slice(0, shown).map((a) => (
                 <button
                   key={a.id}
+                  draggable
+                  onDragStart={(e) => {
+                    // 拖到画布即落成对应类型的节点（image→图片节点 / video→视频节点 / audio→音频节点）
+                    e.dataTransfer.setData('application/x-h3-asset', a.id)
+                    e.dataTransfer.setData('text/plain', a.fileName)
+                    e.dataTransfer.effectAllowed = 'copy'
+                  }}
                   onClick={() => onPickAsset(a)}
-                  title={a.fileName}
-                  className="group relative aspect-[4/5] w-full overflow-hidden rounded-lg bg-white/[0.05] ring-1 ring-white/[0.08] transition-colors hover:ring-white/30"
+                  title={`${a.fileName}（可直接拖到画布）`}
+                  className="group relative aspect-[4/5] w-full cursor-grab overflow-hidden rounded-lg bg-white/[0.05] ring-1 ring-white/[0.08] transition-colors hover:ring-white/30 active:cursor-grabbing"
                 >
                   <Thumb
                     path={a.filePath}

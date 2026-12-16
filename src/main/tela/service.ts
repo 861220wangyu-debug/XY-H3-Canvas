@@ -25,6 +25,8 @@ export class TelaService {
   private lastPreviewAt = 0
   private kittyBuf = ''
   private logSubs = 0
+  /** 任务未指定画幅时，用首帧比例锁定预览取景 */
+  private ratioLock: number | undefined
 
   constructor(
     private client: TelaClient,
@@ -61,8 +63,11 @@ export class TelaService {
       if (!Array.isArray(lines) || lines.length === 0) return
       if (now - this.lastPreviewAt < 120) return
       this.lastPreviewAt = now
-      const img = hudToPng(lines as string[])
+      const ratio = this.previewRatio()
+      const img = hudToPng(lines as string[], ratio)
       if (!img) return
+      // 任务没给明确画幅（auto）时，用首帧比例锁定，后续帧都按同一取景比裁，避免逐帧变形
+      if (!ratio && !this.ratioLock) this.ratioLock = img.width / img.height
       this.emitPreview(img)
     })
   }
@@ -98,6 +103,22 @@ export class TelaService {
   private activeNodeId(): string {
     const jobs = this.repo.listJobs().filter((j) => j.status === 'running' || j.status === 'queued')
     return jobs[0]?.nodeId ?? ''
+  }
+
+  /**
+   * 预览取景比例：优先用当前任务的画幅（16:9 / 9:16…），任务没指定就用首帧锁定的比例。
+   * 不锁比例的话，tela 每帧行列数一变，铺满节点后画面就会忽长忽扁。
+   */
+  private previewRatio(): number | undefined {
+    const job = this.repo.listJobs().find((j) => j.status === 'running' || j.status === 'queued')
+    const aspect = String((job?.params as Record<string, unknown> | undefined)?.aspect ?? '')
+    const m = /(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)/.exec(aspect)
+    if (m) {
+      const w = Number(m[1])
+      const h = Number(m[2])
+      if (w > 0 && h > 0) return w / h
+    }
+    return this.ratioLock
   }
 
   async status(): Promise<BackendStatus> {
@@ -137,6 +158,8 @@ export class TelaService {
   }
 
   async submit(args: TelaGenerateArgs): Promise<Job> {
+    // 新任务重置取景比例锁：上一次 16:9 任务的比例不能带到这次竖图任务上
+    this.ratioLock = undefined
     const raw = (args.params ?? {}) as NodeGen
     const gen: NodeGen = {
       ...defaultGen,
@@ -184,6 +207,8 @@ export class TelaService {
           throw new Error('超分节点需要上游连入一张图片或一段视频')
         this.ensureStream()
 
+        // 预览参数完全交给 Studio（设置里保存的 preview_mode 决定 --preview 的值），
+        // 画布不再往 extra_args 里塞 --preview-scale：放大一档就把 SSE 帧量抬到 200KB+，帧率直接崩
         const res =
           args.kind === 'video'
             ? await this.client.generateVideo(buildVideoRequest(gen, args.prompt, refs))
@@ -288,6 +313,8 @@ export class TelaService {
     const started = Date.now()
     // 上一次已经通知给界面的进度：进度文本没变就不重复发（每次 progress 都会让整画布重渲染）
     let lastVal = -1
+    let lastText = ''
+    let lastTextAt = 0
     const tick = async (): Promise<void> => {
       try {
         if (Date.now() - started > (this.runtime().timeoutMs || 1000 * 60 * 90)) {
@@ -298,6 +325,8 @@ export class TelaService {
         const q = await this.client.queue()
         if (q.active?.id === remoteId) {
           const text = q.active.progress_text ?? ''
+          // 去掉终端块字符与多余空白，只留 "step 3/4 · 34s / ~150s" 这种能看懂的摘要
+          const pretty = text.replace(/[█▓▒░▀▄·]+/g, ' ').replace(/\s+/g, ' ').trim()
           const pct = /(\d{1,3})\s*%/.exec(text)
           const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(text)
           const value = pct
@@ -305,11 +334,18 @@ export class TelaService {
             : step
               ? Math.min(0.96, 0.08 + (Number(step[1]) / Math.max(1, Number(step[2]))) * 0.88)
               : 0.35
-          // 进度没有实际前进就不写库、不通知，避免无意义的整画布重渲染与写盘
-          if (lastVal < 0 || Math.abs(value - lastVal) >= 0.002) {
+          // 进度没有实际前进就不写库、不通知，避免无意义的整画布重渲染与写盘；
+          // 但百分比长时间不动时每 3 秒补发一次文本，否则界面上看起来像卡死
+          const advanced = lastVal < 0 || Math.abs(value - lastVal) >= 0.002
+          const alive = pretty && pretty !== lastText && Date.now() - lastTextAt >= 3000
+          if (advanced || alive) {
             lastVal = value
-            this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 }, log: text ? [text] : job.log })
-            this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message: text || '生成中' })
+            if (alive) {
+              lastText = pretty
+              lastTextAt = Date.now()
+            }
+            this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 }, log: pretty ? [pretty] : job.log })
+            this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message: pretty || '生成中' })
           }
         } else if (q.pending.some((t) => t.id === remoteId)) {
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: 0.06, message: '排队中' })
