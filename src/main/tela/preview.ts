@@ -58,8 +58,60 @@ export function hudToPng(lines: string[]): HudImage | null {
   return { width, height, png: encodePng(width, height, rgba) }
 }
 
-const CRC_TABLE = (() => {
-  const table = new Int32Array(256)
+/**
+ * kitty 图形协议帧 → PNG。
+ * Studio 默认把 TELA_PREVIEW_PROTO 硬编码成 ansi（终端半块字符画，实测只有 41×24），
+ * 画布只能在这点格子上还原预览。改成 kitty 后 tela 输出 \x1b_G<k=v,...>;<base64>\x1b\\，
+ * 里面就是 taeh3 解码出来的真帧（整幅 f=100 PNG，或 f=24/32 原始位图），
+ * 解析出来直接就是成片级的清晰度。
+ * 大图会按 m=1 续传，调用方把多段文本拼起来再解析即可。
+ */
+const KITTY_RE = /\x1b_G([^;]*);([A-Za-z0-9+/=]*)\x1b\\/g
+
+export function kittyToPng(text: string): HudImage | null {
+  if (!text.includes('\x1b_G')) return null
+  KITTY_RE.lastIndex = 0
+  let best: HudImage | null = null
+  let pending = ''
+  let m: RegExpExecArray | null
+  while ((m = KITTY_RE.exec(text))) {
+    const params = m[1]
+    const payload = pending + m[2]
+    const more = /m=(\d+)/.exec(params)?.[1]
+    if (more === '1') {
+      // 分块续传：攒着，等最后一块
+      pending = payload
+      continue
+    }
+    pending = ''
+    const buf = Buffer.from(payload, 'base64')
+    if (buf.length < 4) continue
+    // f=100 就是 PNG：直接读 IHDR 里的宽高
+    if (buf[0] === 0x89 && buf.toString('latin1', 1, 4) === 'PNG') {
+      if (buf.length < 24) continue
+      const w = buf.readUInt32BE(16)
+      const h = buf.readUInt32BE(20)
+      if (w > 0 && h > 0 && (!best || w * h > best.width * best.height)) best = { width: w, height: h, png: buf }
+      continue
+    }
+    // f=24/32：原始 RGB(A) 位图，尺寸写在 s=/v=
+    const s = Number(/s=(\d+)/.exec(params)?.[1] ?? 0)
+    const v = Number(/v=(\d+)/.exec(params)?.[1] ?? 0)
+    const ch = /f=(\d+)/.exec(params)?.[1] === '32' ? 4 : 3
+    if (!s || !v || buf.length < s * v * ch) continue
+    const rgba = Buffer.alloc(s * v * 4)
+    for (let i = 0, j = 0; i < s * v; i++, j += ch) {
+      rgba[i * 4] = buf[j]
+      rgba[i * 4 + 1] = buf[j + 1]
+      rgba[i * 4 + 2] = buf[j + 2]
+      rgba[i * 4 + 3] = 255
+    }
+    if (!best || s * v > best.width * best.height) best = { width: s, height: v, png: encodePng(s, v, rgba) }
+  }
+  return best
+}
+
+const CRC_TABLE = (() => {  const table = new Int32Array(256)
   for (let n = 0; n < 256; n++) {
     let c = n
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1

@@ -4,7 +4,7 @@ import type { Asset, BackendStatus, Job, NodeGen } from '@shared/types'
 import { defaultGen } from '../store'
 import type { TelaClient } from './client'
 import { buildImageRequest, buildSwapRequest, buildUpscaleRequest, buildVideoRequest, type RefBundle } from './mapping'
-import { hudToPng } from './preview'
+import { hudToPng, kittyToPng, type HudImage } from './preview'
 import type { Repo } from '../repo'
 
 const uid = (prefix: string): string => `${prefix}_${Math.random().toString(36).slice(2, 10)}`
@@ -23,6 +23,7 @@ export class TelaService {
   private timers = new Map<string, NodeJS.Timeout>()
   private streamOff: (() => void) | null = null
   private lastPreviewAt = 0
+  private kittyBuf = ''
   private logSubs = 0
 
   constructor(
@@ -32,31 +33,50 @@ export class TelaService {
     private runtime: () => TelaRuntimeConfig
   ) {}
 
-  /** 订阅 Tela 实时流：HUD 帧 → 预览 PNG；line → 日志行 */
+  /** 订阅 Tela 实时流：预览帧（kitty 真帧优先，退回 HUD 字符画）→ PNG；line → 日志行 */
   private ensureStream(): void {
     if (this.streamOff) return
     this.streamOff = this.client.streamLogs((ev) => {
+      let frame: HudImage | null = null
       const line = ev['line']
-      if (typeof line === 'string' && line.trim()) {
+      if (typeof line === 'string' && line.includes('\x1b_G')) {
+        // kitty 图形协议：taeh3 解码出来的真帧，大图会分块续传，攒齐再解析。
+        // 这类行绝不能进日志面板，几百 KB 的 base64 会把 UI 撑死。
+        this.kittyBuf = (this.kittyBuf + line).slice(-16 * 1024 * 1024)
+        frame = kittyToPng(this.kittyBuf)
+        if (frame) this.kittyBuf = ''
+      } else if (typeof line === 'string' && line.trim() && !this.kittyBuf) {
         this.emit({ jobId: '', nodeId: '', type: 'logline', line })
+      }
+
+      // 后端 --preview on:fps=12，这里按 ~8fps 出帧：既跟得上 TAEH3 刷新，也不给主进程堆无用的重绘
+      const now = Date.now()
+      if (frame) {
+        if (now - this.lastPreviewAt < 120) return
+        this.lastPreviewAt = now
+        this.emitPreview(frame)
+        return
       }
       const lines = ev['hud_lines']
       if (!Array.isArray(lines) || lines.length === 0) return
-      const now = Date.now()
-      // 后端 --preview on:fps=12，这里按 ~8fps 出帧：既跟得上 TAEH3 刷新，也不给主进程堆无用的重绘
       if (now - this.lastPreviewAt < 120) return
       this.lastPreviewAt = now
       const img = hudToPng(lines as string[])
       if (!img) return
-      const nodeId = this.activeNodeId()
-      if (!nodeId) return
-      this.emit({
-        jobId: '',
-        nodeId,
-        type: 'preview',
-        preview: `data:image/png;base64,${img.png.toString('base64')}`,
-        previewSize: { w: img.width, h: img.height }
-      })
+      this.emitPreview(img)
+    })
+  }
+
+  /** 把一帧图挂到当前在跑的节点上 */
+  private emitPreview(img: HudImage): void {
+    const nodeId = this.activeNodeId()
+    if (!nodeId) return
+    this.emit({
+      jobId: '',
+      nodeId,
+      type: 'preview',
+      preview: `data:image/png;base64,${img.png.toString('base64')}`,
+      previewSize: { w: img.width, h: img.height }
     })
   }
 
