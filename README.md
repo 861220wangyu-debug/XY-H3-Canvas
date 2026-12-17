@@ -127,3 +127,15 @@
 
 再次感谢 **[@sfumato-ai](https://github.com/sfumato-ai)** 与 **[@panxxpan](https://github.com/panxxpan)** 把引擎和服务层开源出来。
 
+---
+
+<h2 align="center">支持作者</h2>
+
+<p align="center">
+  <img src="docs/sponsor/wechat.png" width="300" alt="微信收款码" />
+  <img src="docs/sponsor/alipay.jpg" width="300" alt="支付宝收款码" />
+</p>
+
+<p align="center"><b>如果你觉得这个项目不错 可以请作者瑞一下</b></p>
+
+
