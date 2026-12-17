@@ -17,6 +17,8 @@ export const IPC = {
   llmComplete: 'llm:complete',
   llmModels: 'llm:models',
   llmTest: 'llm:test',
+  /** 内置 Agent skill（剧本解析 / H3 全流程）文本，随包分发 */
+  agentSkill: 'agent:skill',
 
   // ComfyUI
   comfyStatus: 'comfy:status',
@@ -89,6 +91,7 @@ export const IPC = {
   projectSaveTimeline: 'project:saveTimeline',
   projectLoadCanvas: 'project:loadCanvas',
   projectLoadTimeline: 'project:loadTimeline',
+  projectAgentAttach: 'project:agentAttach',
   assetList: 'asset:list',
   assetImport: 'asset:import',
   assetDelete: 'asset:delete',

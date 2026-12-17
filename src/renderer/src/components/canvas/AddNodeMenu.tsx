@@ -7,6 +7,7 @@ export type AddableKind =
   | 'script'
   | 'image'
   | 'video'
+  | 'compare'
   | 'editor'
   | 'audio'
   | 'config'
@@ -17,6 +18,7 @@ const ITEMS: Array<{ kind: AddableKind; icon: string; label: string; badge?: str
   { kind: 'script', icon: 'film', label: '脚本', sub: true },
   { kind: 'image', icon: 'image', label: '图片' },
   { kind: 'video', icon: 'video', label: '视频', badge: 'New 本地 H3', badgeTone: 'h3' },
+  { kind: 'compare', icon: 'layers', label: '对比（A/B）', badge: 'NEW', badgeTone: 'new' },
   { kind: 'upscale', icon: 'maximize', label: '超分', badge: 'NEW', badgeTone: 'new' },
   // 剪辑器未完善，入口随 EDITOR_ENABLED 隐藏
   ...(EDITOR_ENABLED ? [{ kind: 'editor' as AddableKind, icon: 'scissors', label: '剪辑器' }] : []),

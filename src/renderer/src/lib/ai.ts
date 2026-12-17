@@ -109,14 +109,16 @@ export async function optimizeNodePrompt(opts: {
 
 /** 画布上下文摘要：给 Agent 读的节点表（不含完整提示词，避免一屏几千 token） */
 export function canvasSummary(nodes: CanvasNodeData[], selectedId?: string): string {
-  const lines = nodes.slice(0, 60).map((n) => {
+  const lines = nodes.slice(0, 80).map((n) => {
     const prompt = (n.kind === 'video' ? n.video?.prompt : n.image?.prompt) ?? n.text ?? ''
     const tela = n.tela ?? {}
     const bits = [
       `id=${n.id}`,
+      n.alias ? `名=${n.alias}` : '',
       `类型=${n.kind}`,
       `序号=${n.seq}`,
       n.assetPath ? `有内容` : '空',
+      n.groupName ? `组=${n.groupName}` : '',
       n.kind === 'image' || n.kind === 'video'
         ? `子模式=${tela.submode ?? 'standard'} 画幅=${tela.aspect ?? '16:9'} 时长=${tela.seconds ?? 5}s`
         : '',
@@ -127,6 +129,6 @@ export function canvasSummary(nodes: CanvasNodeData[], selectedId?: string): str
   const sel = nodes.find((n) => n.id === selectedId)
   return (
     `当前画布共 ${nodes.length} 个节点：\n${lines.join('\n')}` +
-    (sel ? `\n\n当前选中：${sel.id}（${sel.kind} 节点 ${sel.seq}）` : '\n\n当前没有选中节点')
+    (sel ? `\n\n当前选中：${sel.id}${sel.alias ? `「${sel.alias}」` : ''}（${sel.kind} 节点 ${sel.seq}）` : '\n\n当前没有选中节点')
   )
 }

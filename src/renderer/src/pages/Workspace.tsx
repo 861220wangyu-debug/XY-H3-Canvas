@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom'
 import { Icon } from '../components/Icon'
 import { Button, Modal, Tag } from '../components/ui'
 import { CanvasAgent } from '../components/canvas/CanvasAgent'
-import { type AgentOp } from '../lib/agent-ops'
+import { GRAPH_MAX_NODES, type AgentOp } from '../lib/agent-ops'
 import { AddNodeMenu, type AddableKind } from '../components/canvas/AddNodeMenu'
 import { TextOverlay } from '../components/canvas/NodePanel'
 import { CanvasLogsPanel } from './SettingsTelaExtras'
@@ -17,6 +17,7 @@ import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
 import { MediaLightbox } from '../components/canvas/MediaLightbox'
+import { CompareLightbox } from '../components/canvas/CompareLightbox'
 import { CONFIG_NODE_ENABLED, EDITOR_ENABLED } from '../lib/features'
 import { IMAGE_EXT, VIDEO_EXT, aspectOf, fitNodeSize, probeMediaSize } from '../lib/media'
 import { assetUrl, useApp } from '../lib/store'
@@ -43,12 +44,85 @@ interface CanvasState {
 }
 
 const TITLE_H = 24
+/** 组框：左右下外扩 PAD，顶部留出 HEAD 给标题栏，让标题栏落在节点上方空白处、不压节点 */
+const GROUP_PAD = 14
+const GROUP_HEAD = 34
+/** 节点外层从 (x,y) 起先是标题栏 + 6px 间距，卡片本体在它下面
+ *  —— 组框算包围盒时必须把这段算进去，否则框底会短一截、露出节点下沿 */
+const NODE_HEAD = TITLE_H + 6
+/** 节点卡片的真实可视高度：与 CanvasNode 里的 h 同一套算法（素材比例优先） */
+const nodeVisH = (n: CanvasNodeData): number =>
+  n.assetWidth && n.assetHeight ? n.w * (n.assetHeight / n.assetWidth) : n.h || n.w * KIND_META[n.kind].ratio
 /** 连接点圆心与节点边框重合，连线直接贴住节点 */
 const PORT_GAP = 0
 const PANEL_W = 660
 const RATIO = (k: NodeKind): number => KIND_META[k].ratio
 const WIDTH = (k: NodeKind): number => KIND_META[k].width
 const uid = (p: string): string => `${p}_${Math.random().toString(36).slice(2, 9)}`
+/** 没有上游的节点共用这一个空数组：引用稳定，节点 memo 比较不用每次重建 */
+const NO_UP: string[] = []
+
+/**
+ * 自动排布：按连线算层级（列），列内竖排，列间距取该列最宽节点。
+ * flow = 左到右分层（剧本流水线默认）；column = 一竖列；row = 一横排。
+ * 只算坐标，不碰节点数据 —— 建图与「重排」都用它，保证两种入口排出来一样。
+ */
+function planLayout(
+  items: Array<{ key: string; kind: NodeKind }>,
+  edges: Array<{ from: string; to: string }>,
+  origin: { x: number; y: number },
+  mode: 'flow' | 'column' | 'row'
+): Map<string, { x: number; y: number }> {
+  const COL_GAP = 150
+  const ROW_GAP = 80
+  const keys = items.map((i) => i.key)
+  const depth = new Map<string, number>(keys.map((k) => [k, 0]))
+  if (mode === 'flow') {
+    // 松弛算层级：最多 N 轮，带环也能停（环上的节点会一直 +1，靠轮数兜住）
+    for (let round = 0; round < keys.length; round++) {
+      let changed = false
+      for (const e of edges) {
+        const d = depth.get(e.from)
+        const t = depth.get(e.to)
+        if (d == null || t == null) continue
+        if (t < d + 1) {
+          depth.set(e.to, d + 1)
+          changed = true
+        }
+      }
+      if (!changed) break
+    }
+  }
+  const slots = new Map<number, Array<{ key: string; kind: NodeKind }>>()
+  items.forEach((it) => {
+    const col = mode === 'flow' ? (depth.get(it.key) ?? 0) : 0
+    const arr = slots.get(col) ?? []
+    arr.push(it)
+    slots.set(col, arr)
+  })
+  const out = new Map<string, { x: number; y: number }>()
+  let cursorX = origin.x
+  for (const col of [...slots.keys()].sort((a, b) => a - b)) {
+    const list = slots.get(col) ?? []
+    if (mode === 'row') {
+      // 横排：一行从左往右
+      let x = origin.x
+      for (const it of list) {
+        out.set(it.key, { x, y: origin.y })
+        x += WIDTH(it.kind) + COL_GAP
+      }
+      continue
+    }
+    let y = origin.y
+    for (const it of list) {
+      out.set(it.key, { x: cursorX, y })
+      y += WIDTH(it.kind) * RATIO(it.kind) + ROW_GAP
+    }
+    const widest = list.reduce((m, it) => Math.max(m, WIDTH(it.kind)), 0)
+    cursorX += widest + COL_GAP
+  }
+  return out
+}
 
 /**
  * 拖线过程中的临时曲线。
@@ -147,6 +221,8 @@ export default function Workspace({
   const [selected, setSelected] = useState<string | null>(null)
   /** 拖过节点的这一下不要再被当成点击：浏览器 pointerup 之后还会补一个 click，会把刚收起的卡片又弹出来 */
   const suppressClickRef = useRef(false)
+  /** 组标题栏的上一次按下（用来自己认双击：pointerdown 的 preventDefault 会吞掉 dblclick） */
+  const lastGroupTapRef = useRef<{ id: string; t: number }>({ id: '', t: 0 })
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set())
   /** 叠层大编辑器正在编辑的节点 id（null = 关闭） */
   const [editTextId, setEditTextId] = useState<string | null>(null)
@@ -158,6 +234,8 @@ export default function Workspace({
   const [queueOpen, setQueueOpen] = useState(false)
   /** 节点全屏查看（生成结果放大看原始画幅） */
   const [lightbox, setLightbox] = useState<{ path: string; name?: string } | null>(null)
+  /** 对比节点放大：存节点 id，打开后才加载 A/B 原图 */
+  const [cmpZoom, setCmpZoom] = useState<string | null>(null)
   const [marquee, setMarquee] = useState<null | { x1: number; y1: number; x2: number; y2: number }>(null)
   const [rail, setRail] = useState<'none' | 'nodes' | 'assets' | 'library' | 'all'>('none')
   const [addMenu, setAddMenu] = useState<null | { x: number; y: number; link?: { from: string; side: 'left' | 'right' } }>(null)
@@ -605,11 +683,26 @@ export default function Workspace({
   /* ---------- 视图缩放 / 平移 ---------- */
   /** 滚轮平移/缩放的存盘计时器：每帧 persist 会把 canvas.json 连同 .bak 各写一遍，滚轮会明显发涩 */
   const wheelSaveRef = useRef<number | null>(null)
+  /** 滚轮事件的 rAF 合并句柄：同一帧里的多个 wheel 事件只同步一次 view 给 React */
+  const wheelRafRef = useRef(0)
   const onWheel = (e: React.WheelEvent): void => {
     e.preventDefault()
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
-    // 不带修饰键 = 平移（触控板双指滑动同此路）；Ctrl/⌘ 或触控板捏合 = 缩放
+    /**
+     * 滚轮/触控板事件的频率可以高于屏幕刷新率（触控板 120Hz、连续滚轮一串事件）。
+     * 原来每个事件都 setView 一次，等于同一帧里重渲染整块画布好几次；
+     * 这里把 view 先写进 stateRef，再用 rAF 每帧只同步一次给 React。
+     */
+    const applyView = (next: { x: number; y: number; k: number }): void => {
+      stateRef.current = { ...stateRef.current, view: next }
+      if (wheelRafRef.current) return
+      wheelRafRef.current = requestAnimationFrame(() => {
+        wheelRafRef.current = 0
+        setView(stateRef.current.view)
+      })
+    }
+    const cur = stateRef.current.view
     const flushView = (): void => {
       if (wheelSaveRef.current) window.clearTimeout(wheelSaveRef.current)
       wheelSaveRef.current = window.setTimeout(() => {
@@ -622,9 +715,7 @@ export default function Workspace({
       const dy = e.shiftKey ? 0 : -e.deltaY * unit
       const dx = e.shiftKey ? -e.deltaY * unit : -e.deltaX * unit
       if (!dx && !dy) return
-      const next = { x: view.x + dx, y: view.y + dy, k: view.k }
-      setView(next)
-      stateRef.current = { ...stateRef.current, view: next }
+      applyView({ x: cur.x + dx, y: cur.y + dy, k: cur.k })
       flushView()
       return
     }
@@ -632,11 +723,9 @@ export default function Workspace({
     const my = e.clientY - rect.top
     const factor = e.deltaY < 0 ? 1.08 : 1 / 1.08
     // 统一缩放范围 0.2-2.2（与快捷键缩放一致，P2-4）
-    const k = Math.min(2.2, Math.max(0.2, view.k * factor))
-    const scale = k / view.k
-    const next = { x: mx - (mx - view.x) * scale, y: my - (my - view.y) * scale, k }
-    setView(next)
-    stateRef.current = { ...stateRef.current, view: next }
+    const k = Math.min(2.2, Math.max(0.2, cur.k * factor))
+    const scale = k / cur.k
+    applyView({ x: mx - (mx - cur.x) * scale, y: my - (my - cur.y) * scale, k })
     flushView()
   }
 
@@ -769,6 +858,164 @@ export default function Workspace({
     }, 600)
   }
 
+  /** 拖动一批节点的公共实现。
+   *  拖动期**完全不走 React**：只写节点 DOM 的 transform 与连线的 d（GPU/Canvas 层），
+   *  组框由成员 bbox 派生，也每帧重算尺寸，否则框会「松手才跳到新位置」；
+   *  松手时一次性写回坐标并落盘。 */
+  const dragMany = (
+    e: React.PointerEvent,
+    ids: Set<string>,
+    opts: { pointerEl?: HTMLElement | null; onClick?: () => void }
+  ): void => {
+    const sx = e.clientX
+    const sy = e.clientY
+    let moved = false
+    let dx = 0
+    let dy = 0
+    /** 按下时的坐标快照：拖动期间只做加法，不再读 state（状态可能被别处改写） */
+    const baseById = new Map<string, CanvasNodeData>(
+      stateRef.current.nodes.filter((n) => ids.has(n.id)).map((n) => [n.id, { ...n }])
+    )
+    /** 节点在拖动途中可能被 React 重新挂载（选中态切换、状态回填都会重建子树），
+     *  一旦拿到的是脱离文档的旧元素，写进去的 transform 就没人看得见 —— 表现就是「节点脱离指针」。
+     *  所以每次都验一次 isConnected，失效就重新查回来。 */
+    const elCache = new Map<string, HTMLElement>()
+    const resolveEl = (id: string): HTMLElement | null => {
+      const hit = elCache.get(id)
+      if (hit && hit.isConnected) return hit
+      const q = (areaRef.current?.querySelector(`[data-node-id="${id}"]`) as HTMLElement) || null
+      if (q) elCache.set(id, q)
+      return q
+    }
+    /** 被移动的节点属于哪个组，那个组的框就得跟手：整组拖时框平移，只拖其中一个时框跟着伸缩 */
+    const groupEls = new Map<string, HTMLElement>()
+    for (const id of ids) {
+      const gid = baseById.get(id)?.groupId
+      if (!gid || groupEls.has(gid)) continue
+      const gel = (areaRef.current?.querySelector(`[data-group-id="${gid}"]`) as HTMLElement) || null
+      if (gel) groupEls.set(gid, gel)
+    }
+    // 指针捕获：拖动期间即使划过 <video> 控件、其他节点或画布外沿，pointermove 也只送到这里
+    try {
+      opts.pointerEl?.setPointerCapture(e.pointerId)
+    } catch {
+      /* 合成事件或已捕获过，忽略 */
+    }
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.userSelect = 'none'
+    /** 只重绘「连着被移动节点」的边，其余边的位置没变，不用碰 */
+    const relPaths: Array<{ el: SVGPathElement; from: string; to: string }> = []
+    if (areaRef.current) {
+      areaRef.current.querySelectorAll<SVGPathElement>('path[data-edge-id]').forEach((p) => {
+        const eid = p.getAttribute('data-edge-id')
+        const edge = edges.find((x) => x.id === eid)
+        if (edge && (ids.has(edge.from) || ids.has(edge.to))) {
+          relPaths.push({ el: p, from: edge.from, to: edge.to })
+        }
+      })
+    }
+    let paintId = 0
+    const posNode = (id: string): CanvasNodeData | undefined => {
+      const b = baseById.get(id)
+      if (b) return { ...b, x: b.x + dx, y: b.y + dy }
+      return stateRef.current.nodes.find((n) => n.id === id)
+    }
+    const paintGroupBoxes = (): void => {
+      for (const [gid, el] of groupEls) {
+        let x0 = Infinity
+        let y0 = Infinity
+        let x1 = -Infinity
+        let y1 = -Infinity
+        for (const n of stateRef.current.nodes) {
+          if (n.groupId !== gid) continue
+          const b = baseById.get(n.id)
+          const nx = b ? b.x + dx : n.x
+          const ny = b ? b.y + dy : n.y
+          const nb = ny + NODE_HEAD + nodeVisH(n)
+          if (nx < x0) x0 = nx
+          if (ny < y0) y0 = ny
+          if (nx + n.w > x1) x1 = nx + n.w
+          if (nb > y1) y1 = nb
+        }
+        if (!isFinite(x0)) continue
+        el.style.left = `${x0 - GROUP_PAD}px`
+        el.style.top = `${y0 - GROUP_HEAD}px`
+        el.style.width = `${x1 - x0 + GROUP_PAD * 2}px`
+        el.style.height = `${y1 - y0 + GROUP_HEAD + GROUP_PAD}px`
+      }
+    }
+    const paint = (): void => {
+      paintId = 0
+      for (const r of relPaths) {
+        const a = posNode(r.from)
+        const b = posNode(r.to)
+        if (!a || !b) continue
+        r.el.setAttribute('d', buildPath(portPos(a, 'right'), portPos(b, 'left')))
+      }
+      paintGroupBoxes()
+    }
+    dragWithWindow(
+      (ev) => {
+        // 缩放比例每帧取实时的：拖动途中滚轮缩放/键盘缩放改过 view.k，用按下时的旧值会让位移比例失真
+        const kNow = stateRef.current.view.k || 1
+        dx = (ev.clientX - sx) / kNow
+        dy = (ev.clientY - sy) / kNow
+        if (!moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return
+        if (!moved) {
+          moved = true
+          // 一旦开拖就把设置卡片收起来（左键右键一致）
+          setSelected(null)
+          armClickSuppress()
+        }
+        for (const id of ids) {
+          const el = resolveEl(id)
+          if (!el) continue
+          el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`
+          el.style.willChange = 'transform'
+          // 拖起来的节点压在最上面，避免被别的节点盖住而看起来「丢了」
+          el.style.zIndex = '999'
+        }
+        // 连线与组框用 rAF 合并，指针 200Hz 时也不会狂写 SVG
+        if (!paintId) paintId = requestAnimationFrame(paint)
+      },
+      () => {
+        if (paintId) {
+          cancelAnimationFrame(paintId)
+          paintId = 0
+        }
+        document.body.style.userSelect = prevUserSelect
+        try {
+          opts.pointerEl?.releasePointerCapture(e.pointerId)
+        } catch {
+          /* 已释放 */
+        }
+        if (!moved) {
+          opts.onClick?.()
+          return
+        }
+        paint()
+        // 同一帧里：先把最终位置提交进 React（flushSync 保证 DOM 已更新到新坐标），
+        // 再撤掉临时 transform。顺序反了会看到节点闪回起点或双倍位移。
+        const finalList = stateRef.current.nodes.map((n) =>
+          ids.has(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n
+        )
+        flushSync(() => {
+          setNodes(finalList)
+        })
+        stateRef.current = { ...stateRef.current, nodes: finalList }
+        for (const id of ids) {
+          const el = resolveEl(id)
+          if (!el) continue
+          el.style.transform = ''
+          el.style.willChange = ''
+          el.style.zIndex = ''
+        }
+        armClickSuppress()
+        persist(finalList, stateRef.current.edges, stateRef.current.view)
+      }
+    )
+  }
+
   const startNodeDrag = (e: React.PointerEvent, node: CanvasNodeData): void => {
     // 中键交给画布平移；左键/右键都能拖节点，右键只移动、不弹设置卡片
     if (e.button !== 0 && e.button !== 2) return
@@ -803,123 +1050,39 @@ export default function Workspace({
 
     // 不在这里选中：等松手确认没有拖动再弹面板，拖动过程中面板保持关闭
     if (rightBtn) setSelected(null)
-    const sx = e.clientX
-    const sy = e.clientY
-    const ox = target.x
-    const oy = target.y
-    // 小于 4px 的位移算点击，不算拖动：避免点播放按钮/句柄时节点抖动
-    let moved = false
-    /**
-     * 拖动期间**完全不走 React**：直接改写节点 DOM 的 transform（GPU 合成），
-     * 相关连线的 d 也直接写 SVG。这样：
-     *  - 指针多久动一次就动一次，不会因为每帧整画布重渲而忽快忽慢；
-     *  - 松手时节点就停在指针处，不存在「落后一帧/少一段位移」的漂移。
-     * 松手后再把最终坐标一次性写回状态并落盘。
-     */
-    const el = (areaRef.current?.querySelector(`[data-node-id="${target.id}"]`) as HTMLElement) || null
-    /**
-     * 节点在拖动途中可能被 React 重新挂载（选中态切换、状态回填都会重建子树），
-     * 一旦拿到的是脱离文档的旧元素，写进去的 transform 就没人看得见 —— 表现就是「节点不跟手、脱离指针」。
-     * 所以每帧都验一次 isConnected，失效就重新查回来。
-     */
-    let elRef = el
-    const resolveEl = (): HTMLElement | null => {
-      if (elRef && elRef.isConnected) return elRef
-      elRef = (areaRef.current?.querySelector(`[data-node-id="${target.id}"]`) as HTMLElement) || null
-      return elRef
-    }
-    // 指针捕获：拖动期间即使划过 <video> 控件、其他节点或画布外沿，pointermove 也只送到这里
-    try {
-      resolveEl()?.setPointerCapture(e.pointerId)
-    } catch {
-      /* 合成事件或已捕获过，忽略 */
-    }
-    const prevUserSelect = document.body.style.userSelect
-    document.body.style.userSelect = 'none'
-    const relPaths: Array<{ el: SVGPathElement; from: string; to: string }> = []
-    if (areaRef.current) {
-      areaRef.current.querySelectorAll<SVGPathElement>('path[data-edge-id]').forEach((p) => {
-        const eid = p.getAttribute('data-edge-id')
-        const edge = edges.find((x) => x.id === eid)
-        if (edge && (edge.from === target.id || edge.to === target.id)) {
-          relPaths.push({ el: p, from: edge.from, to: edge.to })
-        }
-      })
-    }
-    let lastX = ox
-    let lastY = oy
-    let paintId = 0
-    const paintEdges = (): void => {
-      paintId = 0
-      if (!relPaths.length) return
-      const now = stateRef.current.nodes
-      for (const r of relPaths) {
-        const a = r.from === target.id ? { ...target, x: lastX, y: lastY } : now.find((n) => n.id === r.from)
-        const b = r.to === target.id ? { ...target, x: lastX, y: lastY } : now.find((n) => n.id === r.to)
-        if (!a || !b) continue
-        r.el.setAttribute('d', buildPath(portPos(a, 'right'), portPos(b, 'left')))
+    /** 一起移动的只有「自身 + 多选集」：组不再给拖动节点兜底 ——
+     *  要整组动就拖组的标题栏，这样组内节点还能各自摆位置。 */
+    const movingIds = new Set<string>([target.id])
+    if (multiSelected.size > 1 && multiSelected.has(node.id)) for (const id of multiSelected) movingIds.add(id)
+    dragMany(e, movingIds, {
+      pointerEl: (areaRef.current?.querySelector(`[data-node-id="${target.id}"]`) as HTMLElement) || null,
+      onClick: () => {
+        // 纯点击（无拖动）才弹面板：视频节点切到选中态（显示原生控件），其余节点普通选中
+        if (!rightBtn) setSelected(target.id)
       }
+    })
+  }
+
+  /** 拖组的标题栏：组内节点与组框同一帧位移，框不会滞后；只点一下等于选中全组 */
+  const startGroupDrag = (e: React.PointerEvent, gid: string): void => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    e.preventDefault()
+    const members = stateRef.current.nodes.filter((n) => n.groupId === gid)
+    if (!members.length) return
+    // 双击进改名：pointerdown 上的 preventDefault 会吃掉 dblclick，只能自己按时间差认双击
+    const now = Date.now()
+    const last = lastGroupTapRef.current
+    lastGroupTapRef.current = { id: gid, t: now }
+    if (last.id === gid && now - last.t < 320) {
+      setGroupRename({ id: gid, text: members[0].groupName ?? '' })
+      return
     }
-    dragWithWindow(
-      (ev) => {
-        // 缩放比例每帧取实时的：拖动途中滚轮缩放/键盘缩放改过 view.k，用按下时的旧值会让位移比例失真
-        const kNow = stateRef.current.view.k || 1
-        const dx = (ev.clientX - sx) / kNow
-        const dy = (ev.clientY - sy) / kNow
-        if (!moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return
-        if (!moved) {
-          moved = true
-          // 一旦开拖就把设置卡片收起来（左键右键一致）
-          setSelected(null)
-          armClickSuppress()
-        }
-        lastX = ox + dx
-        lastY = oy + dy
-        const node = resolveEl()
-        if (node) {
-          node.style.transform = `translate3d(${lastX - ox}px, ${lastY - oy}px, 0)`
-          node.style.willChange = 'transform'
-          // 拖起来的节点压在最上面，避免被别的节点盖住而看起来「丢了」
-          node.style.zIndex = '999'
-        }
-        // 连线用 rAF 合并，指针 200Hz 时也不会狂写 SVG
-        if (!paintId) paintId = requestAnimationFrame(paintEdges)
-      },
-      () => {
-        if (paintId) {
-          cancelAnimationFrame(paintId)
-          paintId = 0
-        }
-        document.body.style.userSelect = prevUserSelect
-        const node = resolveEl()
-        try {
-          node?.releasePointerCapture(e.pointerId)
-        } catch {
-          /* 已释放 */
-        }
-        if (!moved) {
-          // 纯点击（无拖动）才弹面板：视频节点切到选中态（显示原生控件），其余节点普通选中
-          if (!rightBtn) setSelected(target.id)
-          return
-        }
-        paintEdges()
-        // 同一帧里：先把最终位置提交进 React（flushSync 保证 DOM 已更新到新坐标），
-        // 再撤掉临时 transform。顺序反了会看到节点闪回起点或双倍位移。
-        const finalList = stateRef.current.nodes.map((n) => (n.id === target.id ? { ...n, x: lastX, y: lastY } : n))
-        flushSync(() => {
-          setNodes(finalList)
-        })
-        stateRef.current = { ...stateRef.current, nodes: finalList }
-        const after = resolveEl()
-        if (after) {
-          after.style.transform = ''
-          after.style.willChange = ''
-          after.style.zIndex = ''
-        }
-        armClickSuppress()
-        persist(finalList, stateRef.current.edges, stateRef.current.view)
-      }
-    )
+    const ids = new Set(members.map((n) => n.id))
+    dragMany(e, ids, {
+      pointerEl: e.currentTarget as HTMLElement,
+      onClick: () => setMultiSelected(ids)
+    })
   }
 
   const startLink = (node: CanvasNodeData, side: 'left' | 'right', e: React.PointerEvent): void => {
@@ -1026,6 +1189,19 @@ export default function Workspace({
         // 连线语义：资源节点→生成节点 = input；其余（产物→衍生）= lineage
         const fromNode = stateRef.current.nodes.find((n) => n.id === from)
         const isInput = !!fromNode && resourceKindOf(fromNode) !== null
+        // 对比节点第一次接进素材：按这份素材的比例定节点尺寸，免得竖屏内容被默认的 340×211 裁掉
+        const targetNode = stateRef.current.nodes.find((n) => n.id === targetId)
+        if (targetNode?.kind === 'compare' && fromNode?.assetPath) {
+          const inCount = stateRef.current.edges.filter((x) => x.to === targetId).length
+          const cmp = targetNode.compare ?? {}
+          if (inCount === 0 && !cmp.a && !cmp.b) {
+            void probeMediaSize(fromNode.assetPath).then((s) => {
+              if (!s) return
+              const fit = fitNodeSize(s.w, s.h)
+              patchNode(targetId, { w: fit.w, h: fit.h })
+            })
+          }
+        }
         pushHistory()
         setEdges((prev) => {
           if (prev.some((x) => x.from === from && x.to === to)) return prev
@@ -1110,6 +1286,7 @@ export default function Workspace({
     if (kind === 'image') base.image = defaultImageData(c)
     if (kind === 'video') base.video = defaultVideoData(c)
     if (kind === 'text' || kind === 'script') base.text = ''
+    if (kind === 'compare') base.compare = {}
     if (kind === 'config') {
       base.text = ''
       base.genMode = 'video'
@@ -1136,6 +1313,34 @@ export default function Workspace({
     return base
   }
 
+  /* ---------- 对比节点：A/B 两份素材 ---------- */
+  /** 填某一侧的素材；两边本来都空时按新素材比例定节点尺寸，之后换素材不再跳变 */
+  const fillCompare = (nodeId: string, slot: 'a' | 'b', path: string): void => {
+    const live = stateRef.current.nodes.find((x) => x.id === nodeId)
+    if (!live) return
+    const name = path.split(/[\\/]/).pop() ?? '素材'
+    const prev = live.compare ?? {}
+    const hadAny = !!(prev.a || prev.b)
+    patchNode(nodeId, { compare: slot === 'a' ? { ...prev, a: path, aName: name } : { ...prev, b: path, bName: name } })
+    if (hadAny) return
+    void probeMediaSize(path).then((size) => {
+      if (!size) return
+      const fit = fitNodeSize(size.w, size.h)
+      patchNode(nodeId, { w: fit.w, h: fit.h })
+    })
+  }
+
+  const pickCompareMedia = async (nodeId: string, slot: 'a' | 'b'): Promise<void> => {
+    const picked = await window.api.system.openFile({
+      multi: false,
+      filters: [
+        { name: '图片或视频', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'mp4', 'mov', 'webm', 'mkv'] }
+      ]
+    })
+    if (!picked[0]) return
+    fillCompare(nodeId, slot, picked[0])
+  }
+
   /* ---------- 从系统直接拖入图片 / 视频 ---------- */
   const [dropHot, setDropHot] = useState(false)
   const onCanvasDragOver = (e: React.DragEvent): void => {
@@ -1160,6 +1365,36 @@ export default function Workspace({
       x: (e.clientX - rect.left - view.x) / view.k + dx,
       y: (e.clientY - rect.top - view.y) / view.k + dy
     })
+
+    // 落在已有的对比节点上 → 填进 A/B，不再新建节点（标题也算命中区）
+    const wx = (e.clientX - rect.left - view.x) / view.k
+    const wy = (e.clientY - rect.top - view.y) / view.k
+    const hitCompare = nodes.find(
+      (n) => n.kind === 'compare' && wx >= n.x && wx <= n.x + n.w && wy >= n.y - 28 && wy <= n.y + (n.h || n.w * RATIO('compare'))
+    )
+    if (hitCompare) {
+      const dropAssetId = e.dataTransfer?.getData('application/x-h3-asset') ?? ''
+      let path = ''
+      if (dropAssetId) {
+        path = assets.find((x) => x.id === dropAssetId)?.filePath ?? ''
+      } else {
+        for (const f of Array.from(e.dataTransfer?.files ?? [])) {
+          const p = window.api.system.pathForFile(f)
+          if (p && (IMAGE_EXT.test(p) || VIDEO_EXT.test(p))) {
+            path = p
+            break
+          }
+        }
+      }
+      if (!path) {
+        toast('没读到素材路径：先用「上传」按钮添加', 'warn')
+        return
+      }
+      const slot: 'a' | 'b' = hitCompare.compare?.a ? 'b' : 'a'
+      fillCompare(hitCompare.id, slot, path)
+      toast(`已填入对比节点的 ${slot.toUpperCase()}`, 'ok')
+      return
+    }
 
     // 素材广场拖入：按素材类型落成对应节点（图片/视频/音频/文本/其他）
     const assetId = e.dataTransfer?.getData('application/x-h3-asset') ?? ''
@@ -1350,6 +1585,8 @@ export default function Workspace({
     // 按 id 重新查最新节点（防止面板/撤销后引用陈旧快照）
     const node = nodes.find((n) => n.id === nodeArg.id) ?? nodeArg
     if (node.status === 'running') return toast('该节点正在生成中，请等当前任务完成', 'warn')
+    // 对比节点只负责显示 A/B 两路结果，不产生新内容
+    if (node.kind === 'compare') return toast('对比节点不参与生成：接两个结果进来对比即可', 'info')
     const prefix = buildVisionPrefix(node.vision)
     // ── canvas-core 资源解析（infinite-canvas getGenerationResourceNodes 同构）──
     // 本节点作为资源流入 Config 时，复用 Config 的全部输入；否则用直连本节点的 input 资源
@@ -1655,6 +1892,188 @@ export default function Workspace({
             continue
           }
           await runNode(node)
+          applied++
+          continue
+        }
+        if (op.op === 'create_graph') {
+          const specs = op.nodes.slice(0, GRAPH_MAX_NODES)
+          if (!specs.length) {
+            errors.push('create_graph 没有可用节点')
+            continue
+          }
+          const c = config?.comfy
+          const rect = areaRef.current?.getBoundingClientRect()
+          const origin = {
+            x: op.at?.x ?? ((rect?.width ?? 900) / 2 - stateRef.current.view.x) / stateRef.current.view.k - 200,
+            y: op.at?.y ?? ((rect?.height ?? 700) / 2 - stateRef.current.view.y) / stateRef.current.view.k - 160
+          }
+          // 1) 先算坐标（按 key 引用连线），再一次性落盘，避免边建边画导致画布抖动
+          const pos = planLayout(
+            specs.map((s) => ({ key: s.key, kind: s.kind as NodeKind })),
+            op.edges,
+            origin,
+            op.layout ?? 'flow'
+          )
+          const seqBase = cur.length
+          const byKey = new Map<string, CanvasNodeData>()
+          const created: CanvasNodeData[] = []
+          for (const [i, s] of specs.entries()) {
+            const p = pos.get(s.key) ?? { x: origin.x + i * 60, y: origin.y + i * 60 }
+            const newNode: CanvasNodeData = {
+              id: uid('n'),
+              kind: s.kind as NodeKind,
+              x: p.x,
+              y: p.y,
+              w: WIDTH(s.kind as NodeKind),
+              h: WIDTH(s.kind as NodeKind) * RATIO(s.kind as NodeKind),
+              seq: seqBase + i + 1,
+              status: 'idle',
+              alias: s.title ?? s.key
+            }
+            if (s.kind === 'image') newNode.image = { ...defaultImageData(c), prompt: s.prompt ?? '' }
+            if (s.kind === 'video') newNode.video = { ...defaultVideoData(c), prompt: s.prompt ?? '' }
+            if (s.kind === 'text' || s.kind === 'script') newNode.text = s.prompt ?? s.text ?? ''
+            if (s.kind === 'compare') newNode.compare = {}
+            if (s.kind === 'config') {
+              newNode.text = s.prompt ?? s.text ?? ''
+              newNode.genMode = 'video'
+              newNode.genCount = 1
+            }
+            if (s.tela) newNode.tela = { ...(newNode.tela ?? {}), ...(s.tela as CanvasNodeData['tela']) }
+            byKey.set(s.key, newNode)
+            created.push(newNode)
+          }
+          // 2) 编组：op.group 把所有节点收进一组；节点自己的 group 字段按组名再分
+          const groupSeeds: Array<{ nodes: CanvasNodeData[]; name: string }> = []
+          if (op.group) groupSeeds.push({ nodes: created, name: op.group })
+          const byGroupName = new Map<string, CanvasNodeData[]>()
+          for (const [i, s] of specs.entries()) {
+            if (!s.group) continue
+            const arr = byGroupName.get(s.group) ?? []
+            arr.push(created[i])
+            byGroupName.set(s.group, arr)
+          }
+          for (const [name, list] of byGroupName) {
+            if (list.length >= 2) groupSeeds.push({ nodes: list, name })
+          }
+          for (const seed of groupSeeds) {
+            const gid = uid('g')
+            for (const n of seed.nodes) {
+              if (n.groupId) continue
+              n.groupId = gid
+              n.groupName = seed.name
+            }
+          }
+          // 3) 连线：key → 真实 id；资源节点出发的边算 input，其余算 lineage
+          const newEdges: Edge[] = []
+          for (const e of op.edges) {
+            const fromNode = byKey.get(e.from)
+            const toNode = byKey.get(e.to)
+            if (!fromNode || !toNode) {
+              errors.push(`连线跳过：${e.from} → ${e.to} 的 key 不存在`)
+              continue
+            }
+            const kind = resourceKindOf(fromNode) !== null ? 'input' : 'lineage'
+            newEdges.push({ id: uidEdge(), from: fromNode.id, to: toNode.id, kind })
+          }
+          const nextNodes = [...stateRef.current.nodes, ...created]
+          const nextEdges = [...stateRef.current.edges, ...newEdges]
+          stateRef.current = { ...stateRef.current, nodes: nextNodes, edges: nextEdges }
+          setNodes(nextNodes)
+          setEdges(nextEdges)
+          persist(nextNodes, nextEdges, stateRef.current.view)
+          // 不自动选中：铺完一段后立刻弹参数面板会把刚排好的图挡住，让用户自己点
+          // 4) 视图飞到这一段：铺完几十个节点还停在原地等于让用户自己找
+          if (created.length) {
+            const bx0 = Math.min(...created.map((n) => n.x))
+            const by0 = Math.min(...created.map((n) => n.y))
+            const bx1 = Math.max(...created.map((n) => n.x + n.w))
+            const by1 = Math.max(...created.map((n) => n.y + n.h))
+            const areaW = rect?.width ?? 900
+            const areaH = rect?.height ?? 700
+            const k = Math.min(stateRef.current.view.k, Math.min(areaW / (bx1 - bx0 + 160), areaH / (by1 - by0 + 160), 1))
+            const nx = areaW / 2 - ((bx0 + bx1) / 2) * k
+            const ny = areaH / 2 - ((by0 + by1) / 2) * k
+            const nextView = { x: nx, y: ny, k }
+            stateRef.current = { ...stateRef.current, view: nextView }
+            setView(nextView)
+            persist(nextNodes, nextEdges, nextView)
+          }
+          applied++
+          continue
+        }
+        if (op.op === 'layout') {
+          const ids = op.ids?.length ? op.ids : cur.map((n) => n.id)
+          const picked = cur.filter((n) => ids.includes(n.id))
+          if (!picked.length) {
+            errors.push('layout：没有可重排的节点')
+            continue
+          }
+          const anchor = {
+            x: Math.min(...picked.map((n) => n.x)),
+            y: Math.min(...picked.map((n) => n.y))
+          }
+          const innerEdges = stateRef.current.edges.filter((e) => ids.includes(e.from) && ids.includes(e.to))
+          const pos = planLayout(
+            picked.map((n) => ({ key: n.id, kind: n.kind })),
+            innerEdges,
+            anchor,
+            op.mode
+          )
+          const moved: CanvasNodeData[] = cur.map((n) => {
+            const p = pos.get(n.id)
+            return p ? { ...n, x: p.x, y: p.y } : n
+          })
+          commit(() => moved)
+          applied++
+          continue
+        }
+        if (op.op === 'group') {
+          const ids = op.ids.filter((id) => cur.some((n) => n.id === id))
+          if (ids.length < 2) {
+            errors.push('group：至少要有 2 个存在的节点')
+            continue
+          }
+          const gid = uid('g')
+          commit((list) => list.map((n) => (ids.includes(n.id) ? { ...n, groupId: gid, groupName: op.name } : n)))
+          applied++
+          continue
+        }
+        if (op.op === 'focus') {
+          const target = cur.find((n) => n.id === op.nodeId)
+          if (!target) {
+            errors.push(`节点不存在：${op.nodeId}`)
+            continue
+          }
+          const rect = areaRef.current?.getBoundingClientRect()
+          const k = stateRef.current.view.k
+          const nextView = {
+            x: (rect?.width ?? 900) / 2 - (target.x + target.w / 2) * k,
+            y: (rect?.height ?? 700) / 2 - (target.y + target.h / 2) * k,
+            k
+          }
+          stateRef.current = { ...stateRef.current, view: nextView }
+          setView(nextView)
+          persist(stateRef.current.nodes, stateRef.current.edges, nextView)
+          setSelected(target.id)
+          applied++
+          continue
+        }
+        if (op.op === 'rename_node') {
+          if (!node) {
+            errors.push(`节点不存在：${op.nodeId}`)
+            continue
+          }
+          patchNode(node.id, { alias: op.name })
+          applied++
+          continue
+        }
+        if (op.op === 'move_node') {
+          if (!node) {
+            errors.push(`节点不存在：${op.nodeId}`)
+            continue
+          }
+          patchNode(node.id, { x: op.x, y: op.y })
           applied++
           continue
         }
@@ -1986,6 +2405,61 @@ export default function Workspace({
     [panelBase]
   )
 
+  /**
+   * 每个节点的上游产物路径（按连线顺序）。
+   * 原来写在 nodes.map 里：对每个节点都 filter 一遍 edges 再 nodes.find，
+   * 拖动画布时节点状态每帧变，几十个节点就是 O(节点×连线) 的重复查找——改成一次遍历建表。
+   */
+  const upByNode = useMemo(() => {
+    const pathOf = new Map(nodes.map((n) => [n.id, n.assetPath] as const))
+    const m = new Map<string, string[]>()
+    for (const e of edges) {
+      const p = pathOf.get(e.from)
+      if (!p) continue
+      const arr = m.get(e.to)
+      if (arr) arr.push(p)
+      else m.set(e.to, [p])
+    }
+    return m
+  }, [nodes, edges])
+
+  /** 编组的包围框：按 groupId 合并成员的 bbox，给画布一个「这几个是一伙」的视觉反馈。
+   *  bbox 用的是「节点在画布上真正占的矩形」：从标题栏顶到卡片底，不是数据里的 w/h。 */
+  const groups = useMemo(() => {
+    const m = new Map<string, { id: string; x: number; y: number; w: number; h: number; count: number; name?: string }>()
+    for (const n of nodes) {
+      if (!n.groupId) continue
+      const top = n.y
+      const bot = n.y + NODE_HEAD + nodeVisH(n)
+      const g = m.get(n.groupId)
+      if (!g) {
+        m.set(n.groupId, { id: n.groupId, x: n.x, y: top, w: n.w, h: bot - top, count: 1, name: n.groupName })
+      } else {
+        const r = Math.max(g.x + g.w, n.x + n.w)
+        const bo = Math.max(g.y + g.h, bot)
+        g.x = Math.min(g.x, n.x)
+        g.y = Math.min(g.y, top)
+        g.w = r - g.x
+        g.h = bo - g.y
+        g.count += 1
+        if (!g.name && n.groupName) g.name = n.groupName
+      }
+    }
+    return [...m.values()]
+  }, [nodes])
+
+  /** 组的改名草稿：双击标题栏进入编辑，回车/失焦提交，Esc 放弃 */
+  const [groupRename, setGroupRename] = useState<{ id: string; text: string } | null>(null)
+  const commitGroupName = useCallback(
+    (gid: string, text: string) => {
+      const name = text.trim()
+      pushHistory()
+      commit((l) => l.map((n) => (n.groupId === gid ? { ...n, groupName: name || undefined } : n)))
+      setGroupRename(null)
+    },
+    [commit, pushHistory]
+  )
+
   /** 面板 @ 候选来源：只跟连线结构走，不随画布视图变化。
    *  上游节点的身份用字段签名比对：节点对象每次 patch 都会换引用（进度、提示词），
    *  但候选只关心资产/参考图，签名没变就不该让 NodePanel 重渲染。 */
@@ -2164,6 +2638,35 @@ export default function Workspace({
         setSelected(copies.length === 1 ? copies[0].id : null)
         return
       }
+      if (mod && k === 'g') {
+        e.preventDefault()
+        const ids = multiSelected.size ? [...multiSelected] : selected ? [selected] : []
+        if (e.shiftKey) {
+          // Ctrl+Shift+G：把选中节点从组里摘出来
+          if (!nodes.some((n) => ids.includes(n.id) && n.groupId)) {
+            toast('选中的节点还没有编组', 'warn')
+            return
+          }
+          pushHistory()
+          commit((l) =>
+            l.map((n) => (ids.includes(n.id) ? { ...n, groupId: undefined, groupName: undefined } : n))
+          )
+          toast('已解组', 'ok')
+          return
+        }
+        if (ids.length < 2) {
+          toast('先选中 2 个以上节点（框选或按住 Shift 点选），再按 Ctrl+G 编组', 'warn')
+          return
+        }
+        pushHistory()
+        const gid = uid('g')
+        // 默认名字按现有组数递增，双击组标题栏可以改
+        const gname = `组 ${groups.length + 1}`
+        commit((l) => l.map((n) => (ids.includes(n.id) ? { ...n, groupId: gid, groupName: gname } : n)))
+        setMultiSelected(new Set(ids))
+        toast(`已编组 ${ids.length} 个节点：拖组标题栏整组移动，双击标题栏可改名（Ctrl+Shift+G 解组）`, 'ok')
+        return
+      }
       if (mod && k === 'l') {
         e.preventDefault()
         const n = nodes.find((x) => x.id === selected)
@@ -2227,10 +2730,6 @@ export default function Workspace({
         spacePanRef.current = true
         setToolMode('pan')
         return
-      }
-      if (mod && k === 'g') {
-        e.preventDefault()
-        toast('分组功能未接入（画布暂无分组数据结构）', 'warn')
       }
     }
     const onKeyUp = (e: KeyboardEvent): void => {
@@ -2487,12 +2986,64 @@ export default function Workspace({
 
           <div style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})`, transformOrigin: '0 0' }}>
             {/* 断线不再放按钮，改为双击连线（见上面 svg 里的透明命中线） */}
+            {/* 编组包围框：框体本身不参与命中（不挡节点、不挡框选），只有顶部标题栏是「把手」 */}
+            {groups.map((g) => {
+              const editing = groupRename?.id === g.id
+              return (
+                <div
+                  key={g.id}
+                  data-group-id={g.id}
+                  className="pointer-events-none absolute rounded-lg border border-dashed border-[#13d5ff]/45 bg-[#13d5ff]/[0.03]"
+                  style={{
+                    left: g.x - GROUP_PAD,
+                    top: g.y - GROUP_HEAD,
+                    width: g.w + GROUP_PAD * 2,
+                    height: g.h + GROUP_HEAD + GROUP_PAD
+                  }}
+                >
+                  <div
+                    className="pointer-events-auto absolute left-0 top-0 flex w-full cursor-move items-center gap-2 rounded-t-lg bg-[#13d5ff]/10 px-2 text-[11px] text-[#13d5ff] hover:bg-[#13d5ff]/20"
+                    style={{ height: GROUP_HEAD - 8 }}
+                    title="拖动这里整组移动 · 双击改名"
+                    onPointerDown={(e) => {
+                      if (editing) return
+                      startGroupDrag(e, g.id)
+                    }}
+                    onDoubleClick={(e) => {
+                      // 双击事件是单独合成的，pointerdown 的 stopPropagation 拦不住它，
+                      // 不掐掉就会冒泡到画布、弹出「添加节点」
+                      e.stopPropagation()
+                      if (editing) return
+                      setGroupRename({ id: g.id, text: g.name ?? '' })
+                    }}
+                  >
+                    {editing ? (
+                      <input
+                        autoFocus
+                        value={groupRename.text}
+                        placeholder="组名"
+                        onChange={(e) => setGroupRename({ id: g.id, text: e.target.value })}
+                        onBlur={() => commitGroupName(g.id, groupRename.text)}
+                        onKeyDown={(e) => {
+                          // 别让空格/字母冒泡到画布快捷键（空格是平移，Ctrl+G 是编组）
+                          e.stopPropagation()
+                          if (e.key === 'Enter') commitGroupName(g.id, groupRename.text)
+                          else if (e.key === 'Escape') setGroupRename(null)
+                        }}
+                        className="h-[20px] w-[160px] rounded border border-[#13d5ff]/50 bg-black/70 px-1.5 text-[11px] text-white outline-none"
+                      />
+                    ) : (
+                      <>
+                        <span className="truncate font-medium">{g.name || `组 · ${g.count}`}</span>
+                        <span className="shrink-0 text-[10px] text-[#13d5ff]/60">{g.count} 个</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
             {nodes.map((n) => {
-              const upstreamPaths = edges
-                .filter((e) => e.to === n.id)
-                .map((e) => nodes.find((x) => x.id === e.from))
-                .filter((x): x is CanvasNodeData => !!x?.assetPath)
-                .map((x) => x.assetPath as string)
+              const upstreamPaths = upByNode.get(n.id) ?? NO_UP
               return (
                 <div key={n.id} data-node-id={n.id}>
                   <NodeCard
@@ -2501,10 +3052,21 @@ export default function Workspace({
                     multi={multiSelected.has(n.id)}
                     upstream={upstreamPaths}
                     preview={previews[n.id]}
-                    onSelect={() => {
+                    onSelect={(ev) => {
                       // 拖动结束后浏览器补发的 click 落在这里：吃掉这一下，卡片保持收起
                       if (suppressClickRef.current) {
                         suppressClickRef.current = false
+                        return
+                      }
+                      // Shift 点选：累加/取消，方便在框选之外凑一批节点再 Ctrl+G
+                      if (ev?.shiftKey) {
+                        setMultiSelected((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(n.id)) next.delete(n.id)
+                          else next.add(n.id)
+                          return next
+                        })
+                        setSelected(n.id)
                         return
                       }
                       setSelected(n.id)
@@ -2520,6 +3082,8 @@ export default function Workspace({
                         : undefined
                     }
                     onExtend={n.assetPath ? () => void extendFrom(n) : undefined}
+                    onComparePick={n.kind === 'compare' ? (slot) => void pickCompareMedia(n.id, slot) : undefined}
+                    onCompareZoom={n.kind === 'compare' ? () => setCmpZoom(n.id) : undefined}
                   />
                 </div>
               )
@@ -2695,10 +3259,33 @@ export default function Workspace({
           onApply={applyAgentOps}
           onOpenSettings={onSettings}
           telaOnline={!!tela?.online}
+          projectId={projectId}
         />
 
         {/* 节点全屏：按原始画幅放大观看生成结果 */}
         {lightbox && <MediaLightbox path={lightbox.path} name={lightbox.name} onClose={() => setLightbox(null)} />}
+
+        {/* 对比节点放大：只有点了节点上的放大按钮才在这里加载 A/B 原图 */}
+        {cmpZoom &&
+          (() => {
+            const cn = nodes.find((x) => x.id === cmpZoom)
+            if (!cn || cn.kind !== 'compare') return null
+            const up = upByNode.get(cn.id) ?? []
+            const a = cn.compare?.a || up[0] || ''
+            const aUp = !cn.compare?.a && !!up[0]
+            const b = cn.compare?.b || (aUp ? up[1] : up.find((p) => p && p !== a)) || ''
+            if (!a || !b) return null
+            const fname = (path: string): string => path.split(/[\\/]/).pop() || '素材'
+            return (
+              <CompareLightbox
+                a={a}
+                b={b}
+                aName={cn.compare?.aName ?? (aUp ? `上游 · ${fname(a)}` : fname(a))}
+                bName={cn.compare?.bName ?? (!cn.compare?.b ? `上游 · ${fname(b)}` : fname(b))}
+                onClose={() => setCmpZoom(null)}
+              />
+            )
+          })()}
 
         {editTextId && (() => {
         const en = nodes.find((x) => x.id === editTextId)

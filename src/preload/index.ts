@@ -48,6 +48,25 @@ const api = {
     test: (model?: string): Promise<{ ok: boolean; model?: string; reply?: string; latencyMs?: number; error?: string }> =>
       ipcRenderer.invoke(IPC.llmTest, model)
   },
+  /** 画布 Agent 的内置技能库（随包分发，只读） */
+  agent: {
+    skills: (): Promise<{
+      ok: boolean
+      base: string
+      skills: Array<{ id: string; title: string; desc: string; files: string[] }>
+    }> => ipcRenderer.invoke(IPC.agentSkill, { list: true }),
+    skill: (args: {
+      id: string
+      file?: string
+      maxChars?: number
+    }): Promise<{
+      ok: boolean
+      base: string
+      skills: Array<{ id: string; title: string; desc: string; files: string[] }>
+      text?: string
+      file?: string
+    }> => ipcRenderer.invoke(IPC.agentSkill, args)
+  },
   comfy: {
     status: (): Promise<ComfyStatus> => ipcRenderer.invoke(IPC.comfyStatus),
     options: (force?: boolean): Promise<ComboOptions> => ipcRenderer.invoke(IPC.comfyOptions, force),
@@ -165,6 +184,10 @@ const api = {
     remove: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.projectDelete, id),
     saveCanvas: (id: string, canvas: unknown): Promise<boolean> => ipcRenderer.invoke(IPC.projectSaveCanvas, id, canvas),
     loadCanvas: (id: string): Promise<unknown> => ipcRenderer.invoke(IPC.projectLoadCanvas, id),
+    /** Agent 附件（剧本）按项目记：不传 data 读，传 null 清掉 */
+    loadAgentAttach: (id: string): Promise<unknown> => ipcRenderer.invoke(IPC.projectAgentAttach, id),
+    saveAgentAttach: (id: string, data: unknown | null): Promise<boolean> =>
+      ipcRenderer.invoke(IPC.projectAgentAttach, id, data),
     loadTimeline: (id: string): Promise<unknown> => ipcRenderer.invoke(IPC.projectLoadTimeline, id),
     saveTimeline: (id: string, timeline: unknown): Promise<boolean> =>
       ipcRenderer.invoke(IPC.projectSaveTimeline, id, timeline)

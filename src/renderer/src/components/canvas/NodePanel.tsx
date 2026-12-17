@@ -186,6 +186,8 @@ function NodePanelInner({
         <AssetNodePanel node={node} onPatch={onPatch} onDelete={onDelete} onClose={onClose} />
       ) : node.kind === 'config' ? (
         <ConfigPanel node={node} onPatch={onPatch} onRun={onRun} onClose={onClose} upstreamNodes={upstreamNodes} />
+      ) : node.kind === 'compare' ? (
+        <ComparePanel node={node} upstream={upstreamNodes} onPatch={onPatch} onClose={onClose} />
       ) : (
         <ComingSoon kind={node.kind} />
       )}
@@ -1340,4 +1342,117 @@ function NodeTools({
       {tip && <div className="text-[9.5px] leading-relaxed text-white/35">{tip}</div>}
     </div>
   )
+}
+
+/** 对比节点：A 铺底、B 裁切叠上，拖节点里的中线看差异 */
+function ComparePanel({
+  node,
+  upstream,
+  onPatch,
+  onClose
+}: {
+  node: CanvasNodeData
+  upstream?: CanvasNodeData[]
+  onPatch: (p: Partial<CanvasNodeData>) => void
+  onClose: () => void
+}): JSX.Element {
+  const c = node.compare ?? {}
+  const ups = (upstream ?? []).filter((x) => !!x.assetPath)
+  // 与节点里渲染的顺序保持一致：手动优先，空位按连线顺序取上游（第 1 条 → A，第 2 条 → B）
+  const upA = c.a ? undefined : ups[0]
+  const upB = c.b ? undefined : upA ? ups[1] : ups.find((x) => x.assetPath !== c.a)
+  const pick = async (slot: 'a' | 'b'): Promise<void> => {
+    const files = await window.api.system.openFile({
+      filters: [
+        { name: '图片或视频', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'mp4', 'mov', 'webm', 'mkv'] }
+      ]
+    })
+    if (!files[0]) return
+    const name = files[0].split(/[\\/]/).pop() ?? '素材'
+    onPatch({ compare: slot === 'a' ? { ...c, a: files[0], aName: name } : { ...c, b: files[0], bName: name } })
+  }
+  const row = (slot: 'a' | 'b', manualPath?: string, name?: string, fromUp?: CanvasNodeData): JSX.Element => {
+    const text = manualPath
+      ? (name ?? manualPath.split(/[\\/]/).pop() ?? '素材')
+      : fromUp
+        ? `上游「${NODE_CN[fromUp.kind] ?? '节点'} ${fromUp.seq}」`
+        : '未选素材'
+    return (
+      <div className="flex items-center gap-2 rounded-lg bg-white/[0.04] px-2.5 py-1.5">
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-white/10 text-[11px] font-medium text-white/70">
+          {slot.toUpperCase()}
+        </span>
+        <span className={`truncate text-[12px] ${fromUp && !manualPath ? 'text-[#13d5ff]/80' : 'text-white/70'}`}>
+          {text}
+        </span>
+        {manualPath ? (
+          <button
+            className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-white/40 hover:bg-white/8 hover:text-white"
+            onClick={() =>
+              onPatch({
+                compare:
+                  slot === 'a' ? { ...c, a: undefined, aName: undefined } : { ...c, b: undefined, bName: undefined }
+              })
+            }
+            title="清掉这一侧（清掉后会自动用上游）"
+          >
+            清除
+          </button>
+        ) : fromUp ? (
+          <span className="ml-auto shrink-0 text-[10px] text-[#13d5ff]/60">连线自动</span>
+        ) : null}
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex items-center justify-between">
+        <span className="flex items-center gap-1.5 text-[13px] font-medium">
+          <Icon name="layers" size={13} className="text-white/55" />
+          对比节点
+        </span>
+        <button
+          className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white"
+          onClick={onClose}
+        >
+          <Icon name="x" size={12} />
+        </button>
+      </div>
+      {row('a', c.a, c.aName, upA)}
+      {row('b', c.b, c.bName, upB)}
+      <div className="flex gap-1.5">
+        <ToolButton icon="upload" label="选 A" onClick={() => void pick('a')} />
+        <ToolButton icon="upload" label="选 B" onClick={() => void pick('b')} />
+        <ToolButton
+          icon="refresh"
+          label="交换"
+          disabled={!c.a && !c.b}
+          onClick={() => onPatch({ compare: { a: c.b, b: c.a, aName: c.bName, bName: c.aName } })}
+        />
+      </div>
+      {ups.length > 0 && (
+        <div className="text-[10.5px] text-white/45">
+          上游已连 {ups.length} 条（有产物的）：按连线顺序自动排 A / B，手动选的覆盖自动值。
+        </div>
+      )}
+      <div className="text-[10.5px] leading-relaxed text-white/35">
+        节点里那条竖线可以左右拖：左边显示 A，右边显示 B。也可以把素材直接从素材广场或系统拖进节点。
+        两边都是视频时，B 会跟着 A 的播放进度走。
+      </div>
+    </div>
+  )
+}
+
+/** 节点类型的中文称呼，面板里显示「图片 28」这种标题用 */
+const NODE_CN: Record<string, string> = {
+  image: '图片',
+  video: '视频',
+  upscale: '超分',
+  text: '文本',
+  script: '脚本',
+  audio: '音频',
+  asset: '素材',
+  config: '配置',
+  compare: '对比'
 }

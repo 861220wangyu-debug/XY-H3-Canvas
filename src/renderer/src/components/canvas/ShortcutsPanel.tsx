@@ -16,11 +16,12 @@ const COLUMNS: Array<{ title: string; items: Shortcut[] }> = [
   {
     title: '创作',
     items: [
-      { label: '成组', keys: ['Ctrl/Alt', 'G'], desc: '把选中的节点收进一个组框里', todo: true },
-      { label: '合并分组组', keys: ['Ctrl', 'Alt', 'G'], desc: '把多个组并成一个组', todo: true },
-      { label: '解组', keys: ['Ctrl/Alt', 'Shift', 'G'], desc: '拆散选中的组，节点留在原地', todo: true },
+      { label: '成组', keys: ['Ctrl', 'G'], desc: '把选中的节点收进一个组，之后拖组的标题栏才整组移动（拖节点仍是单节点）' },
+      { label: '组改名', keys: ['双击'], desc: '双击组框顶部的标题栏改名' },
+      { label: '解组', keys: ['Ctrl', 'Shift', 'G'], desc: '拆散选中的组，节点留在原地' },
       { label: '连线', keys: ['Ctrl', 'L'], desc: '从选中节点接出一个下游节点并自动连好' },
       { label: '切断连线', keys: ['双击', '连线'], desc: '双击画布上的连线本体即可断开（线上不再放切断按钮）' },
+      { label: '多选', keys: ['Shift', '点选'], desc: '按住 Shift 逐个点节点加入多选，也可以直接框选；拖其中任一个会整批移动' },
       { label: '复制', keys: ['Ctrl', 'C'], desc: '把选中节点（可多选）存进剪贴板' },
       { label: '粘贴', keys: ['Ctrl', 'V'], desc: '粘到鼠标位置，连续粘贴自动错开 28px' },
       { label: '复制节点和连线', keys: ['Ctrl', 'D'], desc: '原地复制一份（偏移 40px），不复制连线' },

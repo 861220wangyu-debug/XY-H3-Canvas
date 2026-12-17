@@ -290,6 +290,116 @@ function registerIpc(): void {
   ipcMain.handle(IPC.llmModels, () => llmModels(store.all().llm))
   ipcMain.handle(IPC.llmTest, (_e, model?: string) => llmTest(store.all().llm, model))
 
+  /**
+   * 内置 Agent 技能库：resources/skills 下一层/两层目录各算一个技能。
+   * 渲染层只能按 id + 相对文件名读，读不到目录外的东西。
+   */
+  const SKILL_TEXT_EXT = /^\S+\.(md|markdown|txt)$/i
+  const skillBase = (): string => path.join(app.getAppPath(), 'resources', 'skills')
+
+  const skillMeta = (md: string, fallback: string): { title: string; desc: string } => {
+    const fm = /^---([\s\S]*?)---/.exec(md)?.[1] ?? ''
+    const title = /^name:\s*["']?(.+?)["']?\s*$/m.exec(fm)?.[1]?.trim() || fallback
+    const line = /^description:\s*(.*)$/m.exec(fm)
+    let desc = ''
+    if (line) {
+      const first = line[1].trim()
+      if (/^[>|][-+]?$/.test(first)) {
+        // YAML 折叠/字面块：把后面的缩进行收起来
+        const rest = fm.slice((line.index ?? 0) + line[0].length).split('\n')
+        const parts: string[] = []
+        for (const raw of rest) {
+          if (!raw.trim()) {
+            if (parts.length) break
+            continue
+          }
+          if (!/^\s+/.test(raw)) break
+          parts.push(raw.trim())
+        }
+        desc = parts.join(' ')
+      } else {
+        desc = first.replace(/^[>|][-+]?\s*/, '').replace(/^["']|["']$/g, '')
+      }
+    }
+    return { title, desc: desc.replace(/\s+/g, ' ').trim().slice(0, 260) }
+  }
+
+  /** 扫技能库：SKILL.md 所在目录即一个技能；无 SKILL.md 的目录（如 library）继续下钻一层 */
+  const scanSkills = (dir: string, idPrefix: string, depth: number): Array<{
+    id: string
+    title: string
+    desc: string
+    files: string[]
+  }> => {
+    const out: Array<{ id: string; title: string; desc: string; files: string[] }> = []
+    let subs: fs.Dirent[] = []
+    try {
+      subs = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory())
+    } catch {
+      return out
+    }
+    for (const sub of subs) {
+      const abs = path.join(dir, sub.name)
+      const id = idPrefix ? `${idPrefix}/${sub.name}` : sub.name
+      let md = ''
+      try {
+        md = fs.readFileSync(path.join(abs, 'SKILL.md'), 'utf8')
+      } catch {
+        md = ''
+      }
+      if (!md.trim()) {
+        if (depth > 0) out.push(...scanSkills(abs, id, depth - 1))
+        continue
+      }
+      const files: string[] = []
+      const walk = (d: string, pre: string, left: number): void => {
+        let items: fs.Dirent[] = []
+        try {
+          items = fs.readdirSync(d, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (const it of items) {
+          if (files.length >= 16) return
+          const rel = pre ? `${pre}/${it.name}` : it.name
+          if (it.isDirectory()) {
+            if (left > 0) walk(path.join(d, it.name), rel, left - 1)
+          } else if (SKILL_TEXT_EXT.test(rel)) {
+            files.push(rel)
+          }
+        }
+      }
+      walk(abs, '', 2)
+      const meta = skillMeta(md, sub.name)
+      out.push({ id, title: meta.title, desc: meta.desc, files })
+    }
+    return out
+  }
+
+  ipcMain.handle(
+    IPC.agentSkill,
+    (
+      _e,
+      req?: { list?: boolean; id?: string; file?: string; maxChars?: number }
+    ): { ok: boolean; base: string; skills: Array<{ id: string; title: string; desc: string; files: string[] }>; text?: string; file?: string } => {
+      const base = skillBase()
+      const skills = scanSkills(base, '', 1)
+      if (req?.list || !req?.id) return { ok: skills.length > 0, base, skills }
+      const hit = skills.find((s) => s.id === req.id)
+      if (!hit) return { ok: false, base, skills }
+      const file = (req.file ?? 'SKILL.md').replace(/\\/g, '/').replace(/^\/+/, '')
+      if (!hit.files.includes(file)) return { ok: false, base, skills }
+      try {
+        let text = fs.readFileSync(path.join(base, hit.id, file), 'utf8')
+        const cap = Math.min(Math.max(req.maxChars ?? 9000, 800), 60000)
+        if (text.length > cap) text = `${text.slice(0, cap)}\n…（已截断，原文 ${text.length} 字）`
+        return { ok: true, base, skills, text, file: `${hit.id}/${file}` }
+      } catch {
+        return { ok: false, base, skills }
+      }
+    }
+  )
+
   ipcMain.handle(IPC.imageGenerate, async (_e, req: GenerationImageRequest) => {
     const provider = store.all().providers.find((p) => p.id === req.providerId)
     if (!provider) throw new Error('未找到 API 提供商')
@@ -752,6 +862,12 @@ function registerIpc(): void {
     return true
   })
   ipcMain.handle(IPC.projectLoadCanvas, (_e, id: string) => repo.loadCanvas(id))
+  /** Agent 附件（剧本）按项目记：不传 data 就是读，传 null 就是清掉 */
+  ipcMain.handle(IPC.projectAgentAttach, (_e, id: string, data?: unknown) => {
+    if (data === undefined) return repo.loadAgentAttach(id)
+    repo.saveAgentAttach(id, data as unknown | null)
+    return true
+  })
   ipcMain.handle(IPC.projectLoadTimeline, (_e, id: string) => repo.loadTimeline(id))
   ipcMain.handle(IPC.projectSaveTimeline, (_e, id: string, timeline: unknown) => {
     repo.saveTimeline(id, timeline)

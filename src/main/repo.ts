@@ -94,6 +94,21 @@ export class Repo {
     return this.readJson<unknown>(path.join(this.projectDir(id), 'timeline.json'), null)
   }
 
+  /** Agent 附件（剧本）按项目记录：data 传 null 即删除 */
+  saveAgentAttach(id: string, data: unknown | null): void {
+    const file = path.join(this.projectDir(id), 'agent-attach.json')
+    if (data == null) {
+      fs.rmSync(file, { force: true })
+      return
+    }
+    this.writeJson(file, data)
+    this.updateProject(id, {})
+  }
+
+  loadAgentAttach(id: string): unknown {
+    return this.readJson<unknown>(path.join(this.projectDir(id), 'agent-attach.json'), null)
+  }
+
   // ---------- 提示词历史（视频 / 图片各一套，互不混） ----------
   private historyFile(id: string, kind?: string): string {
     const k = kind === 'video' ? 'video' : 'image'
