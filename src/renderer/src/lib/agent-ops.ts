@@ -81,8 +81,8 @@ const CREATABLE_KINDS = ['image', 'video', 'text', 'script', ...(CONFIG_NODE_ENA
 const GRAPH_KINDS: GraphKind[] = ['image', 'video', 'text', 'script', 'upscale', 'compare', ...(CONFIG_NODE_ENABLED ? (['config'] as GraphKind[]) : [])]
 
 /** 一次建图的硬上限：节点太多会拖死画布，也说明剧本该再切一层 */
-export const GRAPH_MAX_NODES = 40
-export const GRAPH_MAX_EDGES = 80
+export const GRAPH_MAX_NODES = 160
+export const GRAPH_MAX_EDGES = 600
 
 const GRAPH_LAYOUTS: GraphLayout[] = ['flow', 'column', 'row']
 
@@ -116,7 +116,7 @@ op 是以下 13 种之一：
 - 剧本类请求（导入剧本 / 拆镜头 / 一镜一节点 / 一条流水线）：只用 create_graph 一次铺完，并且必须给 edges。每镜至少一个 video 节点；要先锁定人物或场景再拍时，加 image 节点并用 edge（kind 省略即 input）连到 video，镜头之间用 lineage 串起来。node 的 key 用 S01a/S01b 这类可读编号，title 写「S01 · 客栈夜雨」，group 写幕/场名。
 - 剧本铺图是"新建"动作：不要顺手 rename_node / move_node / layout / focus 去改既有节点，用户已有的图不是剧本的一部分。要重排既有节点必须由用户单独开口。
 - create_graph 的 edges 里 from/to 填 key（本次规格内的临时名），不是 nodeId。
-- 一次建图不要超过 40 个节点；剧本更长就先铺第一段，告诉用户下一段可以继续。
+- 一次建图不要超过 160 个节点（短剧工厂流水线一次会铺 资产图 + 分镜视频 两类节点）；更长就先铺一段，告诉用户下一段可以继续。
 - 删除节点、跑生成由前端二次确认，你照常输出 op 即可。
 - 回复要短，不要复述整段提示词。`
 

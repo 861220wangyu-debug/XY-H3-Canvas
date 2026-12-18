@@ -331,6 +331,26 @@ export function SwapParams({
               : 'tela v0.5.23+；仅支持 lcm / euler / piflow / res_multistep / dpmpp_2m，且与分窗/Remake/续写/潜空间放大等互斥'}
           </div>
         </div>
+
+        {String(rp.spectral ?? 'off') !== 'off' &&
+          (isRemake || !!(gen.swapPins ?? '').trim() || Number.isFinite(gen.swapKeyframeUntil)) && (
+            <div className="flex items-center gap-2 rounded bg-amber-400/10 px-2 py-1 text-[10px] leading-relaxed text-amber-200/85">
+              <span>
+                Spectral 与当前换人设置互斥：
+                {isRemake ? 'Viggle 换人（Remake / --remake）' : ''}
+                {isRemake && (!!(gen.swapPins ?? '').trim() || Number.isFinite(gen.swapKeyframeUntil)) ? '、' : ''}
+                {!!(gen.swapPins ?? '').trim() || Number.isFinite(gen.swapKeyframeUntil) ? '关键帧锚定（关键帧号 / 锁定比例）' : ''}
+                。后端会拦；改用 Ref2VA 并清空关键帧锚定，或关闭 Spectral。
+              </span>
+              <button
+                type="button"
+                className="ml-auto shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-white/80 hover:bg-white/20"
+                onClick={() => setRecipe('spectral', 'off')}
+              >
+                关闭 Spectral
+              </button>
+            </div>
+          )}
         <div className="grid grid-cols-3 gap-1.5">
           <label className={LBL}>
             DiT 精度

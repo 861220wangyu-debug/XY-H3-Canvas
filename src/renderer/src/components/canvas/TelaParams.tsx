@@ -17,6 +17,7 @@ import type { TelaRecipe } from '@shared/tela'
 import { TelaExpert } from './TelaExpert'
 import { LayersParams } from './LayersParams'
 import { clearRecipePatch } from '../../lib/recipe'
+import { fitNodeSize } from '../../lib/media'
 
 const SEL = 'h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
 const LBL = 'block space-y-0.5 text-[10px] text-white/40'
@@ -200,31 +201,28 @@ export function TelaParams({
   const samplerVal = gen.sampler ?? config?.gen.sampler ?? 'auto'
   const samplerOpt = SAMPLER_OPTIONS.find((o) => o.id === samplerVal)
   const samplerBlockedNow = !!samplerOpt && samplerBlocked(samplerOpt, caps)
-  /** 图片底座（H3-Image / Moss SFT）内嵌 6 步 PDD，官方要求省略步数与采样器；面板据此锁定这两项 */
-  const ckRaw = String(gen.recipeParams?.checkpoint ?? '').trim().toLowerCase()
-  const stepsLocked = !isVideo && (!ckRaw || ckRaw === 'auto' || ckRaw.includes('image'))
+  /**
+   * 图片节点同样可以显式设置采样步数 / 采样器：Studio 后端在 steps>0 时会给 tela 追加 --steps N
+   * （sampler 选了也会照发）。0 / auto 仍表示交给引擎的图片底座默认（内嵌 6 步 PDD）。
+   * 以前这里把图片的步数与采样器整块锁死为 6/auto，用户根本填不了 —— 现在解锁并透传。
+   */
+  const stepsLocked = false
 
   const set = (patch: NodeGen): void => onPatch({ tela: { ...gen, ...patch } })
 
   /** 改画幅时同步改节点框：空节点立刻变成目标比例，避免 9:16 还套 16:9 的框 */
   const applyAspectFrame = (aspect: string): void => {
-    if (node.assetPath) {
-      set({ aspect })
-      return
-    }
     const [a, b] = aspect.split(':').map(Number)
     if (!a || !b) {
       set({ aspect })
       return
     }
-    const CAP = 460
-    let w = node.w
-    let h = Math.round((w * b) / a)
-    if (h > CAP) {
-      h = CAP
-      w = Math.max(160, Math.round((h * a) / b))
-    }
-    onPatch({ tela: { ...gen, aspect }, w, h })
+    // 统一用 fitNodeSize 按所选比例定框（9:16 → 259×460，16:9 → 460×259 …）。
+    // 以前 node.assetPath 存在时只改 tela.aspect 不动节点框：旧产物的 assetWidth/assetHeight 仍是 16:9，
+    // CanvasNode 也优先用旧产物宽高算框 → 选了 9:16 重新生成，预览仍显示在旧的 16:9 框里。
+    // 显式改画幅后旧 assetWidth/Height 作废（新产物落地时 applyNodeGeometry 会写回真实尺寸）。
+    const fit = fitNodeSize(a, b)
+    onPatch({ tela: { ...gen, aspect }, w: fit.w, h: fit.h, assetWidth: undefined, assetHeight: undefined })
   }
 
   const recipe = useMemo(() => recipes.find((r) => r.id === gen.recipeId), [recipes, gen.recipeId])
@@ -484,7 +482,7 @@ export function TelaParams({
             ? '图片底座内嵌 6 步 PDD（euler · CFG 1.0）：步数与采样器已锁定，官方要求省略 --steps/--sampler，硬覆盖会让细节变软'
             : samplerBlockedNow
               ? `Tela 引擎不支持 ${samplerVal}（需引擎 ${samplerOpt?.minVer}+，当前 ${caps?.best_version ? 'v' + caps.best_version : '版本未知'}），生成会被引擎直接拒绝`
-              : `已覆盖底座的自动采样：图片底座默认走内建 6 步 PDD，手动指定采样器后需自己配步数/CFG`}
+              : `已手动指定采样器：图片底座默认走内建 6 步 PDD；步数 >0 时按你填的 --steps 覆盖，步数 0 仍由引擎决定`}
         </div>
       )}
       {isVideo && samplerVal === 'piflow' && (

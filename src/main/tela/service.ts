@@ -32,6 +32,12 @@ export class TelaService {
   private logSubs = 0
   /** 任务未指定画幅时，用首帧比例锁定预览取景 */
   private ratioLock: number | undefined
+  /**
+   * 当前真正在 Studio 里渲染的本地任务（以 /api/queue 返回的 active.id 与 remoteId 对账为准）。
+   * 预览/HUD 只能挂到它身上：以前取「最新创建的 running/queued 任务」，一旦在 A 渲染期间又提交了 B（排队），
+   * 预览会挂到 B 的节点上，看起来就是「新任务的预览窗里出现了上一个任务的残像」。
+   */
+  private previewJob: Job | null = null
 
   constructor(
     private client: TelaClient,
@@ -127,9 +133,10 @@ export class TelaService {
   /** 把一帧图挂到当前在跑的节点上 */
   private emitPreview(img: HudImage, fromKitty = false): void {    const nodeId = this.activeNodeId()
     if (!nodeId) return
-    // 字符画兜底帧中段常是一块动态范围极窄的棋盘，发出去就是「有预览标签、画面全黑」。
+    // 字符画兜底帧中段常是一块动态范围极窄的棋盘，原样发出去就是「有预览标签、画面全黑」。
     // kitty 真帧不走这条：它是引擎解出的真实画面，暗场景本来就窄，丢了反而没预览。
-    if (img.blank && !fromKitty) return
+    // boosted：hudToPng 已把暗部逐通道做自动色阶（潜空间线性投影 / 4MP 无逐步 TAE 的帧），放行当早期预览。
+    if (img.blank && !fromKitty && !img.boosted) return
     this.emit({
       jobId: '',
       nodeId,
@@ -155,8 +162,7 @@ export class TelaService {
   }
 
   private activeNodeId(): string {
-    const jobs = this.repo.listJobs().filter((j) => j.status === 'running' || j.status === 'queued')
-    return jobs[0]?.nodeId ?? ''
+    return this.previewJob?.nodeId ?? ''
   }
 
   /**
@@ -164,7 +170,7 @@ export class TelaService {
    * 不锁比例的话，tela 每帧行列数一变，铺满节点后画面就会忽长忽扁。
    */
   private previewRatio(): number | undefined {
-    const job = this.repo.listJobs().find((j) => j.status === 'running' || j.status === 'queued')
+    const job = this.previewJob
     const aspect = String((job?.params as Record<string, unknown> | undefined)?.aspect ?? '')
     const m = /(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)/.exec(aspect)
     if (m) {
@@ -410,12 +416,22 @@ export class TelaService {
     const tick = async (): Promise<void> => {
       try {
         if (Date.now() - started > (this.runtime().timeoutMs || 1000 * 60 * 90)) {
+          if (this.previewJob?.id === job.id) this.previewJob = null
           this.repo.updateJob(job.id, { status: 'failed', error: '等待超时（任务可能仍在 Tela 中运行）' })
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: '等待超时' })
           return
         }
         const q = await this.client.queue()
         if (q.active?.id === remoteId) {
+          if (this.previewJob?.id !== job.id) {
+            // 渲染权刚切到这个任务：清掉上一个任务留下的 kitty 分块 / 节流 / 取景锁 / 真帧标记
+            this.previewJob = job
+            this.kittyParts = []
+            this.kittyBytes = 0
+            this.kittySeenFor = ''
+            this.lastPreviewAt = 0
+            this.ratioLock = undefined
+          }
           const text = q.active.progress_text ?? ''
           // 去掉终端块字符与多余空白，只留 "step 3/4 · 34s / ~150s" 这种能看懂的摘要
           // 注意：块字符必须先在原文里剥掉，否则 "step ███ 3/4" 会让下面的 step 正则匹配不到，
@@ -454,8 +470,12 @@ export class TelaService {
             })
           }
         } else if (q.pending.some((t) => t.id === remoteId)) {
+          // 排队中的任务不再持有预览权（渲染权属于正在跑的那个任务）
+          if (this.previewJob?.id === job.id) this.previewJob = null
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: 0.06, message: '排队中' })
         } else {
+          // 既不在跑也不在排队：任务已结束 / 失败 / 丢失，先释放预览权（预览帧再晚到也不会写进这个节点）
+          if (this.previewJob?.id === job.id) this.previewJob = null
           const task = await this.client.task(remoteId)
           if (!task) {
             this.repo.updateJob(job.id, { status: 'failed', error: 'Tela 队列与历史里都找不到该任务' })

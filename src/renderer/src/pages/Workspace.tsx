@@ -310,7 +310,12 @@ export default function Workspace({
     future: []
   })
   const mouseRef = useRef({ x: 0, y: 0 })
-  const clipboardRef = useRef<CanvasNodeData[]>([])
+  /**
+   * 剪贴板：节点 + 内部连线（两端都在选中集内，重建到副本之间）
+   * + 入边（外部节点 → 选中节点，粘贴/复制时指向同一外部上游，让单个下游节点也能“保持连线”）。
+   * 出边（选中节点 → 外部节点）不复制，避免新副本反向挂到原来的下游。
+   */
+  const clipboardRef = useRef<{ nodes: CanvasNodeData[]; edges: Edge[]; incoming: Edge[] }>({ nodes: [], edges: [], incoming: [] })
   const pasteTick = useRef(0)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [toolMode, setToolMode] = useState<'select' | 'pan'>('select')
@@ -647,6 +652,9 @@ export default function Workspace({
       const nodeId = e.nodeId || jobNodeMap.current.get(e.jobId) || ''
       if (!nodeId) return
       if (e.type === 'preview' && e.preview) {
+        // 只接受「正在生成/排队」节点的预览帧：已完成/失败/空闲节点上的晚到帧一律丢弃，避免残像回填
+        const cur = stateRef.current.nodes.find((x) => x.id === nodeId)
+        if (!cur || (cur.status !== 'running' && (cur.status as string) !== 'queued')) return
         setPreviews((prev) => ({ ...prev, [nodeId]: e.preview as string }))
       } else if (e.type === 'queued' || e.type === 'progress') {
         const p = e.progress ?? 0.2
@@ -1648,6 +1656,26 @@ export default function Workspace({
     toast('已生成 3 个变体节点（新 seed），可逐个生成', 'ok')
   }
 
+  /**
+   * 点击生成的一瞬间就把该节点的实时预览清掉（并清掉上一轮留在角标上的耗时/步数）：
+   * 新任务从第一帧到第一帧之间，预览窗口是空的（显示占位文案），绝不显示上一次任务的残影。
+   */
+  const armGeneration = (nodeId: string): void => {
+    setPreviews((prev) => {
+      if (!(nodeId in prev)) return prev
+      const next = { ...prev }
+      delete next[nodeId]
+      return next
+    })
+    patchNode(nodeId, {
+      status: 'running',
+      progress: 0.02,
+      error: undefined,
+      genElapsedSec: undefined,
+      genStepsTotal: undefined
+    })
+  }
+
   const runNode = async (nodeArg: CanvasNodeData): Promise<void> => {
     if (!projectId) return
     // 生成通道：本地 Tela 服务（ComfyUI 通道已从画布移除）
@@ -1703,7 +1731,7 @@ export default function Workspace({
         }
         void window.api.promptHistory.add(projectId, { text: swapPrompt, nodeId: node.id, kind: 'video' }).catch(() => undefined)
         try {
-          patchNode(node.id, { status: 'running', progress: 0.02, error: undefined })
+          armGeneration(node.id)
           const job = (await window.api.tela.generate({
             projectId,
             nodeId: node.id,
@@ -1727,7 +1755,7 @@ export default function Workspace({
         const input = resources.find((r) => r.assetPath && (r.kind === 'image' || r.kind === 'video'))?.assetPath
         if (!input) return toast('超分节点需要上游连入一张图片或一段视频', 'warn')
         try {
-          patchNode(node.id, { status: 'running', progress: 0.02, error: undefined })
+          armGeneration(node.id)
           const job = (await window.api.tela.generate({
             projectId,
             nodeId: node.id,
@@ -1834,8 +1862,40 @@ export default function Workspace({
           }
         }
       }
+      if (kind === 'image' || kind === 'video') {
+        // 开始生成前把节点框对齐到本次所选画幅：旧产物可能是 16:9，选 9:16 后它的 assetWidth/Height 还挂在节点上，
+        // CanvasNode 会继续按旧比例算框 → 预览显示在旧框里。这里在提交前清掉旧尺寸并按所选比例复位节点框。
+        const aspectStr = typeof params.aspect === 'string' ? params.aspect : ''
+        const am = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(aspectStr)
+        if (am) {
+          const aw = Number(am[1])
+          const ah = Number(am[2])
+          if (aw > 0 && ah > 0) {
+            const fitFrame = fitNodeSize(aw, ah)
+            const liveNode = stateRef.current.nodes.find((n) => n.id === node.id)
+            const wantAspect = aw / ah
+            const oldAspect = liveNode?.assetWidth && liveNode?.assetHeight ? liveNode.assetWidth / liveNode.assetHeight : null
+            const mismatch =
+              !!liveNode &&
+              (Math.abs(liveNode.w / liveNode.h - wantAspect) > 0.02 || (oldAspect !== null && Math.abs(oldAspect - wantAspect) > 0.02))
+            if (mismatch) {
+              patchNode(node.id, { w: fitFrame.w, h: fitFrame.h, assetWidth: undefined, assetHeight: undefined })
+            }
+          }
+        }
+      }
+      if (kind === 'video') {
+        const sub = String((params as { submode?: string }).submode ?? '')
+        const wantsMulti = sub === 'multiref' || /<Picture\s*\d+>|<Subject\s*\d+>/i.test(finalPrompt)
+        if (wantsMulti && refs.length === 0) {
+          return toast(
+            '多参模式需要参考素材：上游图片还没生成出图片（或没有连入带图片的节点）。请先运行上游资产图节点，生成完成后再回来运行这个视频节点',
+            'warn'
+          )
+        }
+      }
       try {
-        patchNode(node.id, { status: 'running', progress: 0.02, error: undefined })
+        armGeneration(node.id)
         const job = (await window.api.tela.generate({
           projectId,
           nodeId: node.id,
@@ -2040,13 +2100,29 @@ export default function Workspace({
           const created: CanvasNodeData[] = []
           for (const [i, s] of specs.entries()) {
             const p = pos.get(s.key) ?? { x: origin.x + i * 60, y: origin.y + i * 60 }
+            const specKind = s.kind as NodeKind
+            let frameW = WIDTH(specKind)
+            let frameH = WIDTH(specKind) * RATIO(specKind)
+            // 节点框按节点自己的 tela.aspect 定（短剧工厂的 9:16 分镜 / 16:9 资产都一样）；
+            // 否则 create_graph 一律套 KIND_META 默认框，高宽比与所选画幅不一致，预览/成片就被裁。
+            const aspSpec = typeof s.tela?.aspect === 'string' ? s.tela.aspect : ''
+            const aspMatch = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(aspSpec)
+            if ((specKind === 'image' || specKind === 'video') && aspMatch) {
+              const aw = Number(aspMatch[1])
+              const ah = Number(aspMatch[2])
+              if (aw > 0 && ah > 0) {
+                const f = fitNodeSize(aw, ah)
+                frameW = f.w
+                frameH = f.h
+              }
+            }
             const newNode: CanvasNodeData = {
               id: uid('n'),
-              kind: s.kind as NodeKind,
+              kind: specKind,
               x: p.x,
               y: p.y,
-              w: WIDTH(s.kind as NodeKind),
-              h: WIDTH(s.kind as NodeKind) * RATIO(s.kind as NodeKind),
+              w: frameW,
+              h: frameH,
               seq: seqBase + i + 1,
               status: 'idle',
               alias: s.title ?? s.key
@@ -2094,7 +2170,10 @@ export default function Workspace({
               errors.push(`连线跳过：${e.from} → ${e.to} 的 key 不存在`)
               continue
             }
-            const kind = resourceKindOf(fromNode) !== null ? 'input' : 'lineage'
+            // image/video/audio/text 节点天生是资源位：建图时它可能还是空节点（如短剧工厂的资产图先建后跑），
+            // 仍按 input 记边；空节点在 runNode 时会被 resourceKindOf 过滤掉，生成出产物后自动生效。
+            const inputCapable = fromNode.kind === 'image' || fromNode.kind === 'video' || fromNode.kind === 'audio' || fromNode.kind === 'text'
+            const kind = inputCapable || resourceKindOf(fromNode) !== null ? 'input' : 'lineage'
             newEdges.push({ id: uidEdge(), from: fromNode.id, to: toNode.id, kind })
           }
           const nextNodes = [...stateRef.current.nodes, ...created]
@@ -2699,64 +2778,119 @@ export default function Workspace({
         e.preventDefault()
         const ids = multiSelected.size ? [...multiSelected] : selected ? [selected] : []
         if (!ids.length) return
-        clipboardRef.current = nodes.filter((n) => ids.includes(n.id)).map((n) => JSON.parse(JSON.stringify(n)))
+        const idSet = new Set(ids)
+        const copiedNodes = nodes.filter((n) => idSet.has(n.id)).map((n) => JSON.parse(JSON.stringify(n)) as CanvasNodeData)
+        // 两端都在选中集里的连线 → 副本之间重建；外部节点 → 选中节点的入边 → 副本保持指向同一外部上游
+        const copiedEdges = edges
+          .filter((ed) => idSet.has(ed.from) && idSet.has(ed.to))
+          .map((ed) => JSON.parse(JSON.stringify(ed)) as Edge)
+        const copiedIncoming = edges
+          .filter((ed) => !idSet.has(ed.from) && idSet.has(ed.to))
+          .map((ed) => JSON.parse(JSON.stringify(ed)) as Edge)
+        clipboardRef.current = { nodes: copiedNodes, edges: copiedEdges, incoming: copiedIncoming }
         pasteTick.current = 0
-        toast(`已复制 ${clipboardRef.current.length} 个节点`, 'ok')
+        const kept = copiedEdges.length + copiedIncoming.length
+        toast(`已复制 ${copiedNodes.length} 个节点${kept ? ` + ${kept} 条连线` : ''}`, 'ok')
         return
       }
       if (mod && k === 'v') {
         e.preventDefault()
-        if (!clipboardRef.current.length) return
+        const clip = clipboardRef.current
+        if (!clip.nodes.length) return
         const rect = areaRef.current?.getBoundingClientRect()
         const mx = rect ? (mouseRef.current.x - rect.left - stateRef.current.view.x) / stateRef.current.view.k : 0
         const my = rect ? (mouseRef.current.y - rect.top - stateRef.current.view.y) / stateRef.current.view.k : 0
-        const minX = Math.min(...clipboardRef.current.map((n) => n.x))
-        const minY = Math.min(...clipboardRef.current.map((n) => n.y))
+        const minX = Math.min(...clip.nodes.map((n) => n.x))
+        const minY = Math.min(...clip.nodes.map((n) => n.y))
         const off = pasteTick.current * 28
         pasteTick.current += 1
         pushHistory()
-        const copies = clipboardRef.current.map((n, i) => ({
-          ...(JSON.parse(JSON.stringify(n)) as CanvasNodeData),
-          id: uid('n'),
-          x: mx + (n.x - minX) + off,
-          y: my + (n.y - minY) + off,
-          seq: nextSeq(nodes) + i,
-          assetPath: undefined,
-          assetName: undefined,
-          assetWidth: undefined,
-          assetHeight: undefined,
-          status: 'idle' as const,
-          progress: 0
-        }))
-        commit((l) => [...l, ...copies])
-        setMultiSelected(new Set(copies.map((c) => c.id)))
-        setSelected(copies.length === 1 ? copies[0].id : null)
-        toast(`已粘贴 ${copies.length} 个节点`, 'ok')
-        return
-      }
-      if (mod && k === 'd') {
-        e.preventDefault()
-        const ids = multiSelected.size ? [...multiSelected] : selected ? [selected] : []
-        if (!ids.length) return
-        pushHistory()
-        const copies = nodes
-          .filter((n) => ids.includes(n.id))
-          .map((n, i) => ({
+        const idMap = new Map<string, string>()
+        const seqBase = nextSeq(stateRef.current.nodes)
+        const copies = clip.nodes.map((n, i) => {
+          const newId = uid('n')
+          idMap.set(n.id, newId)
+          return {
             ...(JSON.parse(JSON.stringify(n)) as CanvasNodeData),
-            id: uid('n'),
-            x: n.x + 40,
-            y: n.y + 40,
-            seq: nextSeq(nodes) + i,
+            id: newId,
+            x: mx + (n.x - minX) + off,
+            y: my + (n.y - minY) + off,
+            seq: seqBase + i,
             assetPath: undefined,
             assetName: undefined,
             assetWidth: undefined,
             assetHeight: undefined,
             status: 'idle' as const,
             progress: 0
-          }))
-        commit((l) => [...l, ...copies])
+          }
+        })
+        // 保持连线：
+        //  内部边 → 两端 id 都换成新副本；入边（外部 → 选中）→ 仍从同一个外部节点连到新副本
+        const existingIds = new Set(stateRef.current.nodes.map((n) => n.id))
+        const newEdges: Edge[] = [
+          ...clip.edges
+            .filter((ed) => idMap.has(ed.from) && idMap.has(ed.to))
+            .map((ed) => ({ id: uidEdge(), from: idMap.get(ed.from) as string, to: idMap.get(ed.to) as string, ...(ed.kind ? { kind: ed.kind } : {}) })),
+          ...clip.incoming
+            .filter((ed) => existingIds.has(ed.from) && idMap.has(ed.to))
+            .map((ed) => ({ id: uidEdge(), from: ed.from, to: idMap.get(ed.to) as string, ...(ed.kind ? { kind: ed.kind } : {}) }))
+        ]
+        const nextNodes = [...stateRef.current.nodes, ...copies]
+        const nextEdges = [...stateRef.current.edges, ...newEdges]
+        stateRef.current = { ...stateRef.current, nodes: nextNodes, edges: nextEdges }
+        setNodes(nextNodes)
+        setEdges(nextEdges)
+        persist(nextNodes, nextEdges, stateRef.current.view)
         setMultiSelected(new Set(copies.map((c) => c.id)))
         setSelected(copies.length === 1 ? copies[0].id : null)
+        toast(`已粘贴 ${copies.length} 个节点${newEdges.length ? ` + 保持 ${newEdges.length} 条连线` : ''}`, 'ok')
+        return
+      }
+      if (mod && k === 'd') {
+        e.preventDefault()
+        const ids = multiSelected.size ? [...multiSelected] : selected ? [selected] : []
+        if (!ids.length) return
+        const idSet = new Set(ids)
+        pushHistory()
+        const idMap = new Map<string, string>()
+        const seqBase = nextSeq(stateRef.current.nodes)
+        const copies = stateRef.current.nodes
+          .filter((n) => idSet.has(n.id))
+          .map((n, i) => {
+            const newId = uid('n')
+            idMap.set(n.id, newId)
+            return {
+              ...(JSON.parse(JSON.stringify(n)) as CanvasNodeData),
+              id: newId,
+              x: n.x + 40,
+              y: n.y + 40,
+              seq: seqBase + i,
+              assetPath: undefined,
+              assetName: undefined,
+              assetWidth: undefined,
+              assetHeight: undefined,
+              status: 'idle' as const,
+              progress: 0
+            }
+          })
+        // Ctrl+D 同样保持连线：内部边绑到新副本，外部→选中的入边仍指回同一上游
+        const newEdges: Edge[] = [
+          ...stateRef.current.edges
+            .filter((ed) => idMap.has(ed.from) && idMap.has(ed.to))
+            .map((ed) => ({ id: uidEdge(), from: idMap.get(ed.from) as string, to: idMap.get(ed.to) as string, ...(ed.kind ? { kind: ed.kind } : {}) })),
+          ...stateRef.current.edges
+            .filter((ed) => !idSet.has(ed.from) && idMap.has(ed.to))
+            .map((ed) => ({ id: uidEdge(), from: ed.from, to: idMap.get(ed.to) as string, ...(ed.kind ? { kind: ed.kind } : {}) }))
+        ]
+        const nextNodes = [...stateRef.current.nodes, ...copies]
+        const nextEdges = [...stateRef.current.edges, ...newEdges]
+        stateRef.current = { ...stateRef.current, nodes: nextNodes, edges: nextEdges }
+        setNodes(nextNodes)
+        setEdges(nextEdges)
+        persist(nextNodes, nextEdges, stateRef.current.view)
+        setMultiSelected(new Set(copies.map((c) => c.id)))
+        setSelected(copies.length === 1 ? copies[0].id : null)
+        toast(`已原地复制 ${copies.length} 个节点${newEdges.length ? ` + 保持 ${newEdges.length} 条连线` : ''}`, 'ok')
         return
       }
       if (mod && k === 'g') {

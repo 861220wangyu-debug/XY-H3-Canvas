@@ -7,6 +7,8 @@ import { checkCanvas, formatIssues } from '../../lib/canvas-check'
 import { fileTitle, parseScript, scriptDigest, type ScriptParse } from '../../lib/script-parse'
 import type { CanvasNodeData } from './CanvasNode'
 import type { CanvasEdge } from '../../lib/canvas-core'
+import { DramaStudio } from './DramaStudio'
+import { createPortal } from 'react-dom'
 
 interface Turn {
   role: 'user' | 'assistant'
@@ -101,6 +103,26 @@ const SKILL_HINTS: Array<{ id: string; words: string[] }> = [
   {
     id: 'library/novel-storyboard',
     words: ['分镜', '剧本', '镜头表', 'storyboard', '节拍', '一场', '一幕']
+  },
+  {
+    id: 'library/short-drama-factory',
+    words: ['短剧', '短剧工厂', '立项', '大纲', '钩子', '卡点', '剧本医生', '改本子', '黄金三秒', '红果', '情绪过山车', '分集']
+  },
+  {
+    id: 'library/novel-characters',
+    words: ['人物设定', '角色设定', '角色表', '人物小传', '定妆', '三视图', '角色参考']
+  },
+  {
+    id: 'library/novel-art',
+    words: ['美术设定', '场景设定', '道具设定', '美术资产', '资产设定', '场景图']
+  },
+  {
+    id: 'library/novel-script',
+    words: ['写剧本', '分场', '台词本', '剧本正文']
+  },
+  {
+    id: 'library/novel-staging',
+    words: ['走位', '站位', '场面调度', '调度']
   }
 ]
 
@@ -126,9 +148,13 @@ async function buildSkillTail(text: string): Promise<string> {
   const index = await loadSkillIndex()
   const pipeline = await loadSkill()
   const pick = pickSkill(text, index)
-  const extra = pick ? await readSkillFile(pick, 'SKILL.md', 5200) : ''
+  const extra = pick ? await readSkillFile(pick, 'SKILL.md', 9000) : ''
   const head = pick ? `\n\n--- 本次适用的创作规范（${pick.split('/').pop()}）---\n${extra}` : ''
-  return `${pipeline ? `\n\n--- 内置 skill（画布流程手册）---\n${pipeline}` : ''}${head}`
+  const idxText = index
+    .map((s) => `- ${s.id}: ${s.title}${s.desc ? ` — ${s.desc.slice(0, 110)}` : ''}`)
+    .join('\n')
+  const indexBlock = idxText ? `\n\n--- 内置技能库索引（需要细则时可在回复里直接引用这些技能的规范；完整流水线请点右上角「短剧工厂」）---\n${idxText}` : ''
+  return `${pipeline ? `\n\n--- 内置 skill（画布流程手册）---\n${pipeline}` : ''}${head}${indexBlock}`
 }
 
 /**
@@ -163,6 +189,8 @@ export function CanvasAgent({
   const [script, setScript] = useState<(ScriptParse & { path: string }) | null>(null)
   const [showShots, setShowShots] = useState(false)
   const [dragOver, setDragOver] = useState(false)
+  /** 短剧工厂 0→1 流水线工作台 */
+  const [dramaOpen, setDramaOpen] = useState(false)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -315,6 +343,12 @@ export function CanvasAgent({
       toast(llmMissingHint(), 'warn')
       return
     }
+    // 多轮对话记忆：把最近几轮带给模型（只带正文，裁剪到 600 字/轮，避免上下文膨胀）
+    const history = turns
+      .filter((t) => t.text && !t.text.startsWith('⚠️'))
+      .slice(-12)
+      .map((t) => `${t.role === 'user' ? '用户' : '助手'}：${t.text.slice(0, 600)}`)
+      .join('\n')
     setInput('')
     setTurns((prev) => [...prev, { role: 'user', text }])
     setBusy(true)
@@ -330,6 +364,7 @@ export function CanvasAgent({
         skill +
         `\n\n${canvasSummary(nodes, selectedId ?? undefined)}` +
         `\n\n画布连线共 ${edges.length} 条；Tela 后端${telaOnline ? '在线' : '离线（不要建议马上跑生成）'}。` +
+        (history ? `\n\n【此前对话（按时间顺序，最新在后）】\n${history}` : '') +
         attachedTail
       const r = await callLlm({ system, user: text, json: true, temperature: 0.15, maxTokens: 3000 })
       const parsed = parseAgentReply(extractJson(r.text))
@@ -420,20 +455,20 @@ export function CanvasAgent({
         <span className="text-[10.5px] text-white/30">{nodes.length} 节点</span>
         <div className="ml-auto flex items-center gap-0.5">
           <button
+            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-[#8ff5dd] hover:bg-[#4df2c8]/10"
+            title="短剧工厂 0→1：故事/剧本 → 大纲 → 资产提示词 → 分镜提示词 → 铺成画布（阶段式确认）"
+            onClick={() => setDramaOpen(true)}
+          >
+            <Icon name="film" size={12} />
+            短剧工厂
+          </button>
+          <button
             className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-white/45 hover:bg-white/8 hover:text-white"
             title="本地规则体检：空提示词、断链、参数冲突（不调模型）"
             onClick={runCheck}
           >
             <Icon name="check" size={12} />
             体检
-          </button>
-          <button
-            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-white/45 hover:bg-white/8 hover:text-white"
-            title="导入剧本（md / txt），本地切镜后交给 Agent 铺成画布"
-            onClick={() => void importScript()}
-          >
-            <Icon name="film" size={12} />
-            剧本
           </button>
           <button
             className="flex h-7 w-7 items-center justify-center rounded-md text-white/35 hover:bg-white/8 hover:text-white"
@@ -658,6 +693,19 @@ export function CanvasAgent({
           </div>
         </div>
       </div>
+      {/* 根面板有 backdrop-filter，会把 fixed 后代限制在面板内；用 portal 挂到 body 才能全屏居中 */}
+      {dramaOpen
+        ? createPortal(
+            <DramaStudio
+              onClose={() => setDramaOpen(false)}
+              onApply={onApply}
+              projectId={projectId}
+              config={config}
+              attachment={script}
+            />,
+            document.body
+          )
+        : null}
     </div>
   )
 }

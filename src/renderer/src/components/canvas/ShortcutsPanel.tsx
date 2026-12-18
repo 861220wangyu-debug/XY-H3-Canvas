@@ -22,9 +22,9 @@ const COLUMNS: Array<{ title: string; items: Shortcut[] }> = [
       { label: '连线', keys: ['Ctrl', 'L'], desc: '从选中节点接出一个下游节点并自动连好' },
       { label: '切断连线', keys: ['双击', '连线'], desc: '双击画布上的连线本体即可断开（线上不再放切断按钮）' },
       { label: '多选', keys: ['Shift', '点选'], desc: '按住 Shift 逐个点节点加入多选，也可以直接框选；拖其中任一个会整批移动' },
-      { label: '复制', keys: ['Ctrl', 'C'], desc: '把选中节点（可多选）存进剪贴板' },
-      { label: '粘贴', keys: ['Ctrl', 'V'], desc: '粘到鼠标位置，连续粘贴自动错开 28px' },
-      { label: '复制节点和连线', keys: ['Ctrl', 'D'], desc: '原地复制一份（偏移 40px），不复制连线' },
+      { label: '复制', keys: ['Ctrl', 'C'], desc: '把选中节点（可多选）连同它们之间的连线存进剪贴板' },
+      { label: '粘贴', keys: ['Ctrl', 'V'], desc: '粘到鼠标位置，连续粘贴自动错开 28px；副本之间保持原连线' },
+      { label: '复制节点和连线', keys: ['Ctrl', 'D'], desc: '原地复制一份（偏移 40px），副本之间保持原连线' },
       { label: '生成', keys: ['Ctrl', 'Enter'], desc: '按选中节点的提示词提交本地 ComfyUI 任务' },
       { label: '新建节点', keys: ['Tab'], desc: '在鼠标位置弹出节点选择菜单' },
       { label: '节点复制', keys: ['Alt', '拖动节点'], desc: '按住 Alt 拖节点 = 复制一份再拖走（副本不带生成结果）' }

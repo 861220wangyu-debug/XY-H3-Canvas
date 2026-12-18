@@ -4,30 +4,28 @@ import path from 'node:path'
 /**
  * 画布侧「预览桥」——只写进 Tela 的 .venv\Lib\site-packages，不碰 studio/ 下任何文件、不改签名清单。
  *
- * 背景：Studio 在 studio/core/config_store.py 的 _tela_runtime_env() 里把 TELA_PREVIEW_PROTO 硬编码成
- * "ansi"（终端半块字符画，40 列 × 12 行 → 80×48 像素，且 4 MP 这类大图采样期间只有暗棋盘占位；
- * 真帧要到采样末尾才随 ANSI 出来）。画布要的是之前的 kitty 真帧（TAEH3 解码，256×146）。
+ * 背景（v2）：
+ *  1) Studio 在 _tela_runtime_env() 里把 TELA_PREVIEW_PROTO 硬编码成 ansi；视频任务画布要 kitty 真帧
+ *     （TAEH3 解码，256×144）。这里把该 env 改成 kitty。
+ *  2) 图片任务：TAEH3 在图片 / 4MP+ 大图上不做逐步解码，Studio 下发的 --preview on 在大图采样期间只有
+ *     暗色占位（无画面信息）。实测 --preview linear 才会每步输出 latent 线性投影的 ANSI 彩色块。
+ *     所以在已加载的 resolver 上包一层：is_image=True 且没关预览时返回 "linear"；视频/换人保持 TAEH3。
  *
- * 做法：在 venv 的 site-packages 放一个 .pth + 一个小模块，用 Python 的 import hook 包住
- * studio.app 的加载：等官方模块执行完后，把 studio.app 上的 _tela_runtime_env 包一层——
- * 只把返回 dict 里的 TELA_PREVIEW_PROTO 改成 "kitty"，其余环境变量（TELA_MODELS 等）原样保留。
- *
- *   - Studio 文件（含未被签名的 config_store.py）一个字节都不改 → verify_studio_integrity 仍 ok；
- *   - Studio 升级替换 studio/ 时，这个 venv 里的桥不会被覆盖；
- *   - 若未来 Studio 把私有函数 _tela_runtime_env 改名，wrapper 只是装不上（Studio 照常按 ansi 跑），
- *     画布 service.ts 里仍保留 ANSI HUD → PNG 的映射兜底。
+ * 做法：site-packages 里放 .pth + 本模块，import hook 包住 studio.app / studio.compilers.* 的加载。
+ * 不改 Studio 源码 → verify_studio_integrity 仍 ok；Studio 升级不覆盖 venv 里的桥。
  */
 
 const MODULE_FILE = 'h3_canvas_preview_bridge.py'
 const PTH_FILE = 'h3_canvas_preview_bridge.pth'
-const BRIDGE_VERSION = '1'
+const BRIDGE_VERSION = '2'
 
 const PY_SOURCE = `# -*- coding: utf-8 -*-
-"""H3-Canvas preview bridge (managed by H3-Canvas; lives in the Tela venv, NOT in Studio source).
+"""H3-Canvas preview bridge v${BRIDGE_VERSION} (managed by H3-Canvas; lives in Tela venv, NOT in Studio source).
 
-Studio hard-codes TELA_PREVIEW_PROTO=ansi in _tela_runtime_env(); the canvas wants kitty graphics
-frames (real TAEH3 pictures) for the node preview. This import hook wraps studio.app._tela_runtime_env
-and flips only that env key at call time. No Studio file is modified.
+1) Forces TELA_PREVIEW_PROTO=kitty for TAEH3 true frames (video/swap).
+2) For IMAGE jobs, forces --preview linear (latent colour-block HUD) because TAEH3 produces no
+   stepwise frames for images/large images. Video/swap preview stays on TAEH3.
+No Studio file is modified.
 """
 import sys
 import importlib.machinery
@@ -35,6 +33,8 @@ import importlib.machinery
 BRIDGE_VERSION = '${BRIDGE_VERSION}'
 _TARGET = 'TELA_PREVIEW_PROTO'
 _VALUE = 'kitty'
+_PREVIEW_LINEAR_MODULES = ('studio.compilers.specs_features', 'studio.compilers.pipelines')
+_TARGETS = ('studio.app',) + _PREVIEW_LINEAR_MODULES
 
 
 def _wrap(orig):
@@ -54,6 +54,41 @@ def _wrap(orig):
     return _tela_runtime_env
 
 
+def _wrap_preview_resolver(orig):
+    if getattr(orig, '_h3_linear_bridge', False):
+        return orig
+
+    def _resolve_preview_cli_value(cfg, scan=None, tela_caps=None, *, is_image=False, _orig=orig):
+        try:
+            if is_image:
+                pm = ''
+                if isinstance(cfg, dict):
+                    pm = str(cfg.get('preview_mode') or '').lower()
+                if pm == 'off':
+                    return 'off'
+                # images: latent linear preview (ANSI colour blocks updating each step).
+                return 'linear'
+        except Exception:
+            pass
+        return _orig(cfg, scan=scan, tela_caps=tela_caps, is_image=is_image)
+
+    _resolve_preview_cli_value._h3_linear_bridge = True
+    return _resolve_preview_cli_value
+
+
+def _patch_preview_resolvers():
+    for name in _PREVIEW_LINEAR_MODULES:
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        try:
+            orig = getattr(mod, 'resolve_preview_cli_value', None)
+            if callable(orig) and not getattr(orig, '_h3_linear_bridge', False):
+                setattr(mod, 'resolve_preview_cli_value', _wrap_preview_resolver(orig))
+        except Exception:
+            pass
+
+
 def _patch_loaded_studio_modules():
     for name in list(sys.modules.keys()):
         if name != 'studio.app' and not str(name).startswith('studio.'):
@@ -67,6 +102,7 @@ def _patch_loaded_studio_modules():
                 setattr(mod, '_tela_runtime_env', _wrap(orig))
         except Exception:
             pass
+    _patch_preview_resolvers()
 
 
 class _H3LoaderWrapper:
@@ -81,6 +117,7 @@ class _H3LoaderWrapper:
         self._orig.exec_module(module)
         try:
             _patch_loaded_studio_modules()
+            _patch_preview_resolvers()
         except Exception:
             pass
 
@@ -90,7 +127,7 @@ class _H3LoaderWrapper:
 
 class _H3Finder:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != 'studio.app':
+        if fullname not in _TARGETS:
             return None
         try:
             sys.meta_path.remove(self)
@@ -118,6 +155,10 @@ def install():
         if any(isinstance(f, _H3Finder) for f in sys.meta_path):
             return True
         sys.meta_path.insert(0, _H3Finder())
+        try:
+            _patch_preview_resolvers()
+        except Exception:
+            pass
         return True
     except Exception:
         return False

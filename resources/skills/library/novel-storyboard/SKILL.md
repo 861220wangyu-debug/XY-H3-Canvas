@@ -188,3 +188,9 @@ node {baseDir}/scripts/selftest.mjs
 ## 自带样例
 
 `{baseDir}/examples/渡口-storyboard.json`：《渡口》第 1 集完整分镜——10 段 34 切认领剧本全部 35 拍，平均 3.5 秒一切，共 119 秒 / 目标 120 秒，2 个生成批次，每段带完整的 H3 视频提示词（多图对齐 + 切点时刻全部对账通过）。当质量基准，也是自测夹具。
+
+---
+
+## H3-Canvas 内置约定（语言，优先级最高）
+
+在本画布内使用本技能时：分镜标题、场次/镜头说明、人物动作、声音与音乐描述、以及每段 H3 视频 prompt 的正文一律用【中文】书写；只有 JSON 键名/枚举/id 与 H3 必需的技术标记保留英文（段首结构键 subject_definitions: / summary: / retention_analysis: / detailed_description: / overall_soundscape: / non_diegetic_music: 或三段式结构键、<Subject N> / <Picture N>、(S1) says: <d>[Chinese] …</d>、[Shot k] 时间码）。本约定覆盖技能正文里默认英文 prompt 的写法。

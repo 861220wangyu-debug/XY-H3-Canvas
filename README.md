@@ -14,7 +14,7 @@
 
 ## 下载即用
 
-不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.3.0），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.3.1），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
 
 每个版本都在 Release 页留了更新日志，想回退旧版直接下历史版本即可。
 
@@ -58,6 +58,8 @@
 ### AI 协作
 
 - 画布 Agent：用一句话描述要什么场景，直接给可用的提示词或分镜脚本
+- 短剧工厂 0→1 流水线（Agent 面板右上角「短剧工厂」）：故事梗概/剧本 → 大纲 → 角色/场景/道具资产提示词 → 分集分镜与 H3 视频提示词 → 一次铺成资产图节点 + 分镜视频节点 + 引用连线 + 编组；每阶段产出可编辑 JSON 并确认后再进下一步
+- 内置技能库：short-drama-factory（短剧工厂 v5.1）+ novel-outline / characters / art / script / storyboard / staging 全套，外加 H3 提示词、表演、运镜、图像提示词、资产清单等创作规范；Agent 会按对话内容自动挂载对应技能，并把最近几轮对话带入上下文
 - 节点内 AI 改写：选中文本节点，一键按 H3 规则重写镜头描述
 - AI 整理分镜：把素材整理成可直接拍摄的分镜脚本（镜号、时长、景别、画面、运镜、台词）
 

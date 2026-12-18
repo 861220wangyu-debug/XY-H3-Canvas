@@ -26,6 +26,8 @@ export interface HudImage {
    * 解码出来就是「预览标签有、画面全黑」。这类帧没有画面信息，不该当成预览发出去。
    */
   blank: boolean
+  /** blank 帧做过自动色阶拉伸（潜空间线性投影 / 大图没有逐步 TAE 时的“暗色块”）：可以当早期预览发出去 */
+  boosted?: boolean
 }
 
 /** 全图亮度跨度小于这个值就认为没有画面（真实成片跨度在 200 以上） */
@@ -40,6 +42,31 @@ function lumaSpan(rgba: Buffer): number {
     if (l > hi) hi = l
   }
   return hi - lo
+}
+
+/** 对低动态范围帧做逐通道自动色阶：把暗部 latents 的细微色差拉伸到 0..255，用于“潜空间实时预览” */
+function boostLevels(rgba: Buffer): Buffer | null {
+  const lo = [255, 255, 255]
+  const hi = [0, 0, 0]
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c += 1) {
+      const v = rgba[i + c]
+      if (v < lo[c]) lo[c] = v
+      if (v > hi[c]) hi[c] = v
+    }
+  }
+  let any = false
+  for (let c = 0; c < 3; c += 1) if (hi[c] - lo[c] >= 1) any = true
+  if (!any) return null
+  const out = Buffer.alloc(rgba.length)
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c += 1) {
+      const range = hi[c] - lo[c]
+      out[i + c] = range < 1 ? rgba[i + c] : Math.max(0, Math.min(255, Math.round(((rgba[i + c] - lo[c]) * 255) / range)))
+    }
+    out[i + 3] = 255
+  }
+  return out
 }
 
 export function hudToPng(lines: string[], ratio?: number): HudImage | null {
@@ -59,10 +86,16 @@ export function hudToPng(lines: string[], ratio?: number): HudImage | null {
   }
   if (rows.length === 0) return null
 
+  // linear 预览 HUD 会在画面下方多一行状态文字（只有 2 个色块）；以前按最短行取宽会把整帧压成 2 列，
+  // 结果 60×8 被 service 的 height<24 过滤掉。先丢掉明显稀疏的状态行（少于最宽行的一半），画面本体行保留。
+  const maxCols = Math.max(...rows.map((r) => r.length))
+  const body0 = rows.filter((r) => r.length >= Math.max(4, Math.floor(maxCols * 0.5)))
+  if (!body0.length) return null
+
   // tela 的 HUD 画面左右各有 1 列固定色边框（终端留白），拉伸到节点框后会变成一条亮竖线。
   // 整列同色、且与相邻列不同色时判为边框，裁掉。
   const cellKey = (c: Cell | undefined): string => (c ? `${c.top.join(',')}|${c.bottom.join(',')}` : '')
-  let body = rows
+  let body = body0
   // 最多裁 3 列，防呆：真实画面边缘若恰好是纯色也不会一路裁空
   for (let i = 0; i < 3 && body[0].length > 2; i += 1) {
     const first = cellKey(body[0][0])
@@ -117,14 +150,28 @@ export function hudToPng(lines: string[], ratio?: number): HudImage | null {
       rgba[botIdx + 3] = 255
     })
   })
+  // 大画幅（4MP+）引擎不做逐步 TAEH3 解码，采样期间 HUD 只是 latent 的线性投影（一片暗色块，luma 跨度 < 20）。
+  // 以前这种帧被判为 blank 丢弃 → 图片生成时预览一直空白。现在把暗部自动色阶拉开，作为“潜空间实时预览”提前发出去；
+  // 之后有 TAEH3 真帧（kitty / 末尾 ANSI）到达时照旧覆盖它。
+  const rawSpan = lumaSpan(rgba)
+  let send: Buffer = rgba
+  let boosted = false
+  if (rawSpan < BLANK_SPAN) {
+    const lit = boostLevels(rgba)
+    if (lit) {
+      send = lit
+      boosted = true
+    }
+  }
   // 原始字符画每格只有上下 2 像素，直接拉伸会有硬块/切割感；先做一次 2× 双线性，
   // 让浏览器放大时过渡更连续（分辨率不变差，只是把插值放在这里做）
-  const up = upscale2x(width, height, rgba)
+  const up = upscale2x(width, height, send)
   return {
     width: width * 2,
     height: height * 2,
     png: encodePng(width * 2, height * 2, up),
-    blank: lumaSpan(rgba) < BLANK_SPAN
+    blank: rawSpan < BLANK_SPAN,
+    boosted
   }
 }
 

@@ -9,7 +9,8 @@
 param(
   [string]$StudioTag = 'v0.5.4',
   [string]$EngineTag = 'v0.5.24',
-  [string]$EngineAsset = 'tela-windows-x86_64-cu134.zip'
+  [string]$EngineAsset = 'tela-windows-x86_64-cu134.zip',
+  [switch]$Installer
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -48,6 +49,11 @@ if (Test-Path (Join-Path $root 'resources\effects')) {
 if (Test-Path (Join-Path $root 'resources\motions')) {
   Copy-Item (Join-Path $root 'resources\motions') (Join-Path $stage 'resources\motions') -Recurse -Force
   Write-Host '  · resources/motions'
+}
+if (Test-Path (Join-Path $root 'resources\skills')) {
+  # 内置 Agent 技能库（含短剧工厂 / novel-* 流水线技能）：必须进 app.asar，否则打包版 Agent 读不到
+  Copy-Item (Join-Path $root 'resources\skills') (Join-Path $stage 'resources\skills') -Recurse -Force
+  Write-Host '  · resources/skills（内置技能库 -> app.asar）'
 }
 Write-Host '[3/8] 打包 app.asar'
 if (-not (Test-Path $dist)) { New-Item -ItemType Directory -Force -Path $dist | Out-Null }
@@ -226,7 +232,9 @@ Write-Host '[8/8] 编译 NSIS 安装程序（可选）并生成 zip 发行包'
 $makensis = 'C:\Users\Administrator\AppData\Local\electron-builder\Cache\nsis\nsis-3.0.4.1\Bin\makensis.exe'
 $nsiSrc = Join-Path $root 'scripts\h3-installer.nsi'
 $payload = Join-Path $root 'dist\payload'
-if (-not (Test-Path $makensis)) {
+if (-not $Installer) {
+  Write-Host '  · 默认跳过 NSIS 安装程序（发行包以 zip 为准；需要 exe 安装器时加 -Installer）'
+} elseif (-not (Test-Path $makensis)) {
   Write-Host "  · 跳过 NSIS：未找到 makensis（$makensis）"
 } elseif (-not (Test-Path $nsiSrc)) {
   Write-Host "  · 跳过 NSIS：未找到 $nsiSrc"

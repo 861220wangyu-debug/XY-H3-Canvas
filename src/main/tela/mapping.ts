@@ -68,13 +68,6 @@ function stripStaleLora(lora: string, _submode: string | undefined, fromRecipe: 
   return lora
 }
 
-/** 图片底座（H3-Image / Moss 静帧 SFT）在 checkpoint 内嵌 6 步 PDD，官方要求省略 steps/sampler/shift。 */
-function usesEmbeddedPdd(gen: NodeGen): boolean {
-  const ck = String(gen.recipeParams?.checkpoint ?? '').trim().toLowerCase()
-  if (!ck || ck === 'auto') return true // 空/auto = 交给后端挑，后端挑的就是 image 底座
-  return ck.includes('image')
-}
-
 /**
  * 配方参数合并：配方里的 knots / spark / window 等原样透传，Sigmas 与步数的优先级**按后端的来**。
  *
@@ -88,18 +81,9 @@ function applyRecipeBits(
   gen: NodeGen,
   kind: 'video' | 'image' | 'swap'
 ): void {
-  if (kind === 'image' && usesEmbeddedPdd(gen)) {
-    // 静帧：官方明确 omit --steps/--sampler/--shift，任何覆盖都会让细节变软
-    body.steps = 0
-    body.sampler = 'auto'
-  }
+  // 图片不再强制清零 steps/sampler/Sigmas：用户显式设了步数(>0)或采样器时照发 --steps/--sampler（后端 tela 支持，
+  // 实测自定义 --steps 可以正常出图）；steps=0 / sampler=auto 时后端仍按图片底座内嵌的 6 步 PDD 默认走。
   Object.assign(body, recipeBits(gen))
-  if (kind === 'image' && usesEmbeddedPdd(gen)) {
-    // 配方同样不能给内嵌 PDD 底座塞步数/采样器/Sigmas
-    body.steps = 0
-    body.sampler = 'auto'
-    delete body.knots
-  }
   const knotList =
     typeof body.knots === 'string' ? body.knots.split(',').filter((s) => s.trim()) : []
   if (knotList.length >= 2) {
@@ -465,15 +449,14 @@ function capImageUpscale(body: TelaImageRequest): void {
 
 export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaImageRequest {
   const images = refs.images.filter(Boolean)
-  const embeddedPdd = usesEmbeddedPdd(gen)
   const body: TelaImageRequest = {
     prompt,
     prompt_neg: gen.negative || '',
     image_submode: (gen.submode === 'inpaint' ? 'inpaint' : 'standard') as TelaImageRequest['image_submode'],
     aspect: gen.aspect === 'auto' ? '16:9' : gen.aspect || '16:9',
     megapixels: imageMp(gen.mp),
-    sampler: embeddedPdd ? 'auto' : gen.sampler || 'auto',
-    steps: embeddedPdd ? 0 : Number.isFinite(gen.steps) ? gen.steps : 0,
+    sampler: gen.sampler || 'auto',
+    steps: Number.isFinite(gen.steps) ? Math.max(0, Math.round(Number(gen.steps))) : 0,
     cfg: Number.isFinite(gen.cfg) ? gen.cfg : 1,
     denoise: gen.denoise ?? 0.75,
     seed: Number.isFinite(gen.seed) ? gen.seed : -1,

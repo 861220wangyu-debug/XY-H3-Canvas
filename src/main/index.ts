@@ -294,7 +294,8 @@ function registerIpc(): void {
    * 内置 Agent 技能库：resources/skills 下一层/两层目录各算一个技能。
    * 渲染层只能按 id + 相对文件名读，读不到目录外的东西。
    */
-  const SKILL_TEXT_EXT = /^\S+\.(md|markdown|txt)$/i
+  // 技能的可读文件类型：Markdown 说明 + 短剧工厂附带的脚本 / 结构化示例（只暴露白名单内的纯文本）
+  const SKILL_TEXT_EXT = /^\S+\.(md|markdown|txt|py|mjs|json)$/i
   const skillBase = (): string => path.join(app.getAppPath(), 'resources', 'skills')
 
   const skillMeta = (md: string, fallback: string): { title: string; desc: string } => {
@@ -360,7 +361,7 @@ function registerIpc(): void {
           return
         }
         for (const it of items) {
-          if (files.length >= 16) return
+          if (files.length >= 240) return
           const rel = pre ? `${pre}/${it.name}` : it.name
           if (it.isDirectory()) {
             if (left > 0) walk(path.join(d, it.name), rel, left - 1)
@@ -369,7 +370,8 @@ function registerIpc(): void {
           }
         }
       }
-      walk(abs, '', 2)
+      walk(abs, '', 3)
+      files.sort()
       const meta = skillMeta(md, sub.name)
       out.push({ id, title: meta.title, desc: meta.desc, files })
     }

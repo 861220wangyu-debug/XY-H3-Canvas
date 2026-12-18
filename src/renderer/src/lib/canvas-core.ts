@@ -46,8 +46,11 @@ export function contextInputNodes<T extends { id: string; kind: string; assetPat
   nodes: T[],
   edges: CanvasEdge[]
 ): T[] {
+  // 连线画出来时上游可能还没有产物（例如短剧工厂一次建的「空资产图 → 分镜节点」），当时只能记为 lineage；
+  // 一旦上游后来生成了图片/视频/文本，它已经是 resourceKindOf !== null 的内容节点，对下游就应算 input 参考。
+  // 否则视觉上有连线，runNode 却拿不到任何 ref → 多参模式报“请至少添加 1 个参考素材”。
   return edges
-    .filter((e) => (e.kind ?? 'input') === 'input' && e.to === nodeId)
+    .filter((e) => e.to === nodeId)
     .map((e) => nodes.find((n) => n.id === e.from))
     .filter((n): n is T => !!n && resourceKindOf(n) !== null)
 }

@@ -153,9 +153,6 @@ function NodeCardBase({
   // 节点宽统一（340），高度按素材自身宽高比算：同比例的素材不管原分辨率多大，落在画布上一样大。
   const h = node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
   const isBusy = node.status === 'running'
-  // 4 MP 档（2560×1440 起）引擎不做逐步 TAE 解码，预览帧要到采样末尾才出现，
-  // 采样中显示的"色块"其实只是 latent 线性投影。这种画幅换一句文案，别让人以为预览坏了。
-  const heavyPreview = Number(String(node.tela?.mp ?? '').replace(/[^0-9.]/g, '')) >= 3
   // 进度环：0..1 归一，跑满一圈即 100%；圆角半径跟节点框（rounded-[10px]）对齐，矮节点自动收小
   const pct = Math.max(0, Math.min(1, node.progress ?? 0))
   const ringR = Math.max(2, Math.min(9, Math.min(node.w, h) / 2 - 2))
@@ -301,13 +298,6 @@ function NodeCardBase({
             </div>
           ) : (
             <EmptyPlaceholder kind={node.kind} />
-          )}
-
-          {/* 首帧还没到的那几秒：说清楚现在画面是参考图，别让人以为预览坏了 */}
-          {isBusy && !preview && (node.kind === 'video' || node.kind === 'image') && (
-            <span className="pointer-events-none absolute bottom-2 right-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white/55">
-              {heavyPreview ? '4MP 大图 · 预览帧出现较慢' : '等待 TAEH3 首帧…'}
-            </span>
           )}
 
           {/* Tela 生成中预览已在上面顶替内容区，这里不再叠一层 */}
