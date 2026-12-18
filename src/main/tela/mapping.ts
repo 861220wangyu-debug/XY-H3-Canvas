@@ -136,6 +136,10 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
     if (Number.isFinite(gen.latentUpscalerScale) && Number(gen.latentUpscalerScale) > 0) {
       out.latent_upscaler_scale = gen.latentUpscalerScale
     }
+    // 精炼步数（Studio latent_upscaler_steps → CLI :steps=1|2）：只在显式选了 1/2 时发，0/空交给引擎自动拆
+    if (Number.isFinite(gen.latentUpscalerSteps) && Number(gen.latentUpscalerSteps) > 0) {
+      out.latent_upscaler_steps = Math.min(2, Math.max(1, Math.round(Number(gen.latentUpscalerSteps))))
+    }
     // 目标尺寸走 studio 的 latent_upscaler_size（32 对齐的 "WxH"），空则仍由 scale 推导
     const luSize = (gen.latentUpscalerSize ?? '').trim()
     if (/^\s*\d{2,5}\s*[x×*]\s*\d{2,5}\s*$/i.test(luSize)) out.latent_upscaler_size = luSize.replace(/[×*]/g, 'x')
@@ -155,9 +159,11 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
     }
   }
 
-  // 生成后像素超分（视频/图片通用）：面板勾了就把整套 --upscaler 参数发出去
+  // 生成后像素超分（视频/图片通用）：面板勾了就把整套 --upscaler 参数发出去。
+  // 换人节点的超分就是「下拉选了哪档 = 开哪档」，没有单独的开关，所以 kind==='swap' 时只看下拉值；
+  // 否则老节点（选过超分但没存 postUpscale）会被静默跳过，面板显示 2× 实际原分辨率。
   const up = (gen.upscaler ?? '').trim()
-  if (gen.postUpscale && up && up !== 'off') {
+  if ((gen.postUpscale || (kind === 'swap' && up && up !== 'off')) && up && up !== 'off') {
     out.upscaler = up
     out.upscaler_scale = Number.isFinite(gen.upscalerScale) ? gen.upscalerScale : 2
     out.upscaler_quant = (gen.upscalerQuant ?? '').trim() || 'int8'
@@ -233,6 +239,7 @@ const RECIPE_KEYS = [
   'spark_topk',
   'step_cache',
   'step_cache_thresh',
+  'spectral',
   'window_mode',
   'window_frames',
   'window_overlap',
@@ -243,6 +250,7 @@ const RECIPE_KEYS = [
   'lora2_strength',
   'lora_mode',
   'ref_cache',
+  'ref_tokens',
   'crf',
   'pix_fmt',
   'dit_quant',
@@ -432,6 +440,29 @@ function imageMp(raw?: string): string {
   return IMAGE_MP.has(k) ? k : '4mp'
 }
 
+/**
+ * 图片超分护栏：16mp 已经是 5120×2880，再 ×2 会到 10240×5760（59 MP）。
+ * 实测 RelayVSR 在 5120 宽以上的输出里会往平坦区（墙面、天空、皮肤）注入细颗粒，
+ * 用户看到的就是「不管选哪个像素档噪点都多」。所以 16mp 下不发任何超分字段。
+ * 4mp/8mp 的 ×2 落在 5120 以内，实测干净，保留。
+ */
+const UPSCALE_KEYS = [
+  'upscaler',
+  'upscaler_scale',
+  'upscaler_quant',
+  'upscaler_detail',
+  'upscaler_interval',
+  'upscaler_color_fix',
+  'upscaler_tile'
+]
+
+function capImageUpscale(body: TelaImageRequest): void {
+  if (body.megapixels !== '16mp') return
+  const b = body as unknown as Record<string, unknown>
+  if (!b.upscaler) return
+  for (const k of UPSCALE_KEYS) delete b[k]
+}
+
 export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaImageRequest {
   const images = refs.images.filter(Boolean)
   const embeddedPdd = usesEmbeddedPdd(gen)
@@ -466,6 +497,7 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   }
   applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'image')
   Object.assign(body, proBits(gen, refs, 'image'))
+  capImageUpscale(body)
   if (body.size) body.aspect = 'custom'
   return body
 }
@@ -512,7 +544,12 @@ export function buildSwapRequest(gen: NodeGen, prompt: string, refs: RefBundle):
     swap_engine: (gen.submode === 'viggle_swap' || gen.submode === 'viggle_edit' ? gen.submode : 'ref2va') as TelaSwapRequest['swap_engine'],
     custom_prompt: prompt,
     prompt_neg: gen.negative || '',
-    duration_mode: gen.seconds && gen.seconds > 5.5 ? 'full' : 'preview_5s',
+    /**
+     * 时长档要显式决定，不能靠 seconds 猜：
+     * full 跟原视频同长（引擎自己按窗口滑完整条），preview_5s 只出 5.17 秒。
+     * 老节点没存 swapDurMode 时退回原启发（>5.5 秒按全长），保证历史项目行为不变。
+     */
+    duration_mode: gen.swapDurMode ?? (gen.seconds && gen.seconds > 5.5 ? 'full' : 'preview_5s'),
     aspect: gen.aspect || 'auto',
     mp: gen.mp === 'auto' ? 'auto' : gen.mp,
     sampler: gen.sampler || 'auto',
@@ -527,7 +564,32 @@ export function buildSwapRequest(gen: NodeGen, prompt: string, refs: RefBundle):
    * 等于把 studio 的角色类型 / 提示词风格 / 背景保留 / 时间轴控制全藏起来了。
    * 只在面板填过才发，没填保持后端默认。
    */
-  if (images.length > 1) body.extra_ref_images = withRefSize(images.slice(1, 9), gen.refSizeMode, 'swap')
+  if (images.length > 1) {
+    body.extra_ref_images = withRefSize(images.slice(1, 9), gen.refSizeMode, 'swap')
+    /**
+     * 额外参考的语义必须逐张对上（服装配饰/手持道具/背景环境/符号元素/角色补充/通用补充）。
+     * 引擎只认 outfit|prop|bg|symbol|face|other；发空串或旧版的 scene/clothing/style
+     * 会被写成 "supplementary reference(xxx)"，等于这张参考图白接了。
+     */
+    const n = body.extra_ref_images.length
+    const raw = gen.swapExtraRoles ?? []
+    body.extra_ref_roles = Array.from({ length: n }, (_, i) => {
+      const r = String(raw[i] ?? '').trim()
+      return r || 'other'
+    })
+  }
+  if (gen.swapSceneNote) body.swap_scene_note = String(gen.swapSceneNote)
+  /**
+   * LoRA 必须发：面板「加速 / 风格 LoRA」选了什么就用什么，
+   * 以前 buildSwapRequest 完全没带 lora，等于面板那一栏是摆设 ——
+   * 选了具体权重也跑默认，Remake/Edit 则由引擎自己按路线挑（这里显式发 none）。
+   */
+  const swapLora = stripStaleLora(gen.lora ?? '', gen.submode, !!gen.recipeId)
+  body.lora = swapLora
+  if (swapLora !== 'none' && swapLora !== 'auto') body.lora_strength = gen.loraStrength ?? 1
+  // 提示词的两段来源：新角色特征 / 原视频描述。填了就用用户的，留空交给引擎自己识别
+  if (gen.swapRoleDesc && String(gen.swapRoleDesc).trim()) body.role_desc = String(gen.swapRoleDesc).trim()
+  if (gen.swapTargetDesc && String(gen.swapTargetDesc).trim()) body.target_desc = String(gen.swapTargetDesc).trim()
   if (gen.swapRefTokens) body.ref_tokens = gen.swapRefTokens
   if (gen.swapRefMask) body.ref_mask = gen.swapRefMask
   if (Number.isFinite(gen.swapKeyframeUntil)) body.keyframe_until = Math.max(0, Math.min(1, Number(gen.swapKeyframeUntil)))
@@ -540,7 +602,12 @@ export function buildSwapRequest(gen: NodeGen, prompt: string, refs: RefBundle):
   if (gen.swapGuideMp) body.guide_mp = String(gen.swapGuideMp)
   if (typeof gen.swapUseCodecopsd === 'boolean') body.use_codecopsd = gen.swapUseCodecopsd
   if (typeof gen.swapIsTurnaround === 'boolean') body.is_turnaround = gen.swapIsTurnaround
-  if (gen.audioMode) body.audio_mode = gen.audioMode
+  /**
+   * 音轨策略必须按换人自己的口径：换人默认「继承原声」(auto)，
+   * 以前这里读的是通用 audioMode（文生视频默认 generate）→ 换完人原声被 AI 重新配了一遍。
+   * 老节点没存 swapAudioMode 时也回落到 auto，跟 studio 面板默认一致。
+   */
+  body.audio_mode = (gen.swapAudioMode as TelaSwapRequest['audio_mode']) ?? 'auto'
   Object.assign(body, refmodBits(gen))
   applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'swap')
   Object.assign(body, proBits(gen, refs, 'swap'))

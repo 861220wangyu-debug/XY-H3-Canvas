@@ -2,6 +2,7 @@ import path from 'node:path'
 import type { TelaEvent, TelaGenerateArgs } from '@shared/ipc'
 import type { Asset, BackendStatus, Job, NodeGen } from '@shared/types'
 import type { TelaCaps } from '@shared/tela'
+import { mergeTelaCaps } from './caps'
 import { defaultGen } from '../store'
 import type { TelaClient } from './client'
 import { buildImageRequest, buildSwapRequest, buildUpscaleRequest, buildVideoRequest, type RefBundle } from './mapping'
@@ -24,7 +25,10 @@ export class TelaService {
   private timers = new Map<string, NodeJS.Timeout>()
   private streamOff: (() => void) | null = null
   private lastPreviewAt = 0
-  private kittyBuf = ''
+  private kittyParts: string[] = []
+  private kittyBytes = 0
+  /** 哪个节点已经收到过 kitty 真帧：该任务不再用 HUD 字符画兜底，避免 160×8 的进度条纹覆盖真画面 */
+  private kittySeenFor = ''
   private logSubs = 0
   /** 任务未指定画幅时，用首帧比例锁定预览取景 */
   private ratioLock: number | undefined
@@ -44,13 +48,32 @@ export class TelaService {
     this.streamOff = this.client.streamLogs((ev) => {
       let frame: HudImage | null = null
       const line = ev['line']
-      if (typeof line === 'string' && line.includes('\x1b_G')) {
-        // kitty 图形协议：taeh3 解码出来的真帧，大图会分块续传，攒齐再解析。
-        // 这类行绝不能进日志面板，几百 KB 的 base64 会把 UI 撑死。
-        this.kittyBuf = (this.kittyBuf + line).slice(-16 * 1024 * 1024)
-        frame = kittyToPng(this.kittyBuf)
-        if (frame) this.kittyBuf = ''
-      } else if (typeof line === 'string' && line.trim() && !this.kittyBuf) {
+      // Studio 把 kitty 帧走独立字段（kitty）逐块下发：一帧会切成上百块、每块一行。
+      // 只在收尾块（m=0）到达时拼一次整帧，避免每来一块就把几百 KB 全量重扫。
+      const kittyChunk =
+        typeof ev['kitty'] === 'string' && ev['kitty'].includes('\x1b_G')
+          ? ev['kitty']
+          : typeof line === 'string' && line.includes('\x1b_G')
+            ? line
+            : ''
+      if (kittyChunk) {
+        // 这类行绝不能进日志面板，几百 KB 的 base64 会把 UI 撑死
+        this.kittyParts.push(kittyChunk)
+        this.kittyBytes += kittyChunk.length
+        // 兜底：攒到上限还没等到收尾块，丢掉最早的块，避免无限增长
+        while (this.kittyBytes > 16 * 1024 * 1024 && this.kittyParts.length > 1) {
+          this.kittyBytes -= this.kittyParts.shift()!.length
+        }
+        // 收尾块的 params 只有 `m=0`（紧跟在 ESC_G 后面，前面既不是逗号也不是分号），
+        // 首块才带 s=/v=/f=。所以必须认 `\x1b_Gm=0` 这种形态，否则一整帧永远进不了解码。
+        const finished = /(?:\x1b_G|[;,])m=0(?:[;,]|$)/.test(kittyChunk) || !/m=\d/.test(kittyChunk)
+        if (finished) {
+          frame = kittyToPng(this.kittyParts.join('\n'))
+          // 收尾块一定清空：留着残块会把下一帧的头拼到旧尾巴上
+          this.kittyParts = []
+          this.kittyBytes = 0
+        }
+      } else if (typeof line === 'string' && line.trim() && this.kittyParts.length === 0) {
         this.emit({ jobId: '', nodeId: '', type: 'logline', line })
       }
 
@@ -59,11 +82,20 @@ export class TelaService {
       if (frame) {
         if (now - this.lastPreviewAt < 120) return
         this.lastPreviewAt = now
-        this.emitPreview(frame)
+        this.kittySeenFor = this.activeNodeId()
+        this.emitPreview(frame, true)
         return
       }
       const lines = ev['hud_lines']
       if (!Array.isArray(lines) || lines.length === 0) return
+      // 这条任务已经出过 kitty 真帧：HUD 只能给出 40×12 的进度条字符画，放大到节点就是一片渐变，
+      // 绝不能让它盖掉真画面。换任务（nodeId 变了）自动恢复兜底，老引擎只发字符画时仍然有预览。
+      const activeId = this.activeNodeId()
+      if (activeId && this.kittySeenFor === activeId) return
+      // Studio 原生 ANSI HUD：每帧 40 列 × 12 行真彩半块字符（TAEH3 解码后约 80×48 像素）。
+      // 4 MP 这类大画幅在采样期间引擎只发暗棋盘占位（亮度跨度约 9，hudToPng 会标 blank 丢掉），
+      // 真正的 TAEH3 帧要到采样末尾才随 ANSI 出现；这里不再按 MP 丢弃，全部交给 hudToPng 判定。
+      // （画布侧另有 venv 层的预览桥；kitty 真帧到达时走上面的 kitty 分支 / 下面的扫描行分支）
       // Studio 广播的是整屏 hud_lines，kitty 真帧（\x1b_G…\x1b\）就藏在其中一行里，
       // 一行即一张完整图（m=1 分块全在同一行）。取最后一条含 APC 的行＝最新帧。
       for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -73,7 +105,7 @@ export class TelaService {
           if (f) {
             if (now - this.lastPreviewAt < 120) return
             this.lastPreviewAt = now
-            this.emitPreview(f)
+            this.emitPreview(f, true)
             return
           }
           break
@@ -83,7 +115,9 @@ export class TelaService {
       this.lastPreviewAt = now
       const ratio = this.previewRatio()
       const img = hudToPng(lines as string[], ratio)
-      if (!img) return
+      // 进度/状态帧只有 1–3 行块字符（高 ≤ 12 像素）；带画面的原生 HUD 是 12 行，
+      // 按 16:9 / 21:9 画幅裁切后仍有 36–44 像素高。阈值取 24：挡住纯进度条纹，不误杀画面帧。
+      if (!img || img.height < 24) return
       // 任务没给明确画幅（auto）时，用首帧比例锁定，后续帧都按同一取景比裁，避免逐帧变形
       if (!ratio && !this.ratioLock) this.ratioLock = img.width / img.height
       this.emitPreview(img)
@@ -91,9 +125,11 @@ export class TelaService {
   }
 
   /** 把一帧图挂到当前在跑的节点上 */
-  private emitPreview(img: HudImage): void {
-    const nodeId = this.activeNodeId()
+  private emitPreview(img: HudImage, fromKitty = false): void {    const nodeId = this.activeNodeId()
     if (!nodeId) return
+    // 字符画兜底帧中段常是一块动态范围极窄的棋盘，发出去就是「有预览标签、画面全黑」。
+    // kitty 真帧不走这条：它是引擎解出的真实画面，暗场景本来就窄，丢了反而没预览。
+    if (img.blank && !fromKitty) return
     this.emit({
       jobId: '',
       nodeId,
@@ -153,7 +189,8 @@ export class TelaService {
         this.client.status(),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000))
       ])
-      const caps = (s?.env?.doctor?.tela_caps ?? null) as TelaCaps | null
+      const doctor = s?.env?.doctor as Record<string, unknown> | undefined
+      const caps = mergeTelaCaps(doctor?.tela_caps as TelaCaps | null | undefined, doctor) ?? null
       this.capsCache = { at: Date.now(), caps }
       return caps
     } catch {
@@ -183,7 +220,8 @@ export class TelaService {
         modelsDir: typeof s.config?.['models_dir'] === 'string' ? (s.config['models_dir'] as string) : undefined,
         config: s.config,
         env: s.env,
-        caps: s.env?.doctor?.tela_caps,
+        // 能力位归一化：Studio 0.5.4 的 codec_gazer 在 doctor 顶层、步缓存叫 step_cache_liteca（见 caps.ts）
+        caps: mergeTelaCaps(s.env?.doctor?.tela_caps, s.env?.doctor as Record<string, unknown> | undefined),
         queue: {
           pending: s.queue?.pending_count ?? 0,
           active: s.queue?.active?.title ?? ''
@@ -380,9 +418,12 @@ export class TelaService {
         if (q.active?.id === remoteId) {
           const text = q.active.progress_text ?? ''
           // 去掉终端块字符与多余空白，只留 "step 3/4 · 34s / ~150s" 这种能看懂的摘要
-          const pretty = text.replace(/[█▓▒░▀▄·]+/g, ' ').replace(/\s+/g, ' ').trim()
-          const pct = /(\d{1,3})\s*%/.exec(text)
-          const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(text)
+          // 注意：块字符必须先在原文里剥掉，否则 "step ███ 3/4" 会让下面的 step 正则匹配不到，
+          // 进度就永远停在兜底值 0.35，看上去像卡死
+          const clean = text.replace(/[█▓▒░▀▄·]+/g, ' ').replace(/\s+/g, ' ').trim()
+          const pretty = clean
+          const pct = /(\d{1,3})\s*%/.exec(clean)
+          const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(clean)
           // step N/M 的 M 就是后端真正在跑的步数：蒸馏/加速底座会把 25 步压到 4~8 步，
           // 面板填的数字不可信，只有这个才准
           const stepsTotal = step ? Number(step[2]) : undefined

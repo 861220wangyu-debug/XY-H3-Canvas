@@ -3,185 +3,80 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 
 /**
- * Studio 签名清单自愈。
+ * Studio 完整性【只读】巡检。
  *
- * 背景（2026-12 官方 v0.5.2 的实际状态）：
- *   - `studio/integrity_manifest.json` 期望 `studio/updater.py` = 43904B / e31fe6…，
- *     与 release 里单独发布的 `integrity-manifest.json` 完全一致；
- *   - 但 release 的更新包 `Tela-H3-Studio-v0.5.2.zip` 里打进去的却是 45087B / ead06f… 的版本；
- *   - 结果：任何人用界面或更新包升到 0.5.2，落盘的 updater.py 都与清单不符，
- *     本地 sha 比对直接判「核心文件被非法修改」，`/api/generate/*` 全部 403，界面只剩一句「生成失败」。
+ * 规则对齐官方 studio/core/integrity_guard.py（v0.5.x）：
+ *   - 以 studio/integrity_manifest.json 的 files 表为准，逐个文件比对 SHA-256；
+ *   - .py/.js/.html/.css/.json/.txt/.bat/.ps1/.sh/.md 先做 CRLF → LF 归一化再算哈希
+ *     （官方 release zip 里就是 CRLF，guard 自己也做同样的归一化）；
+ *   - 只读：画布不写、不修、不替换任何 Studio / tela 运行时文件。
+ *     不一致时只报告文件名，由用户用官方完整包修复。
  *
- * 所以这里在拉起服务前做一次比对：只要签名清单在、而磁盘上的 updater.py 与清单不符，
- * 就从官方 tag 拉回清单要求的那一份（先校验 sha 再落盘，校验不过绝不覆盖），
- * 事后备份旧文件，避免把别人的现场改没了。
+ * 签名（RSA-2048）与联网复核由 Studio 自己的 integrity_guard 在启动/生成时执行，
+ * 画布这里只做一次本地预检，用于尽早给出可读的失败原因。
  */
 
-const UPDATER = 'studio/updater.py'
+const TEXT_HASH_EXTENSIONS = new Set(['.py', '.js', '.html', '.css', '.json', '.txt', '.bat', '.ps1', '.sh', '.md'])
 
-export interface IntegrityDrift {
-  /** 有签名清单（0.5.0+）；旧版没有，整块跳过 */
+export interface RuntimeIntegrity {
+  /** 0.5.x 起才有签名清单；旧版没有时 hasManifest=false、ok=true */
   hasManifest: boolean
   version: string
-  /** 磁盘当前 sha */
-  sha: string
-  /** 清单期望 sha */
-  expect: string
-  size: number
-  /** 一致才算 ok */
   ok: boolean
+  /** 与清单不一致或缺失的文件（相对 tela 根目录） */
+  mismatched: string[]
 }
 
-export interface HealResult {
-  ok: boolean
-  /** 本次是否真的写盘修复了 */
-  changed: boolean
-  message: string
-}
-
-function sha256(buf: Buffer | string): string {
+function canonicalSha256(file: string, text: boolean): string {
+  let buf = fs.readFileSync(file)
+  if (text) {
+    // latin1 是逐字节映射，等价于 Python 的 bytes.replace(b"\r\n", b"\n")
+    buf = Buffer.from(buf.toString('latin1').replace(/\r\n/g, '\n'), 'latin1')
+  }
   return crypto.createHash('sha256').update(buf).digest('hex')
 }
 
-function readManifest(root: string): { version: string; repo: string; files: Record<string, string> } | null {
-  const p = path.join(root, 'studio', 'integrity_manifest.json')
+/** 只读巡检运行时根的 Studio 签名清单（不联网、不写盘） */
+export function runtimeIntegrity(root: string): RuntimeIntegrity {
+  const manifestPath = path.join(root, 'studio', 'integrity_manifest.json')
+  if (!fs.existsSync(manifestPath)) {
+    return { hasManifest: false, version: '', ok: true, mismatched: [] }
+  }
+  let files: Record<string, unknown> = {}
+  let version = ''
   try {
-    if (!fs.existsSync(p)) return null
-    const j = JSON.parse(fs.readFileSync(p, 'utf8')) as {
-      version?: string
-      repo?: string
-      files?: Record<string, string>
+    const j = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { version?: unknown; files?: unknown }
+    version = String(j.version ?? '')
+    if (!j.files || typeof j.files !== 'object' || Array.isArray(j.files)) {
+      return { hasManifest: true, version, ok: false, mismatched: ['studio/integrity_manifest.json'] }
     }
-    if (!j.files || typeof j.files !== 'object') return null
-    return { version: String(j.version ?? ''), repo: String(j.repo ?? 'panxxpan/Tela-H3-Studio'), files: j.files }
+    files = j.files as Record<string, unknown>
   } catch {
-    return null
-  }
-}
-
-/** 只读探查：磁盘上的 updater.py 是否与签名清单一致（不联网、不写盘） */
-export function inspectUpdater(root: string): IntegrityDrift | null {
-  const m = readManifest(root)
-  if (!m) return null
-  const expect = m.files[UPDATER]
-  if (!expect) return null
-  const f = path.join(root, UPDATER)
-  if (!fs.existsSync(f)) {
-    return { hasManifest: true, version: m.version, sha: '', expect, size: 0, ok: false }
-  }
-  const buf = fs.readFileSync(f)
-  const sha = sha256(buf)
-  return { hasManifest: true, version: m.version, sha, expect, size: buf.length, ok: sha === expect }
-}
-
-/** 官方 tag 上的 raw 地址：直连优先，代理/镜像兜底（国内裸网连不上 raw.githubusercontent.com） */
-function sources(repo: string, version: string): string[] {
-  const tag = version ? `v${version.replace(/^v/i, '')}` : 'main'
-  const raw = `https://raw.githubusercontent.com/${repo}/${tag}/${UPDATER}`
-  return [
-    raw,
-    `https://gh-proxy.org/${raw}`,
-    `https://raw.gitmirror.com/${repo}/${tag}/${UPDATER}`,
-    `https://cdn.jsdelivr.net/gh/${repo}@${tag}/${UPDATER}`
-  ]
-}
-
-async function fetchBuffer(url: string, timeoutMs = 20_000): Promise<Buffer | null> {
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' })
-    if (!res.ok) return null
-    const ab = await res.arrayBuffer()
-    return Buffer.from(ab)
-  } catch {
-    return null
-  }
-}
-
-/**
- * 自愈。返回 changed=true 时调用方应该提示用户（界面 toast），
- * 因为这时用户很可能刚点过更新、之前所有生成都被 403 拦着。
- */
-export async function healStudioUpdater(
-  root: string,
-  log: (line: string) => void = () => undefined
-): Promise<HealResult> {
-  const d = inspectUpdater(root)
-  if (!d) return { ok: true, changed: false, message: '' }
-  if (d.ok) return { ok: true, changed: false, message: '' }
-
-  const m = readManifest(root)
-  if (!m) return { ok: true, changed: false, message: '' }
-  const file = path.join(root, UPDATER)
-  log(
-    `[integrity] ${UPDATER} 与签名清单不符：磁盘 ${d.size}B/${d.sha.slice(0, 8) || '缺失'}，清单要求 ${d.expect.slice(0, 8)}（v${m.version}）`
-  )
-
-  let got: Buffer | null = null
-  let used = ''
-  for (const url of sources(m.repo, m.version)) {
-    const buf = await fetchBuffer(url)
-    if (!buf) {
-      log(`[integrity] 源不可用：${url}`)
-      continue
-    }
-    if (sha256(buf) !== d.expect) {
-      log(`[integrity] sha 不符，弃用：${url}（${buf.length}B/${sha256(buf).slice(0, 8)}）`)
-      continue
-    }
-    got = buf
-    used = url
-    break
+    return { hasManifest: true, version, ok: false, mismatched: ['studio/integrity_manifest.json'] }
   }
 
-  if (!got) {
-    return {
-      ok: false,
-      changed: false,
-      message:
-        `Studio 完整性校验未通过，自动修复也失败：拿不到与签名清单一致的 ${UPDATER}。` +
-        `联网正常时重试一次即可（画布会自动修复）；长期不通请检查代理。` +
-        `在此之前所有生成都会被后端以「核心文件被非法修改」拦下。`
+  const entries = Object.entries(files)
+  if (entries.length === 0) {
+    return { hasManifest: true, version, ok: false, mismatched: ['studio/integrity_manifest.json'] }
+  }
+  const mismatched: string[] = []
+  for (const [rel, expected] of entries) {
+    const target = path.join(root, rel.split('/').join(path.sep))
+    try {
+      if (!fs.statSync(target).isFile()) {
+        mismatched.push(rel)
+        continue
+      }
+      const actual = canonicalSha256(target, TEXT_HASH_EXTENSIONS.has(path.extname(target).toLowerCase()))
+      if (actual !== String(expected ?? '').toLowerCase()) mismatched.push(rel)
+    } catch {
+      mismatched.push(rel)
     }
   }
-
-  // 先备份旧文件再覆盖：万一这份才是对的（比如官方后续换了清单），还能手工还原
-  try {
-    if (fs.existsSync(file)) {
-      const bakDir = path.join(root, '.integrity-bak')
-      fs.mkdirSync(bakDir, { recursive: true })
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-      fs.copyFileSync(file, path.join(bakDir, `updater-${d.size}B-${d.sha.slice(0, 8)}-${stamp}.py`))
-    }
-  } catch {
-    /* 备份失败不阻断修复 */
-  }
-
-  try {
-    fs.writeFileSync(file, got)
-  } catch (e) {
-    return {
-      ok: false,
-      changed: false,
-      message: `Studio 完整性修复写入失败：${(e as Error).message}（文件可能被占用，重启画布后再试）`
-    }
-  }
-
-  const after = inspectUpdater(root)
-  if (!after || !after.ok) {
-    return { ok: false, changed: true, message: 'Studio 完整性修复后复查仍未通过，请手动用官方更新包覆盖 studio/updater.py' }
-  }
-
-  log(`[integrity] 已修复 ${UPDATER} ← ${used}`)
-  return {
-    ok: true,
-    changed: true,
-    message:
-      `已自动修复 Studio 完整性：更新包把 studio/updater.py 写成了与签名清单不符的版本，` +
-      `已从官方 v${m.version} 恢复（旧文件备份在 studio 同级的 .integrity-bak）。生成功能恢复正常。`
-  }
+  return { hasManifest: true, version, ok: mismatched.length === 0, mismatched }
 }
 
-/** 后端在线时再让官方自己判一次（本地清单可能比远程旧，manual 触发会绕过 30s 缓存） */
+/** 后端在线时让官方自己判一次（只读 POST /api/integrity/verify；manual 触发会绕过 30s 缓存） */
 export async function verifyOnline(baseUrl: string): Promise<{ ok: boolean; tampered: string[]; reason: string }> {
   const raw = baseUrl.replace(/\/+$/, '')
   try {

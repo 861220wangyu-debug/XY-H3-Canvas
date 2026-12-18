@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react'
 import { Icon, Logo } from '../components/Icon'
 import { Button } from '../components/ui'
-import { TelaDefaults, TelaTab } from './SettingsTela'
+import { TelaTab } from './SettingsTela'
 import { ModelsTab, UpdateTab } from './SettingsTelaExtras'
 import { LlmTab } from './SettingsLlm'
 
-type Tab = 'tela' | 'llm' | 'models' | 'update' | 'defaults' | 'about'
+type Tab = 'tela' | 'llm' | 'models' | 'update' | 'about'
 
 export default function Settings({ onBack }: { onBack?: () => void }): JSX.Element {
   const [tab, setTab] = useState<Tab>('tela')
@@ -14,7 +14,6 @@ export default function Settings({ onBack }: { onBack?: () => void }): JSX.Eleme
     { id: 'llm', label: '模型 API', icon: 'chat' },
     { id: 'models', label: '模型管家', icon: 'layers' },
     { id: 'update', label: '版本更新', icon: 'refresh' },
-    { id: 'defaults', label: '生成默认值', icon: 'wand' },
     { id: 'about', label: '关于', icon: 'info' }
   ]
 
@@ -49,7 +48,6 @@ export default function Settings({ onBack }: { onBack?: () => void }): JSX.Eleme
           {tab === 'llm' && <LlmTab />}
           {tab === 'models' && <ModelsTab />}
           {tab === 'update' && <UpdateTab />}
-          {tab === 'defaults' && <DefaultsTab />}
           {tab === 'about' && <AboutTab />}
         </div>
       </div>
@@ -57,17 +55,6 @@ export default function Settings({ onBack }: { onBack?: () => void }): JSX.Eleme
   )
 }
 
-function DefaultsTab(): JSX.Element {
-  return (
-    <div className="max-w-[760px] space-y-4">
-      <div>
-        <div className="text-[14px] font-semibold">生成默认值</div>
-        <div className="mt-0.5 text-[11.5px] text-muted">这里的值会作为画布节点生成参数的初始值；节点里改过的以节点为准。</div>
-      </div>
-      <TelaDefaults />
-    </div>
-  )
-}
 function AboutTab(): JSX.Element {
   const [info, setInfo] = useState<{ version: string; dataRoot: string; electron: string; node: string } | null>(null)
   useEffect(() => {

@@ -24,8 +24,8 @@ import { ComfyClient } from './comfy/client'
 import { ComfyService } from './comfy/service'
 import { TelaClient } from './tela/client'
 import { TelaService } from './tela/service'
-import { TelaLauncher, patchTelaUpdater } from './tela/launcher'
-import { healStudioUpdater, verifyOnline } from './tela/integrity'
+import { TelaLauncher } from './tela/launcher'
+import { runtimeIntegrity, verifyOnline } from './tela/integrity'
 import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
 import { cancelFastDownload, getFastState, resolveDownloader, runFastDownload } from './tela/downloader'
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
@@ -476,9 +476,8 @@ function registerIpc(): void {
   })
   ipcMain.handle(IPC.telaLaunch, async () => {
     const r = await telaLauncher.start()
-    // 自愈信息同时推一条 toast：设置页会自己 toast 返回的 message，但画布页看不到
-    if (r.message.includes('已自动修复')) notifyTela(r.message, 'ok')
-    else if (r.message.includes('完整性校验未通过')) notifyTela(r.message, 'error')
+    // 启动失败原因同时推一条 toast：设置页会自己 toast 返回的 message，但画布页看不到
+    if (!r.ok) notifyTela(r.message, 'error')
     return { ...r, lifecycle: telaLauncher.statusText() }
   })
   ipcMain.handle(IPC.telaLifecycle, async () => ({ ...telaLauncher.statusText(), baseUrl: store.all().tela.baseUrl }))
@@ -521,15 +520,47 @@ function registerIpc(): void {
     const p = await ensureTelaPath(args.videoPath, true)
     return telaClient.detectCuts(p, args.threshold ?? 0.3)
   })
-  ipcMain.handle(IPC.telaWatchPrompt, async (_e, args: { videoPath: string; roleImage?: string; swapEngine?: string }) => {
-    const video = await ensureTelaPath(args.videoPath, true)
-    const role = args.roleImage ? await ensureTelaPath(args.roleImage, true) : ''
-    return telaClient.watchPrompt({
-      guide_video: video,
-      role_image: role,
-      swap_engine: args.swapEngine ?? 'ref2va'
-    })
-  })
+  ipcMain.handle(
+    IPC.telaWatchPrompt,
+    async (
+      _e,
+      args: {
+        videoPath: string
+        roleImage?: string
+        swapEngine?: string
+        extraImages?: string[]
+        extraRoles?: string[]
+        sceneNote?: string
+        promptStyle?: string
+        keepBg?: boolean
+        blurMode?: string
+        seconds?: number
+        notes?: string
+      }
+    ) => {
+      const video = await ensureTelaPath(args.videoPath, true)
+      const role = args.roleImage ? await ensureTelaPath(args.roleImage, true) : ''
+      // 额外参考图同样要过一遍路径规整：中文路径引擎读不到
+      const extras: string[] = []
+      for (const p of (args.extraImages ?? []).slice(0, 8)) {
+        if (p) extras.push(await ensureTelaPath(p, true))
+      }
+      return telaClient.watchPrompt({
+        guide_video: video,
+        role_image: role,
+        extra_images: extras,
+        extra_ref_roles: args.extraRoles ?? [],
+        swap_scene_note: args.sceneNote ?? '',
+        swap_engine: args.swapEngine ?? 'ref2va',
+        prompt_style: args.promptStyle ?? 'h3_6section',
+        keep_bg: args.keepBg !== false,
+        keep_audio: true,
+        blur_mode: args.blurMode ?? 'none',
+        seconds: args.seconds,
+        notes: args.notes ?? ''
+      })
+    }
+  )
   ipcMain.handle(IPC.telaConcat, async (_e, args: { clips: string[]; outName?: string; reencode?: boolean; projectId?: string }) => {
     const clips: string[] = []
     for (const c of args.clips ?? []) clips.push(await ensureTelaPath(c, true))
@@ -730,33 +761,25 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaUpdateCheck, async (_e, force?: boolean) => telaClient.updateCheck(!!force))
   ipcMain.handle(IPC.telaUpdatePrepare, async (_e, mirror?: string) => telaClient.updatePrepare(mirror))
   /**
-   * 应用 Studio 更新并重启。
-   * 更新包里自带的 studio/updater.py 与签名清单不符（官方 v0.5.2 的既知问题），
-   * 装完如果不立刻对齐，所有 /api/generate/* 会被 403 拦住，界面只显示「生成失败」。
-   * 这里在返回前补一次自愈，结果直接弹给用户。
+   * 应用 Studio 更新并重启：更新由 Studio 自己的 updater 完成，画布不写它目录里的任何文件。
+   * 完成后只读复核一次完整性；不通过就提示用官方完整包修复。
    */
-  const applyUpdateWithHeal = async (): Promise<unknown> => {
+  const applyUpdateWithVerify = async (): Promise<unknown> => {
     const r = await telaLauncher.applyStudioUpdate()
     try {
-      const root = telaLauncher.resolveRoot()
       const done = r as { ok?: boolean }
-      if (root && done.ok) {
-        const heal = await healStudioUpdater(root, (l) => console.log(l))
-        if (heal.changed) notifyTela(heal.message, 'ok')
-        else if (!heal.ok) notifyTela(heal.message, 'error')
-        if (root) {
-          const v = await verifyOnline(store.all().tela.baseUrl)
-          if (!v.ok && v.tampered.length) {
-            notifyTela(`后端完整性校验仍未通过：${v.tampered.join('、')}（生成会被拦，请重启画布再试）`, 'error')
-          }
+      if (done.ok) {
+        const v = await verifyOnline(store.all().tela.baseUrl)
+        if (!v.ok && v.tampered.length) {
+          notifyTela(`后端完整性校验未通过：${v.tampered.join('、')}。画布不会改 Studio 文件，请用官方完整包修复。`, 'error')
         }
       }
     } catch (e) {
-      notifyTela(`更新后完整性自检异常：${(e as Error).message}`, 'error')
+      notifyTela(`更新后完整性检查异常：${(e as Error).message}`, 'error')
     }
     return r
   }
-  ipcMain.handle(IPC.telaUpdateRestart, async () => applyUpdateWithHeal())
+  ipcMain.handle(IPC.telaUpdateRestart, async () => applyUpdateWithVerify())
   ipcMain.handle(IPC.telaUpdateRollback, async (_e, backupName?: string) => {
     // 不传就从备份列表里取最新的一个：Studio 的 /api/update/rollback 必须带文件名，
     // 界面以前不带，按钮点了只会收到「备份文件名无效」。
@@ -780,7 +803,7 @@ function registerIpc(): void {
     const r = (await telaClient.updateRollback(name)) as Record<string, unknown>
     if (r && r['ok'] === false) throw new Error(String(r['error'] || '准备回滚包失败'))
     // 回滚和更新一样只是「把包暂存好」，必须再走一次应用+重启，否则界面说重启了其实什么都没发生
-    return await applyUpdateWithHeal()
+    return await applyUpdateWithVerify()
   })
   ipcMain.handle(IPC.telaUpdateSkip, async (_e, version: string) => telaClient.updateSkip(version))
 
@@ -974,19 +997,18 @@ app.whenReady().then(() => {
     () => store.all().tela.baseUrl,
     () => store.all().tela.modelsDir
   )
-  // 不管有没有勾自启，先把 Tela 的更新器补好：官方包会夹带配置文件导致更新永远失败
+  // 只读巡检 Studio 签名清单（不写任何 Studio / tela 文件）：有偏差就提示用官方完整包修复
   {
     const telaRoot = telaLauncher.resolveRoot()
-    // 真改动了才需要让正在运行的 Tela 重新加载（否则内存里还是旧的 bug 版）
-    if (telaRoot && patchTelaUpdater(telaRoot)) void telaLauncher.restartAfterPatch()
-    // 签名清单自愈：更新包写坏的 updater.py 会拦住所有生成，这里开机就对齐（不依赖是否自启服务）
     if (telaRoot) {
-      void healStudioUpdater(telaRoot, (l) => console.log(l))
-        .then((h) => {
-          if (h.changed) notifyTela(h.message, 'ok')
-          else if (!h.ok) notifyTela(h.message, 'error')
-        })
-        .catch(() => undefined)
+      const integ = runtimeIntegrity(telaRoot)
+      if (!integ.ok) {
+        const msg =
+          `Studio 运行时完整性异常（清单 v${integ.version || '未知'}）：${integ.mismatched.join('、')}。` +
+          `画布不会修改 Studio 文件；请用官方 Tela Studio v${integ.version || '最新版'} 完整包修复该运行时（保留 studio_config.json / models / outputs）。`
+        console.warn('[tela]', msg)
+        notifyTela(msg, 'error')
+      }
     }
   }
   telaService = new TelaService(telaClient, repo, emitTela, () => ({
@@ -1001,9 +1023,10 @@ app.whenReady().then(() => {
   }, 3500)
   if (store.all().tela.launchOnStart) {
     void telaLauncher.start().then((r) => {
-      if (!r.ok) emitTela({ jobId: '', nodeId: '', type: 'log', message: r.message })
-      else if (r.message.includes('已自动修复')) notifyTela(r.message, 'ok')
-      else if (r.message.includes('完整性校验未通过')) notifyTela(r.message, 'error')
+      if (!r.ok) {
+        emitTela({ jobId: '', nodeId: '', type: 'log', message: r.message })
+        notifyTela(r.message, 'error')
+      }
     })
   }
 

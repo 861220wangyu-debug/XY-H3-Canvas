@@ -4,7 +4,9 @@ import zlib from 'node:zlib'
  * Tela `--preview on` 的 HUD 帧 → PNG。
  * Tela 用 ANSI 真彩色 + 上半块字符画终端预览：
  *   每格 = \x1b[38;2;R;G;Bm（上像素）\x1b[48;2;R;G;Bm（下像素）▀
- * 画布把这帧解成 40×24 级别的小图，按像素放大显示，就是 Tela 工作台里看到的同一幅预览。
+ * 画布把这帧解成格点图再放大显示。格点数由 tela 的 `--preview-scale` 决定：
+ * studio 侧统一下发 `--preview-scale 4`（上限），40×12 字符 → 160×48 格 → 320×96 像素；
+ * 不给这个参数时只有 80×24 像素，基本看不出画面。
  */
 
 interface Cell {
@@ -19,6 +21,25 @@ export interface HudImage {
   width: number
   height: number
   png: Buffer
+  /**
+   * 占位帧。tela 在采样前半程往 HUD 里塞的只是一块动态范围极窄的棋盘（实测 luma 19~28），
+   * 解码出来就是「预览标签有、画面全黑」。这类帧没有画面信息，不该当成预览发出去。
+   */
+  blank: boolean
+}
+
+/** 全图亮度跨度小于这个值就认为没有画面（真实成片跨度在 200 以上） */
+const BLANK_SPAN = 20
+
+function lumaSpan(rgba: Buffer): number {
+  let lo = 255
+  let hi = 0
+  for (let i = 0; i < rgba.length; i += 4) {
+    const l = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]
+    if (l < lo) lo = l
+    if (l > hi) hi = l
+  }
+  return hi - lo
 }
 
 export function hudToPng(lines: string[], ratio?: number): HudImage | null {
@@ -99,7 +120,12 @@ export function hudToPng(lines: string[], ratio?: number): HudImage | null {
   // 原始字符画每格只有上下 2 像素，直接拉伸会有硬块/切割感；先做一次 2× 双线性，
   // 让浏览器放大时过渡更连续（分辨率不变差，只是把插值放在这里做）
   const up = upscale2x(width, height, rgba)
-  return { width: width * 2, height: height * 2, png: encodePng(width * 2, height * 2, up) }
+  return {
+    width: width * 2,
+    height: height * 2,
+    png: encodePng(width * 2, height * 2, up),
+    blank: lumaSpan(rgba) < BLANK_SPAN
+  }
 }
 
 /** 2× 双线性放大（RGBA8） */
@@ -135,8 +161,9 @@ function upscale2x(width: number, height: number, rgba: Buffer): Buffer {
 
 /**
  * kitty 图形协议帧 → PNG。
- * Studio 把 TELA_PREVIEW_PROTO 硬编码成 ansi（终端半块字符画，实测只有 41×24），
- * 画布只能在这点格子上还原预览。改成 kitty 后 tela 输出 \x1b_G<k=v,...>;<base64>\x1b\\，
+ * Studio 把 TELA_PREVIEW_PROTO 硬编码成 ansi（终端半块字符画，实测 40 列 × 12 行，即 80×48 像素）；
+ * 画布的 venv 层预览桥（previewBridge.ts，不改 Studio 源码）在 Studio 调引擎前把该值换成 kitty 后，
+ * tela 输出 \x1b_G<k=v,...>;<base64>\x1b\\，
  * 里面就是 taeh3 解码出来的真帧（整幅 f=100 PNG，或 f=24/32 原始位图）。
  * 同一张图会按 m=1 分块续传：只有首块带 s=/v=/f=，后续块只有 m=1，所以参数要记到首块。
  * 一行里可能有多张图（重绘时整屏重发），取最后一张＝最新帧。
@@ -175,7 +202,8 @@ function decodeKittyFrame(params: string, payload: string): HudImage | null {
     if (buf.length < 24) return null
     const w = buf.readUInt32BE(16)
     const h = buf.readUInt32BE(20)
-    return w > 0 && h > 0 ? { width: w, height: h, png: buf } : null
+    // kitty 真帧是引擎已经编码好的 PNG，解不出亮度跨度，一律当有效帧
+    return w > 0 && h > 0 ? { width: w, height: h, png: buf, blank: false } : null
   }
   // f=24/32：原始 RGB(A) 位图，尺寸写在 s=/v=
   const s = Number(/s=(\d+)/.exec(params)?.[1] ?? 0)
@@ -190,7 +218,7 @@ function decodeKittyFrame(params: string, payload: string): HudImage | null {
     rgba[i * 4 + 2] = buf[j + 2]
     rgba[i * 4 + 3] = 255
   }
-  return { width: s, height: v, png: encodePng(s, v, rgba) }
+  return { width: s, height: v, png: encodePng(s, v, rgba), blank: lumaSpan(rgba) < BLANK_SPAN }
 }
 
 const CRC_TABLE = (() => {  const table = new Int32Array(256)

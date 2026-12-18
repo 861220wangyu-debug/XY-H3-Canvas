@@ -23,6 +23,7 @@ import { Thumb } from '../Thumb'
 import { GenerateButton, MenuItem, MiniSelect, PillSelect, Popover, ToolButton } from './PanelControls'
 import { TelaParams } from './TelaParams'
 import { UpscaleParams } from './UpscaleParams'
+import { SwapParams } from './SwapParams'
 import { Select } from '../ui'
 import { collectRefs, llmMissingHint, llmReady, optimizeNodePrompt, stripThink, callLlm } from '../../lib/ai'
 import { clearRecipePatch } from '../../lib/recipe'
@@ -149,7 +150,12 @@ function NodePanelInner({
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
-      className="absolute z-[55] w-[660px] rounded-[14px] border border-white/8 bg-[#1a1a1a] p-3 shadow-2xl"
+      /**
+       * 设置卡内容比屏幕还高（换人卡补齐 Studio 参数后有 1100+ px），
+       * 画布容器是 overflow-hidden：不加 max-h 的话 03/04/05 区和「开始换人」按钮直接被裁掉，
+       * 看起来像「选项根本没做」。这里让面板自己滚，画布不跟着滚。
+       */
+      className="absolute z-[55] max-h-[calc(100vh-210px)] w-[660px] overflow-y-auto rounded-[14px] border border-white/8 bg-[#1a1a1a] p-3 shadow-2xl"
     >
       {node.kind === 'director' ? (
         <div className="px-2 py-6 text-center text-[12px] text-white/35">该节点类型已移除</div>
@@ -188,6 +194,15 @@ function NodePanelInner({
         <ConfigPanel node={node} onPatch={onPatch} onRun={onRun} onClose={onClose} upstreamNodes={upstreamNodes} />
       ) : node.kind === 'compare' ? (
         <ComparePanel node={node} upstream={upstreamNodes} onPatch={onPatch} onClose={onClose} />
+      ) : node.kind === 'swap' ? (
+        <SwapParams
+          node={node}
+          onPatch={onPatch}
+          onRun={onRun}
+          onCancel={node.status === 'running' ? () => cancelJobOf(node, toast) : undefined}
+          onClose={onClose}
+          upstreamNodes={upstreamNodes}
+        />
       ) : (
         <ComingSoon kind={node.kind} />
       )}

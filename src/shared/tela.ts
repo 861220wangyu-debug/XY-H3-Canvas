@@ -87,6 +87,13 @@ export interface TelaVideoRequest {
   expert_override?: boolean
   /** 潜空间放大目标尺寸（"WxH"） */
   latent_upscaler_size?: string
+  /** 步缓存（tela v0.5.24 起含 reuse+taylor 与 LiteCa）：off | tea | taylor | reuse | reuse+tea | reuse+taylor | liteca */
+  step_cache?: string
+  step_cache_thresh?: number
+  /** Spectral Tracing 粗到细加速（tela v0.5.23+；speed 需 v0.5.24）：off | on | speed */
+  spectral?: string
+  /** 潜空间放大精炼步数（latent_upscaler_steps）：1 | 2；0/缺省 = 引擎默认 */
+  latent_upscaler_steps?: number
 }
 
 export interface TelaImageRequest {
@@ -143,6 +150,8 @@ export interface TelaImageRequest {
   color_match?: 'off' | 'reinhard'
   /** RefMod 参考调制器（studio ImageGenReq 同名） */
   refmods?: unknown[]
+  /** Spectral Tracing（tela v0.5.23+；ImageGenReq 同样继承 CommonGenMixin）：off | on | speed（图像下 speed 由后端降级为 on） */
+  spectral?: string
 }
 
 export interface TelaSwapRequest {
@@ -181,12 +190,18 @@ export interface TelaSwapRequest {
   /** 自定义尺寸（aspect 置 custom） */
   size?: string
   // ── 换人进阶（SwapGenReq 同名，做全了才不是「只显示名字」）──
+  lora?: string
+  lora_strength?: number
   audio_mode?: 'generate' | 'forced' | 'custom_file' | 'none' | 'auto'
   batch_seed_mode?: 'random' | 'increment' | 'same'
   refmods?: unknown[]
   ref_tokens?: string
   ref_mask?: string
   extra_ref_images?: string[]
+  /** 额外参考图各自的语义，顺序一一对应：scene / clothing / prop / style / other */
+  extra_ref_roles?: string[]
+  /** 场景补充说明（引擎会拼进换人提示词的场景段） */
+  swap_scene_note?: string
   keyframe_until?: number
   pins?: string
   char_type?: string
@@ -199,6 +214,10 @@ export interface TelaSwapRequest {
   gpu_limit?: number | null
   extra_args?: string
   expert_override?: boolean
+  /** Spectral Tracing 粗到细加速（tela v0.5.23+；SwapGenReq 继承 CommonGenMixin）：off | on | speed */
+  spectral?: string
+  /** 潜空间放大精炼步数（latent_upscaler_steps）：1 | 2；0/缺省 = 引擎默认 */
+  latent_upscaler_steps?: number
 }
 
 /** 独立超分（POST /api/generate/upscale）：对已有图片/视频放大，不注入 checkpoint/prompt */
@@ -316,6 +335,22 @@ export interface TelaCaps {
   turing_sm75?: boolean
   shots_upscaler_fixed?: boolean
   attn_fp4?: boolean
+  /** tela v0.5.24 起才有位：LiteCa 步缓存 / TaoMate-RefVSR 2K / --spectral speed */
+  step_cache?: boolean
+  /** Studio 0.5.4 实际下发的名字（tela_caps.step_cache_liteca），由 mergeTelaCaps 归一化到 step_cache */
+  step_cache_liteca?: boolean
+  refvsr_2k?: boolean
+  spectral_speed?: boolean
+  /** tela v0.5.23+：--spectral on（粗到细频谱轨迹） */
+  spectral?: boolean
+  /** tela v0.5.24+：TaoMate-RefVSR 2K 潜空间放大器权重/能力可用 */
+  taomate_refvsr?: boolean
+  /** 本机检出 TAEH3 实时预览解码器 */
+  preview_taeh3?: boolean
+  /** tela v0.5.24+：支持 --video-codec h264_nvenc / --video-preset */
+  video_codec_nvenc?: boolean
+  /** 引擎是否编入 CodecOPSD 码流分析器（Windows 直到 v0.5.24 才带；引擎未上报时为 null） */
+  codec_gazer?: boolean | null
   best_version?: string
   recommended_version?: string
   needs_upgrade?: boolean
@@ -343,7 +378,8 @@ export interface TelaSettingsBody {
   extra_models_dirs?: string[]
   gpu_device?: number
   vram_policy?: 'auto' | 'quality' | 'speed' | 'low_vram'
-  vram_budget_mode?: 'recommended' | 'low' | 'high' | 'custom'
+  /** tela v0.5.23+：新增 unlimited（不设显存上限，仅受物理显存约束） */
+  vram_budget_mode?: 'recommended' | 'low' | 'high' | 'custom' | 'unlimited'
   vram_budget_custom_gb?: number
   ram_budget_mode?: 'auto' | 'custom'
   ram_budget_custom_gb?: number
@@ -352,6 +388,10 @@ export interface TelaSettingsBody {
   /** 预览解码：auto=有 TAEH3 就用神经预览，未装回落 linear（tela v0.5.22+） */
   preview_mode?: 'auto' | 'taeh3_12' | 'taeh3_24' | 'linear' | 'off'
   gpu_limit?: number
+  /** 输出视频编码器（tela v0.5.24+ 可选 NVENC；Studio 只在引擎上报 video_codec_nvenc 时启用） */
+  video_codec?: 'libx264' | 'auto' | 'h264_nvenc'
+  /** 输出视频编码 preset：libx264 用 ultrafast..placebo；NVENC 用 p1..p7；空串 = 引擎默认 */
+  video_preset?: string
 }
 
 export interface TelaStatusResponse {

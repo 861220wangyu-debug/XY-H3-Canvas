@@ -11,7 +11,7 @@ const BOX = 'h-3.5 w-3.5 rounded border border-white/20 bg-white/[0.06] accent-[
 
 const QUANT = ['auto', 'int4', 'int8', 'nvfp4', 'bf16']
 const SPARK = ['auto', 'on', 'off']
-const CACHE = ['off', 'tea', 'taylor', 'reuse', 'reuse+tea']
+const CACHE = ['off', 'tea', 'taylor', 'reuse', 'reuse+tea', 'reuse+taylor', 'liteca']
 const WINDOW_MODE = ['auto', 'off', 'manual']
 const WINDOW_BLEND = ['auto', 'pin', 'pin:carry', 'average', 'warmup']
 const ROPE = ['local', 'global']

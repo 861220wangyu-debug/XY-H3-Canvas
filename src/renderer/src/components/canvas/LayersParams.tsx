@@ -143,7 +143,8 @@ export function LayersParams({
     sizeOn ? `${Math.round(Number(gen.sizeW) / 32) * 32}×${Math.round(Number(gen.sizeH) / 32) * 32}` : '',
     dialCount ? `转向 ${dialCount}` : '',
     refmodCount ? `RefMod ${refmodCount}` : '',
-    gen.refSizeMode && gen.refSizeMode !== 'auto' ? `参考 ${gen.refSizeMode}` : ''
+    gen.refSizeMode && gen.refSizeMode !== 'auto' ? `参考 ${gen.refSizeMode}` : '',
+    String(gen.recipeParams?.spectral ?? 'off') !== 'off' ? `Spectral ${String(gen.recipeParams?.spectral)}` : ''
   ]
     .filter(Boolean)
     .join(' · ')
@@ -235,6 +236,22 @@ export function LayersParams({
                     ) : null}
                   </select>
                 </label>
+
+                {luOn && (
+                  <label className={LABEL}>
+                    精炼步数 steps
+                    <select
+                      className={SEL}
+                      value={String(gen.latentUpscalerSteps ?? 0)}
+                      title="latent_upscaler_steps：1 或 2 步精炼（tela v0.5.23+）；不选由引擎按模式自动决定"
+                      onChange={(e) => setGen({ latentUpscalerSteps: Number(e.target.value) || undefined })}
+                    >
+                      <option value="0">自动（引擎默认）</option>
+                      <option value="1">1 步</option>
+                      <option value="2">2 步</option>
+                    </select>
+                  </label>
+                )}
 
                 {/* 自定义目标尺寸：后端要求宽高都是 32 的倍数，填错会直接报硬冲突，这里先拦一道 */}
                 {luOn && luScaleSel === 'custom' && (
@@ -499,6 +516,72 @@ export function LayersParams({
                 超分在同一条任务里接着跑，耗时与显存都会明显上升；SeedVR2 两档更吃显存，12G 卡建议先试 RelayVSR。
               </div>
             )}
+          </section>
+
+          {/*
+            LiteCa 步缓存（tela v0.5.24 的 --step-cache）：多步采样里跨步复用料，
+            官方实测多步视频 1.7~1.8×。走 recipeParams 原样透传，不开独立通道。
+          */}
+          {canLatent && (
+            <section className="rounded-md bg-white/[0.03] p-1.5">
+              <div className="mb-1 flex items-center gap-1.5">
+                <span className="text-[10.5px] text-white/60">步缓存 LiteCa</span>
+                {caps?.step_cache === false ? (
+                  <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.24+</span>
+                ) : (
+                  <span className="rounded bg-[#4df2c8]/12 px-1 text-[9px] text-[#4df2c8]/80">可提速 1.7~1.8×</span>
+                )}
+                <span className="ml-auto text-[9px] text-white/25">步数越多省得越多</span>
+              </div>
+              <label className={LABEL}>
+                模式
+                <select
+                  className={SEL}
+                  value={String(gen.recipeParams?.step_cache ?? 'off')}
+                  disabled={caps?.step_cache === false}
+                  onChange={(e) => onChange({ recipeParams: { ...(gen.recipeParams ?? {}), step_cache: e.target.value } })}
+                >
+                  <option value="off">关闭（默认）</option>
+                  <option value="tea">tea</option>
+                  <option value="taylor">taylor</option>
+                  <option value="reuse">reuse（复用步）</option>
+                  <option value="reuse+tea">reuse+tea</option>
+                  <option value="reuse+taylor">reuse+taylor</option>
+                  <option value="liteca">liteca（LiteCa · 需 v0.5.24+）</option>
+                </select>
+              </label>
+            </section>
+          )}
+
+          {/*
+            Spectral Tracing（tela v0.5.23 的 --spectral）：粗到细扩散，在粗步只算缩小的画面（speed 连参考一起缩），
+            走 recipeParams 原样透传（ImageGenReq / VideoGenReq / SwapGenReq 都继承 CommonGenMixin.spectral）。
+          */}
+          <section className="rounded-md bg-white/[0.03] p-1.5">
+            <div className="mb-1 flex items-center gap-1.5">
+              <span className="text-[10.5px] text-white/60">Spectral 频谱轨迹缓存</span>
+              {caps?.spectral === false ? (
+                <span className="rounded bg-amber-400/15 px-1 text-[9px] text-amber-200/80">需引擎 v0.5.23+</span>
+              ) : (
+                <span className="rounded bg-[#4df2c8]/12 px-1 text-[9px] text-[#4df2c8]/80">可提速 · 粗步降分辨率</span>
+              )}
+            </div>
+            <label className={LABEL}>
+              模式
+              <select
+                className={SEL}
+                value={String(gen.recipeParams?.spectral ?? 'off')}
+                disabled={caps?.spectral === false}
+                onChange={(e) => onChange({ recipeParams: { ...(gen.recipeParams ?? {}), spectral: e.target.value } })}
+              >
+                <option value="off">off（关闭 · 默认）</option>
+                <option value="on">on（粗步缩小生成画面，参考保持全分辨率）</option>
+                <option value="speed">speed（连密集参考一起缩 · 最省 · 需 v0.5.24+）</option>
+              </select>
+            </label>
+            <div className="mt-1 text-[9px] leading-relaxed text-white/25">
+              仅支持 lcm / euler / piflow / res_multistep / dpmpp_2m 采样器；与分窗、续写、配音、Remake、局部重绘、结构控制、潜空间放大、强引导等互斥（后端会拦）。
+            </div>
           </section>
 
           {/* 多 LoRA */}

@@ -126,26 +126,81 @@ export function isLoopbackHost(hostname: string): boolean {
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' || h.endsWith('.localhost')
 }
 
+/**
+ * 国内端点 / 私有网段：无论系统代理、环境变量还是本机代理都**直接出网**。
+ *
+ * 用户把模型 API 换成火山方舟、通义、DeepSeek、智谱这些国内网关时，
+ * 代理再多绕一跳只有两种下场：慢，或者被机场规则直接打死。
+ * 名单与 Tela 侧 sitecustomize.py 保持同一份口径，加端点两边一起加。
+ */
+const CN_SUFFIXES = [
+  '.cn',
+  'volces.com', 'volcengine.com',
+  'aliyuncs.com', 'aliyun.com',
+  'deepseek.com',
+  'bigmodel.cn', 'zhipuai.cn',
+  'moonshot.cn', 'moonshotai.com',
+  'baichuan-ai.com',
+  'sensenova.com', 'sensetime.com',
+  'hunyuan.tencent.com', 'tencentcloudapi.com',
+  'baidubce.com', 'bcebos.com',
+  'xf-yun.com', 'iflytek.com',
+  'siliconflow.cn', 'siliconflow.com',
+  'modelscope.cn', 'modelscope.com',
+  'minimaxi.com', 'minimax.io',
+  'dashscope.com',
+  '.lan'
+]
+const PRIVATE_PREFIXES = [
+  '10.', '192.168.', '169.254.',
+  '172.16.', '172.17.', '172.18.', '172.19.', '172.20.', '172.21.', '172.22.', '172.23.',
+  '172.24.', '172.25.', '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.'
+]
+
+export function isDirectHost(hostname: string): boolean {
+  const h = (hostname || '').replace(/^\[|\]$/g, '').toLowerCase()
+  if (!h) return true
+  if (PRIVATE_PREFIXES.some((p) => h.startsWith(p))) return true
+  return CN_SUFFIXES.some((s) => (s.startsWith('.') ? h.endsWith(s) : h === s || h.endsWith('.' + s) || h.endsWith(s)))
+}
+
+/** 从 URL 取目标 host/port，取不到就当 443 */
+function targetOf(url: string): { host: string; port: number } | null {
+  try {
+    const u = new URL(url)
+    return { host: u.hostname, port: Number(u.port || (u.protocol === 'https:' ? 443 : 80)) }
+  } catch {
+    return null
+  }
+}
+
 /** 解析某个 URL 该走哪个代理；返回 null 表示直连 */
 export async function proxyFor(url: string): Promise<ProxyEndpoint | null> {
+  let hostname = ''
+  try {
+    hostname = new URL(url).hostname
+  } catch {
+    return null
+  }
   // 本地服务硬直连：既不查系统代理，也不探测本机代理端口。
   // 之前 127.0.0.1:17860（Tela）连不上时，错误被解释成「没有可用代理」，把人带偏了。
-  try {
-    if (isLoopbackHost(new URL(url).hostname)) return null
-  } catch {
-    /* keep going */
-  }
+  if (isLoopbackHost(hostname)) return null
+  // 国内端点同样不碰代理：换 API 到国内网关后不必再去伺候机场规则
+  if (isDirectHost(hostname)) return null
+
+  const target = targetOf(url)
+  if (!target) return null
+
+  // 环境变量优先，但必须验活：代理软件关了变量还在，直接用会把每条请求吊到超时
   const env = fromEnv()
-  if (env) return env
-  const host = (() => {
-    try {
-      return new URL(url).host
-    } catch {
-      return url
-    }
-  })()
-  console.log(`[proxy] resolve ${host}`)
-  const hit = memo.get(host)
+  if (env) {
+    const alive = await withTimeout(canTunnel(env, target.host, target.port, 2500), 3000, false)
+    if (alive) return env
+    console.log(`[proxy] 环境变量代理 ${env.host}:${env.port} 实测不通，改走自动探测`)
+  }
+
+  console.log(`[proxy] resolve ${target.host}`)
+  const hit = memo.get(target.host)
   if (hit && Date.now() - hit.at < (hit.value ? TTL : NEGATIVE_TTL)) return hit.value
 
   let value: ProxyEndpoint | null = null
@@ -158,11 +213,6 @@ export async function proxyFor(url: string): Promise<ProxyEndpoint | null> {
       // 系统代理可能开着但已欠费 / 被别的程序占着端口：连接能建、流量不出网。
       // 不实测就直接用，会把每个请求吊到超时（GitHub 检查、推送全废）。能出网才用。
       const cand: ProxyEndpoint = { host: m[2], port: Number(m[3]) }
-      const u = new URL(url)
-      const target = {
-        host: u.hostname,
-        port: Number(u.port || (u.protocol === 'https:' ? 443 : 80))
-      }
       const usable = await withTimeout(canTunnel(cand, target.host, target.port, 3000), 3500, false)
       if (usable) value = cand
       else console.log(`[proxy] 系统代理 ${cand.host}:${cand.port} 实测不通，改直连`)
@@ -174,16 +224,14 @@ export async function proxyFor(url: string): Promise<ProxyEndpoint | null> {
   // 系统代理没配：自己找本机在跑的代理进程，不用用户去开"系统代理"
   if (!value) {
     try {
-      const u = new URL(url)
-      const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80))
-      value = await probeLocal(u.hostname, port)
+      value = await probeLocal(target.host, target.port)
     } catch {
       value = null
     }
   }
-  console.log(`[proxy] ${host} -> ${value ? `${value.host}:${value.port}` : 'direct'}`)
+  console.log(`[proxy] ${target.host} -> ${value ? `${value.host}:${value.port}` : 'direct'}`)
 
-  memo.set(host, { at: Date.now(), value })
+  memo.set(target.host, { at: Date.now(), value })
   return value
 }
 

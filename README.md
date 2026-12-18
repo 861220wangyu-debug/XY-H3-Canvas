@@ -14,7 +14,7 @@
 
 ## 下载即用
 
-不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.2.12），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.3.0），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
 
 每个版本都在 Release 页留了更新日志，想回退旧版直接下历史版本即可。
 
@@ -85,6 +85,31 @@
 | 引擎 | Tela（本地音视频生成引擎），随安装包内置或单独部署 |
 | 磁盘 | 权重总量约 60–120 GB，建议独立盘位 |
 
+## 网络设置（代理与国内端点）
+
+看片写词、AI 优化提示词这些能力要调 LLM 网关。**Tela 是 Python，只认 `HTTP_PROXY` / `HTTPS_PROXY` 环境变量**，既不看系统代理，也不看 TUN 模式，所以海外网关在国内常常直连超时。
+
+反过来，把代理写死进用户环境变量有两个坑：代理软件一关，整台机器依赖该变量的程序全部断网；切到国内端点时还会平白多绕一跳。
+
+`resources\tools\install-net-routing.ps1` 给出一版按域名判断的方案：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File resources\tools\install-net-routing.ps1
+```
+
+它把 `sitecustomize.py` 放进 Tela 的 venv（Python 启动自动加载，不碰 studio 源码，引擎升级不会覆盖），规则固定为：
+
+| 目标 | 行为 |
+|---|---|
+| `127.0.0.1`、内网段、`.local` | 永远直连 |
+| 国内端点（火山方舟、通义、DeepSeek、智谱、Kimi、讯飞、硅基流动、ModelScope 等，以及 `*.cn`） | 永远直连 |
+| 其它海外域名 | 探测本地代理端口（7890 / 10801 / 10808 / 1080 等），活着才走代理 |
+| 代理全部不可用 | 退回直连 —— 宁可报连接超时，也不留 ProxyError 死锁 |
+
+探测结果缓存 30 秒，代理中途关掉能自己退回；新增国内端点只需在 `sitecustomize.py` 的 `_DIRECT_SUFFIXES` 里加一条，不用改判断逻辑。
+
+画布主进程（模型 API、更新检查）走的是 `src/main/net/proxy.ts`，口径与上面一致：本地与国内端点硬直连，海外域名才做「系统代理 → 本机端口探测」，环境变量里的代理也必须先验活。两边名单需要一起维护。
+
 ## 使用流程
 
 1. 打开应用，新建画布或导入本地文件开始
@@ -94,6 +119,17 @@
 5. 满意的结果直接拖成下一个节点的输入，往下接
 
 首次使用到 **设置 → Tela 后端** 确认引擎地址与模型目录，点「连接并保存」即可。
+
+## 运行时完整性与更新边界
+
+- Studio 与 tela 是上游项目，本仓库只调用它们的 HTTP API，**不修改它们的任何文件**；随包分发的运行时从官方 release 原样组装，不在运行时打补丁。
+- 打包脚本（`scripts/package.ps1`）校验官方 Studio 包的 SHA-256，并按 Studio 自带签名清单核对文件哈希，不一致直接中止打包；引擎与 Studio 版本由脚本参数固定（当前 Studio v0.5.4 / tela v0.5.24）。
+- 画布启动时只做**只读巡检**：运行时文件与官方签名清单不一致时，直接列出缺失/被改的文件名并提示用官方完整包修复，画布自身不写盘“自愈”。
+- 画布升级只替换画布自身（`app.asar` / 画布源码）；重新安装运行时会整体替换 `tela\studio`、`tela\bin` 等代码目录，保留 `models`、`outputs`、`updates` 与用户配置。
+- 生成中的实时预览由画布映射 Studio 的 SSE 预览帧：引擎给出 kitty 真帧时优先解码 kitty，否则把 Studio 原生 ANSI HUD 真彩字符画（40 列 × 12 行 → 约 80×48 像素）逐帧转 PNG。
+- 画布会在 `tela\.venv\Lib\site-packages` 放一个 venv 层预览桥（`h3_canvas_preview_bridge.py/.pth`）：Studio 调引擎前把 `TELA_PREVIEW_PROTO` 设为 `kitty`。它不改 Studio 任何文件、不触签名清单，Studio 升级也不会覆盖；若 Studio 私有函数改名则自动退回 ANSI HUD 映射。
+- 4 MP 等大画幅图像在采样期间引擎只发暗棋盘占位（画布按亮度判定为空白不显示），TAEH3 真帧 / 字符画到采样末尾才出现——这是引擎行为。
+- 启动失败会写入画布自己的日志 `%APPDATA%\H3-Canvas\logs\tela-backend.log`，并在界面上给出退出码/错误摘要（例如缺依赖、ImportError、半升级）。
 
 ## 已知限制
 

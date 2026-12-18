@@ -29,15 +29,28 @@ export function QueueDrawer({
   /** 分镜拼接：勾选已完成的视频片段 */
   const [sel, setSel] = useState<string[]>([])
   const [concatOpen, setConcatOpen] = useState(false)
-  const clips = jobs
-    .filter((j) => j.status === 'succeeded' && /tela-(video|swap)/.test(j.kind) && (j.resultPaths?.length ?? 0) > 0)
-    .slice(0, 14)
-  const nodeById = new Map(nodes.map((n) => [n.id, n]))
+  /**
+   * 拼接候选 = 画布上所有带视频产物的节点，按节点序号（创建顺序）排。
+   * 以前是从任务历史里取 `.slice(0, 14)`，记录一长就翻不到早期片段，
+   * 还会把已删除节点的任务列出来（显示成「未知节点」）。画布上没有的就不该出现。
+   */
+  const clips = nodes
+    .filter(
+      (n) =>
+        (n.kind === 'video' || n.kind === 'swap') &&
+        !!n.assetPath &&
+        /\.(mp4|mov|webm|mkv)$/i.test(n.assetPath)
+    )
+    .sort((a, b) => a.seq - b.seq)
+    .map((n) => ({
+      node: n,
+      path: n.assetPath as string,
+      job: jobs.find((j) => j.nodeId === n.id && j.status === 'succeeded')
+    }))
   /** 拼接列表里显示节点名（视频节点 37），比提示词更容易对上顺序 */
-  const clipName = (nodeId?: string): string => {
-    const n = nodeId ? nodeById.get(nodeId) : undefined
-    if (!n) return '未知节点'
-    return `${KIND_META[n.kind]?.label ?? n.kind} ${n.seq}`
+  const clipName = (node?: CanvasNodeData): string => {
+    if (!node) return '未知节点'
+    return `${KIND_META[node.kind]?.label ?? node.kind} ${node.seq}`
   }
 
   const refresh = useCallback(async (): Promise<void> => {
@@ -182,15 +195,15 @@ export function QueueDrawer({
         {concatOpen && (
           <div className="max-h-56 space-y-0.5 overflow-y-auto px-2 pb-1">
             {clips.length === 0 && <div className="px-1 py-1 text-[10.5px] text-white/30">还没有已完成的视频片段</div>}
-            {clips.map((j) => {
-              const p = j.resultPaths?.[0] ?? ''
+            {clips.map((c) => {
+              const p = c.path
               const on = sel.includes(p)
               const order = sel.indexOf(p) + 1
               // 后端真实步数与总耗时：蒸馏/加速底座跑 4~8 步，跟面板填的 25 步不是一回事，
               // 拼接列表里标出来才好判断这段是不是「快出」跑出来的
-              const n = j.nodeId ? nodeById.get(j.nodeId) : undefined
-              const steps = n?.genStepsTotal
-              const sec = n?.genElapsedSec
+              const n = c.node
+              const steps = n.genStepsTotal
+              const sec = n.genElapsedSec
               const tail = [
                 steps ? `${steps}步` : '',
                 sec && sec > 0
@@ -203,12 +216,12 @@ export function QueueDrawer({
                 .join(' · ')
               return (
                 <button
-                  key={j.id}
+                  key={n.id}
                   className={`flex w-full items-center gap-1.5 rounded px-1 py-1 text-left text-[10.5px] ${
                     on ? 'bg-[#7c5cff]/20 text-white' : 'text-white/55 hover:bg-white/6'
                   }`}
                   onClick={() => setSel((s) => (s.includes(p) ? s.filter((x) => x !== p) : [...s, p]))}
-                  title={`${clipName(j.nodeId)} · ${j.prompt}`}
+                  title={`${clipName(n)} · ${c.job?.prompt ?? n.video?.prompt ?? ''}`}
                 >
                   {/* 拼接顺序：勾选后显示 1、2、3… */}
                   <span
@@ -219,9 +232,16 @@ export function QueueDrawer({
                     {on ? order : ''}
                   </span>
                   <Thumb path={p} size={96} className="h-8 w-14 shrink-0 rounded bg-black/40 object-cover" />
-                  <span className="min-w-0 flex-1 truncate">{clipName(j.nodeId)}</span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {clipName(n)}
+                    {/* 提示词摘要：同名节点没了之后，靠这句才能认出「是哪个视频」 */}
+                    {(() => {
+                      const hint = (c.job?.prompt ?? n.video?.prompt ?? '').trim().slice(0, 42)
+                      return hint ? <span className="ml-1 text-white/30">{hint}</span> : null
+                    })()}
+                  </span>
                   {tail && <span className="shrink-0 tabular-nums text-[9px] text-white/30">{tail}</span>}
-                  <span className="shrink-0 text-[9px] text-white/25">{j.kind === 'tela-swap' ? '换脸' : '视频'}</span>
+                  <span className="shrink-0 text-[9px] text-white/25">{n.kind === 'swap' ? '换脸' : '视频'}</span>
                 </button>
               )
             })}

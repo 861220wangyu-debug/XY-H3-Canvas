@@ -18,7 +18,7 @@ export interface CanvasIssue {
   hint?: string
 }
 
-const GEN_KINDS = ['image', 'video', 'config', 'upscale']
+const GEN_KINDS = ['image', 'video', 'config', 'upscale', 'swap']
 
 function labelOf(n: CanvasNodeData): string {
   return n.alias || `${n.kind} ${n.seq}`
@@ -37,7 +37,7 @@ export function checkCanvas(nodes: CanvasNodeData[], edges: CanvasEdge[]): Canva
 
   for (const n of nodes) {
     const label = labelOf(n)
-    const prompt = (n.kind === 'video' ? n.video?.prompt : n.image?.prompt) ?? n.text ?? ''
+    const prompt = (n.kind === 'video' || n.kind === 'swap' ? n.video?.prompt : n.image?.prompt) ?? n.text ?? ''
     const inList = edges.filter((e) => e.to === n.id).map((e) => byId.get(e.from)).filter((x): x is CanvasNodeData => !!x)
 
     if (n.status === 'error') {
@@ -69,6 +69,23 @@ export function checkCanvas(nodes: CanvasNodeData[], edges: CanvasEdge[]): Canva
 
     if (n.kind === 'compare' && (!n.compare?.a || !n.compare?.b)) {
       issues.push({ level: 'info', nodeId: n.id, label, text: '对比节点还缺一侧素材', hint: 'A/B 各放一条候选结果再对比' })
+    }
+
+    if (n.kind === 'swap') {
+      const videoIn = inList.find((u) => u.kind === 'video' && u.assetPath)
+      const imageIn = inList.find((u) => u.kind === 'image' && u.assetPath)
+      if (!videoIn) {
+        issues.push({ level: 'error', nodeId: n.id, label, text: '人物替换缺原视频：换人的动作和镜头全部取自它', hint: '把提供动作的视频节点连到本节点' })
+      }
+      if (!imageIn) {
+        issues.push({ level: 'error', nodeId: n.id, label, text: '人物替换缺角色图：没有参考主体就只能瞎猜', hint: '连一张角色定妆图进来，多张时在面板里选主角' })
+      }
+      const secs = n.tela?.swapDurMode === 'full' ? 0 : 5
+      if (n.tela?.swapDurMode === 'full') {
+        issues.push({ level: 'info', nodeId: n.id, label, text: '全长换人：一个 60 秒的原片在 12G 卡上是小时级任务', hint: '先用 5 秒试片确认主体像不像、背景有没有鬼影，再跑全长' })
+      } else if (secs === 5) {
+        issues.push({ level: 'info', nodeId: n.id, label, text: '当前是 5 秒试片档', hint: '确认效果后再切「全长输出」跑整条原视频' })
+      }
     }
 
     if (n.assetPath && !n.assetWidth) {

@@ -1,5 +1,16 @@
-#!/usr/bin/env pwsh
-# H3-Canvas 打包脚本：electron dist + app.asar + 内置 Tela 引擎/工作台 -> dist\H3-Canvas-win32-x64 -> NSIS 安装程序
+﻿#!/usr/bin/env pwsh
+# H3-Canvas 打包脚本：electron dist + app.asar + 官方 Tela Studio / tela 引擎 -> dist\H3-Canvas-win32-x64 -> NSIS 安装程序
+#
+# 重要（2026-12 起）：运行时【只从官方 release 组装】，不再从本机 E:\tela 拷贝 studio 源码/静态资源。
+#   - 官方 Studio 包：Tela-H3-Studio-<StudioTag>.zip（含它自己的签名清单 integrity_manifest.json）
+#   - 官方引擎包：  tela-windows-x86_64-<cuda>.zip（同版本）
+#   - 画布不改写 Studio / tela 的任何文件；升级只发生在画布侧（画布自己的 out / asar）
+#   - .venv 是第三方依赖环境（不属于 Studio 源码），沿用本机已装好的 venv；runtime\python 来自构建机
+param(
+  [string]$StudioTag = 'v0.5.4',
+  [string]$EngineTag = 'v0.5.24',
+  [string]$EngineAsset = 'tela-windows-x86_64-cu134.zip'
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $stage = Join-Path $root 'dist\.stage'
@@ -8,6 +19,19 @@ $electronDist = Join-Path $root 'node_modules\electron\dist'
 $telaRoot = 'E:\tela'
 $telaDist = Join-Path $dist 'tela'
 $py = 'C:\Users\Administrator\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe'
+$dl = Join-Path $root 'dist\_downloads'
+$official = Join-Path $root 'dist\_official'
+New-Item -ItemType Directory -Force -Path $dl | Out-Null
+
+function Get-Cached([string]$url, [string]$name) {
+  $out = Join-Path $dl $name
+  if (-not (Test-Path -LiteralPath $out)) {
+    Write-Host "  · 下载 $name"
+    Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -TimeoutSec 900
+  }
+  return $out
+}
+function Get-Sha256([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower() }
 
 Write-Host '[1/8] 清理 staging'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -21,7 +45,6 @@ Copy-Item (Join-Path $root 'resources\icon.png') (Join-Path $stage 'resources\ic
 if (Test-Path (Join-Path $root 'resources\effects')) {
   Copy-Item (Join-Path $root 'resources\effects') (Join-Path $stage 'resources\effects') -Recurse -Force
 }
-# 运镜预览视频（有就带上，没有则节点回退到 mo-*.jpg 静态封面）
 if (Test-Path (Join-Path $root 'resources\motions')) {
   Copy-Item (Join-Path $root 'resources\motions') (Join-Path $stage 'resources\motions') -Recurse -Force
   Write-Host '  · resources/motions'
@@ -29,31 +52,85 @@ if (Test-Path (Join-Path $root 'resources\motions')) {
 Write-Host '[3/8] 打包 app.asar'
 if (-not (Test-Path $dist)) { New-Item -ItemType Directory -Force -Path $dist | Out-Null }
 & $py (Join-Path $root 'scripts\asar_pack.py') $stage (Join-Path $dist 'resources\app.asar')
+if ($LASTEXITCODE -ne 0) { throw 'app.asar 打包失败' }
 
 Write-Host '[4/8] 复制 Electron runtime'
-if (-not (Test-Path (Join-Path $dist 'electron.exe'))) {
+if (-not (Test-Path (Join-Path $dist 'electron.exe')) -and -not (Test-Path (Join-Path $dist 'H3-Canvas.exe'))) {
   Copy-Item (Join-Path $electronDist '*') $dist -Recurse -Force
 }
 Remove-Item (Join-Path $dist 'resources\default_app.asar') -Force -ErrorAction SilentlyContinue
 
-Write-Host '[5/8] 内置 Tela 引擎 + 工作台（不含 models / cache / outputs）'
-# 只带运行时：bin(引擎+CUDA) / studio(FastAPI 工作台) / assets / presets / tools(ffmpeg) / .venv / 启动脚本
-$telaItems = @('bin', 'studio', 'assets', 'presets', 'tools', '.venv', 'run_tela.py', 'studio_config.json', 'studio_prompts.json', 'studio_recipes.json', 'requirements.txt')
-if (-not (Test-Path $telaDist)) { New-Item -ItemType Directory -Force -Path $telaDist | Out-Null }
-foreach ($item in $telaItems) {
-  $src = Join-Path $telaRoot $item
-  if (-not (Test-Path $src)) { Write-Host "  · 跳过缺失项 $item"; continue }
-  $dst = Join-Path $telaDist $item
-  if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-  Copy-Item $src $dst -Recurse -Force
-  Write-Host "  · $item"
+Write-Host '[5/8] 官方 Studio 完整包 + 官方 tela 引擎 -> 干净运行时（不碰本机 E:\tela 的源码）'
+$studioZipName = "Tela-H3-Studio-$StudioTag.zip"
+$baseUrl = "https://github.com/panxxpan/Tela-H3-Studio/releases/download/$StudioTag"
+$studioZip = Get-Cached "$baseUrl/$studioZipName" $studioZipName
+$sumsTxt = Get-Cached "$baseUrl/SHA256SUMS.txt" "Studio-$StudioTag-SHA256SUMS.txt"
+$sumLine = Get-Content -LiteralPath $sumsTxt | Where-Object { $_ -match [regex]::Escape($studioZipName) } | Select-Object -First 1
+if (-not $sumLine) { throw "SHA256SUMS 里没有 $studioZipName" }
+$expectStudio = ($sumLine -split '\s+')[0].ToLower()
+$gotStudio = Get-Sha256 $studioZip
+if ($gotStudio -ne $expectStudio) { throw "Studio 更新包 SHA256 不符：$gotStudio != $expectStudio" }
+Write-Host "  · Studio $StudioTag zip SHA256 OK"
+
+$cleanStudio = Join-Path $official "studio-$StudioTag"
+if (-not (Test-Path (Join-Path $cleanStudio 'studio\app.py'))) {
+  if (Test-Path $cleanStudio) { Remove-Item $cleanStudio -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $cleanStudio | Out-Null
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [IO.Compression.ZipFile]::ExtractToDirectory($studioZip, $cleanStudio)
 }
-Get-ChildItem $telaRoot -Filter '*.bat' -File | ForEach-Object { Copy-Item $_.FullName (Join-Path $telaDist $_.Name) -Force }
-# 打包版 Tela 配置：保留豆包调优后的档位（画质策略 / 量化 / ComfyUI 回退 / LLM 端点），
-# 但清掉两项与本机绑定的值：models_dir（各人模型盘不同）和 llm_api_key（不能随安装包外泄）。
-$cfgPath = Join-Path $telaDist 'studio_config.json'
-if (Test-Path $cfgPath) {
-  $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+
+# 用官方自带的签名清单做一次本地校验（文本按 CRLF→LF 归一化，与 Studio integrity_guard 的 canonical 算法一致）
+$manifest = Get-Content -LiteralPath (Join-Path $cleanStudio 'studio\integrity_manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$bad = @()
+$textExts = @('.py', '.js', '.html', '.css', '.json', '.txt', '.bat', '.ps1', '.sh', '.md')
+foreach ($p in $manifest.files.PSObject.Properties) {
+  $f = Join-Path $cleanStudio ($p.Name -replace '/', '\')
+  if (-not (Test-Path -LiteralPath $f)) { $bad += $p.Name; continue }
+  $bytes = [IO.File]::ReadAllBytes($f)
+  if ($textExts -contains [IO.Path]::GetExtension($f).ToLower()) {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes).Replace("`r`n", "`n")
+    $bytes = [Text.Encoding]::GetEncoding(28591).GetBytes($text)
+  }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLower()
+  if ($hash -ne $p.Value.ToLower()) { $bad += $p.Name }
+}
+if ($bad.Count -gt 0) { throw "官方 Studio $StudioTag 包与自带签名清单不一致：$($bad -join ', ')" }
+Write-Host "  · Studio $StudioTag 完整性清单校验通过（$($manifest.files.PSObject.Properties.Name.Count) 项）"
+
+# 引擎：优先用官方更新器暂存的同版本 stage（E:\tela\updates\engine\<ver>\stage）；否则从 tela release 下载
+$stageEngine = Join-Path $telaRoot "updates\engine\$EngineTag\stage"
+if (-not (Test-Path (Join-Path $stageEngine 'bin\tela.exe'))) {
+  $telaZip = Get-Cached "https://github.com/sfumato-ai/tela/releases/download/$EngineTag/$EngineAsset" "$EngineTag-$EngineAsset"
+  $stageEngine = Join-Path $official "engine-$EngineTag"
+  if (-not (Test-Path (Join-Path $stageEngine 'bin\tela.exe'))) {
+    if (Test-Path $stageEngine) { Remove-Item $stageEngine -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $stageEngine | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($telaZip, $stageEngine)
+  }
+}
+
+if (Test-Path $telaDist) { Remove-Item $telaDist -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $telaDist | Out-Null
+Copy-Item (Join-Path $cleanStudio 'studio') (Join-Path $telaDist 'studio') -Recurse -Force
+foreach ($f in @('run_tela.py', '启动Tela创作中台.bat', 'README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'CHANGELOG.zh-CN.md', 'LICENSE', 'requirements.txt')) {
+  $src = Join-Path $cleanStudio $f
+  if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src (Join-Path $telaDist $f) -Force }
+}
+foreach ($d in @('bin', 'assets', 'presets')) {
+  if (-not (Test-Path (Join-Path $stageEngine $d))) { throw "官方引擎暂存目录缺少 $d" }
+  Copy-Item (Join-Path $stageEngine $d) (Join-Path $telaDist $d) -Recurse -Force
+}
+if (Test-Path (Join-Path $telaRoot 'tools')) { Copy-Item (Join-Path $telaRoot 'tools') (Join-Path $telaDist 'tools') -Recurse -Force }
+Write-Host "  · Studio 文件来自官方 $StudioTag zip；引擎 bin/assets/presets 来自 $EngineTag"
+
+# 配置模板：保留作者调优过的档位，但清空与本机绑定的值（models_dir 各人不同；API Key 不能随包分发）
+# 注意：studio_config.json 不在 Studio 签名清单里，属于用户配置；安装器升级时会保留用户已有的一份
+$srcCfg = Join-Path $telaRoot 'studio_config.json'
+if (Test-Path $srcCfg) {
+  $cfg = Get-Content -LiteralPath $srcCfg -Raw -Encoding UTF8 | ConvertFrom-Json
   $cfg.models_dir = ''
   $cfg.llm_api_key = ''
   $cfg.onboarding_done = $true
@@ -65,27 +142,41 @@ if (Test-Path $cfgPath) {
   $cfg.comfyui_fallback = $true
   $cfg.llm_api_base = 'https://apihub.agnes-ai.com/v1'
   $cfg.llm_model = 'agnes-3.0-flash'
-  $cfg | ConvertTo-Json -Depth 6 | Set-Content $cfgPath -Encoding UTF8
-  Write-Host '  · studio_config.json 已同步豆包调优项（清空本机 models_dir 与 API Key）'
+  $cfg | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $telaDist 'studio_config.json') -Encoding UTF8
+  Write-Host '  · studio_config.json 模板已写入（已清空 models_dir 与 llm_api_key）'
 }
 
-Write-Host '[6/8] 内置可移植 Python 运行时（studio 依赖它，装到别人机器必须自包含）'
+Write-Host '[6/8] 打包第三方依赖环境（.venv 非 Studio 源码）+ 可移植 Python 运行时'
+if (Test-Path (Join-Path $telaRoot '.venv')) { Copy-Item (Join-Path $telaRoot '.venv') (Join-Path $telaDist '.venv') -Recurse -Force }
+
+# 体积优化（不动 Studio / 引擎）：本 venv 没有 torch，Studio 也不 import nvidia；pip 残留的 nvidia-cublas / cuda-nvrtc
+# 共约 915 MB 对运行时无用。清掉它们 + 所有 __pycache__（Python 运行时自动重建），并清掉不属于运行时的构建日志等。
+$sitePk = Join-Path $telaDist '.venv\Lib\site-packages'
+if (Test-Path $sitePk) {
+  Get-ChildItem $sitePk -Force | Where-Object { $_.Name -eq 'nvidia' -or $_.Name -like 'nvidia_*' } | Remove-Item -Recurse -Force
+  $removedBytes = 0
+}
+Get-ChildItem $telaDist -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host '  · 已剔除 .venv 里无用的 nvidia-cublas/cuda-nvrtc 残留与 __pycache__（Studio/引擎文件未动）'
 $runtimePy = Join-Path $telaDist 'runtime\python'
 $basePy = 'E:\Comfy-Desktop\ComfyUI-Installs\comfy\standalone-env'
+$venvCfgSrc = Join-Path $telaRoot '.venv\pyvenv.cfg'
+if (Test-Path $venvCfgSrc) {
+  $m = [regex]::Match((Get-Content $venvCfgSrc -Raw), '(?m)^home\s*=\s*(.+)$')
+  if ($m.Success -and (Test-Path (Join-Path $m.Groups[1].Value.Trim() 'python.exe'))) { $basePy = $m.Groups[1].Value.Trim() }
+}
 if (Test-Path (Join-Path $basePy 'python.exe')) {
   if (Test-Path $runtimePy) { Remove-Item $runtimePy -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $runtimePy | Out-Null
-  foreach ($f in @('python.exe', 'pythonw.exe', 'python3.dll', 'python313.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+  foreach ($f in @('python.exe', 'pythonw.exe', 'python3.dll', 'python313.dll', 'python312.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
     $src = Join-Path $basePy $f
     if (Test-Path $src) { Copy-Item $src $runtimePy -Force }
   }
   Copy-Item (Join-Path $basePy 'DLLs') (Join-Path $runtimePy 'DLLs') -Recurse -Force
-  # 标准库：剔除 site-packages(含 torch 等)、示例、GUI、缓存
   $skipDirs = @('site-packages', 'test', 'idlelib', 'turtledemo', 'tkinter', 'lib2to3', 'ensurepip', '__pycache__')
   robocopy (Join-Path $basePy 'Lib') (Join-Path $runtimePy 'Lib') /E /XD $skipDirs /XF *.pdb /NFL /NDL /NJH /NJS /NP | Out-Null
   $rtSize = (Get-ChildItem $runtimePy -Recurse -File | Measure-Object Length -Sum).Sum
   Write-Host ("  · runtime\python: {0:N1} MB" -f ($rtSize / 1MB))
-  # venv 的 base 解释器改指向随包运行时，装到任何机器都能直接跑（不依赖首次启动修复）
   $venvCfg = Join-Path $telaDist '.venv\pyvenv.cfg'
   if (Test-Path $venvCfg) {
     $ver = [regex]::Match((Get-Content $venvCfg -Raw), '(?m)^version\s*=\s*(.+)$').Groups[1].Value.Trim()
@@ -95,25 +186,50 @@ if (Test-Path (Join-Path $basePy 'python.exe')) {
       "version = $ver"
       "executable = $(Join-Path $runtimePy 'python.exe')"
     ) | Set-Content $venvCfg -Encoding UTF8
-    Write-Host "  · .venv/pyvenv.cfg -> 随包运行时"
+    Write-Host '  · .venv/pyvenv.cfg -> 随包运行时'
   }
 } else {
   Write-Host "  · 警告：未找到基准解释器 $basePy，跳过内置运行时"
 }
 
-Write-Host '[7/8] 生成 H3-Canvas.exe'
-Copy-Item (Join-Path $dist 'electron.exe') (Join-Path $dist 'H3-Canvas.exe') -Force
-Remove-Item (Join-Path $dist 'electron.exe') -Force -ErrorAction SilentlyContinue
+# 打包后自检：在干净组装出来的运行时上，用【打包产物里的 Python】加载 Studio 并跑官方完整性校验（只读）
+$venvPy = Join-Path $telaDist '.venv\Scripts\python.exe'
+if (Test-Path $venvPy) {
+  $check = "import sys; sys.path.insert(0, sys.argv[1]); import studio.app; from studio.core.integrity_guard import verify_studio_integrity as v; r=v(trigger='manual'); print('PACKAGED-INTEGRITY', r.get('ok'), r.get('version'), r.get('reason')); sys.exit(0 if r.get('ok') else 1)"
+  & $venvPy '-B' '-c' $check $telaDist 2>&1 | ForEach-Object { "  $_" }
+  if ($LASTEXITCODE -ne 0) { throw '打包产物的 Studio 完整性自检失败' }
+}
 
-Write-Host '[8/8] 编译 NSIS 安装程序'
-# 复用 electron-builder 缓存里的 makensis（本机没有 npm/pnpm，也没装 Inno Setup）
+# 极速下载器：打包后 resolveDownloader 会找 process.resourcesPath/tools/downloader/downloader.exe
+# （process.resourcesPath = <安装目录>\resources），这一步把下载器放进 dist\resources\tools\downloader
+$dlSrc = Join-Path $root 'resources\tools\downloader\downloader.exe'
+if (Test-Path $dlSrc) {
+  $dlDstDir = Join-Path $dist 'resources\tools\downloader'
+  New-Item -ItemType Directory -Force -Path $dlDstDir | Out-Null
+  Copy-Item $dlSrc (Join-Path $dlDstDir 'downloader.exe') -Force
+  Write-Host '  · 极速下载器 -> resources\tools\downloader\downloader.exe'
+}
+
+Write-Host '[7/8] 生成 H3-Canvas.exe'
+# 可重跑：上次打包已经把 electron.exe 改名成 H3-Canvas.exe 时不再重复改名
+$electronOut = Join-Path $dist 'electron.exe'
+$appExeOut = Join-Path $dist 'H3-Canvas.exe'
+if (Test-Path $electronOut) {
+  Copy-Item $electronOut $appExeOut -Force
+  Remove-Item $electronOut -Force -ErrorAction SilentlyContinue
+} elseif (-not (Test-Path $appExeOut)) {
+  Copy-Item (Join-Path $electronDist 'electron.exe') $appExeOut -Force
+}
+if (-not (Test-Path $appExeOut)) { throw '缺少 H3-Canvas.exe / electron.exe' }
+
+Write-Host '[8/8] 编译 NSIS 安装程序（可选）并生成 zip 发行包'
 $makensis = 'C:\Users\Administrator\AppData\Local\electron-builder\Cache\nsis\nsis-3.0.4.1\Bin\makensis.exe'
 $nsiSrc = Join-Path $root 'scripts\h3-installer.nsi'
 $payload = Join-Path $root 'dist\payload'
 if (-not (Test-Path $makensis)) {
-  Write-Host "  · 警告：未找到 makensis（$makensis），跳过安装包"
+  Write-Host "  · 跳过 NSIS：未找到 makensis（$makensis）"
 } elseif (-not (Test-Path $nsiSrc)) {
-  Write-Host "  · 警告：未找到 $nsiSrc，跳过安装包"
+  Write-Host "  · 跳过 NSIS：未找到 $nsiSrc"
 } else {
   if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $payload | Out-Null
@@ -121,18 +237,28 @@ if (-not (Test-Path $makensis)) {
   $outExe = Join-Path $root 'dist\H3-Canvas-安装程序.exe'
   Push-Location (Split-Path $nsiSrc)
   try {
-    & $makensis '/V2' $nsiSrc
-    if ($LASTEXITCODE -ne 0) { Write-Host "  · makensis 退出码 $LASTEXITCODE" }
+    & $makensis '/V2' "/DH3_ICON=$root\resources\icon.ico" $nsiSrc
+    $mkCode = $LASTEXITCODE
   } finally { Pop-Location }
-  if (Test-Path $outExe) {
+  if ($mkCode -ne 0) {
+    Write-Host "  · 警告：NSIS 编译未成功（退出码 $mkCode；2 GB 级 payload 在 32 位 makensis 下容易内存映射失败）。分发以 zip 发行包为准。"
+  } elseif (Test-Path $outExe) {
     Write-Host ("  · {0} / {1:N0} MB" -f (Split-Path $outExe -Leaf), ((Get-Item $outExe).Length / 1MB))
   }
 }
+
+# zip 发行包（README 的主分发格式）：dist\H3-Canvas-v<version>-windows-x64.zip
+# 解压后顶层是 H3-Canvas-win32-x64\，内含 H3-Canvas.exe 与官方 tela 运行时
+$pkg = Get-Content (Join-Path $root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$zipOut = Join-Path $root ("dist\H3-Canvas-v{0}-windows-x64.zip" -f $pkg.version)
+if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+Write-Host "  · 生成 zip 发行包（约 2 GB，需要几分钟）..."
+# 本机没有 tar.exe；PowerShell 5.1 自带的 ZipFile 会写反斜杠条目，所以用 scripts\make_zip.py（正斜杠、排除 __pycache__/debug.log）
+& $py (Join-Path $root 'scripts\make_zip.py') $dist $zipOut
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zipOut)) { throw 'zip 发行包生成失败' }
+Write-Host ("  · {0} / {1:N0} MB" -f (Split-Path $zipOut -Leaf), ((Get-Item $zipOut).Length / 1MB))
 
 Write-Host "完成: $dist"
 Get-ChildItem $dist | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
 $telaSize = (Get-ChildItem $telaDist -Recurse -File | Measure-Object Length -Sum).Sum
 Write-Host ("内置 tela: {0} 个文件 / {1:N0} MB" -f (Get-ChildItem $telaDist -Recurse -File).Count, ($telaSize/1MB))
-
-
-

@@ -6,7 +6,6 @@ import crypto from 'node:crypto'
 import { execFile, execSync, spawn } from 'node:child_process'
 import { dohAgentFor, proxyAgentFor } from '../net/proxy'
 import { channelLabel, githubJson, latestReleaseFromAtom } from '../net/github'
-import { patchTelaCodePage } from './launcher'
 import type { EngineCheckResult, EngineProgress, EngineUpdateResult } from '@shared/tela'
 
 export type { EngineCheckResult, EngineProgress, EngineUpdateResult }
@@ -782,9 +781,6 @@ async function runUpdateEngine(
   }
 
   onProgress({ phase: 'done', pct: 100, text: `引擎已更新 ${info.current || '?'} → ${info.latest}` })
-  // v0.5.19 的 tela.exe 带 UTF-8 ACP 清单，在中文 Windows 上任何模型加载都会崩（Win32 1113）；
-  // 换完立刻抹掉，别等下次启动
-  const patched = patchTelaCodePage(root)
   // 换完就没用了：626MB 的包 + 解压残壳，留着白占 1.2GB
   try {
     fs.rmSync(zipPath, { force: true })
@@ -797,6 +793,6 @@ async function runUpdateEngine(
     from: info.current,
     to: info.latest,
     backups,
-    message: `引擎已更新到 v${info.latest}${patched ? '（已修补中文系统代码页兼容）' : ''}。重启 Tela 服务后新引擎生效（旧版保留在 bin.old-${suffix}）。`
+    message: `引擎已更新到 v${info.latest}。重启 Tela 服务后新引擎生效（旧版保留在 bin.old-${suffix}）。`
   }
 }

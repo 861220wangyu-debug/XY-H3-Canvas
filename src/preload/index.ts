@@ -134,8 +134,19 @@ const api = {
       ipcRenderer.invoke(IPC.telaSaveMask, args),
     detectCuts: (args: { videoPath: string; threshold?: number }) =>
       ipcRenderer.invoke(IPC.telaDetectCuts, args) as Promise<import('@shared/tela').TelaCutDetectResult>,
-    watchPrompt: (args: { videoPath: string; roleImage?: string; swapEngine?: string }) =>
-      ipcRenderer.invoke(IPC.telaWatchPrompt, args) as Promise<import('@shared/tela').TelaWatchPromptResult>,
+    watchPrompt: (args: {
+      videoPath: string
+      roleImage?: string
+      swapEngine?: string
+      extraImages?: string[]
+      extraRoles?: string[]
+      sceneNote?: string
+      promptStyle?: string
+      keepBg?: boolean
+      blurMode?: string
+      seconds?: number
+      notes?: string
+    }) => ipcRenderer.invoke(IPC.telaWatchPrompt, args) as Promise<import('@shared/tela').TelaWatchPromptResult>,
     concat: (args: { clips: string[]; outName?: string; reencode?: boolean; projectId?: string }) =>
       ipcRenderer.invoke(IPC.telaConcat, args) as Promise<import('@shared/tela').TelaConcatResult>,
     logsFull: (): Promise<{ lines: string[] }> => ipcRenderer.invoke(IPC.telaLogsFull),

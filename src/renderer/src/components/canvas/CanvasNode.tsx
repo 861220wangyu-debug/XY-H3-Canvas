@@ -20,6 +20,8 @@ export type NodeKind =
   | 'upscale'
   /** 对比节点：同一框内 A/B 两份素材，拖动分割线对比（类似 ComfyUI 的 Image Compare） */
   | 'compare'
+  /** 人物替换节点：原视频 + 角色图 → 换人成片（Tela /api/generate/swap，ref2va / viggle） */
+  | 'swap'
 
 export interface CanvasNodeData {
   id: string
@@ -89,7 +91,8 @@ export const KIND_META: Record<NodeKind, { icon: string; label: string; ratio: n
   asset: { icon: 'folder', label: '素材节点', ratio: 0.7, width: 280 },
   config: { icon: 'grid', label: '生成配置', ratio: 0.55, width: 300 },
   upscale: { icon: 'maximize', label: '超分', ratio: 9 / 16, width: 340 },
-  compare: { icon: 'layers', label: '对比节点', ratio: 0.62, width: 340 }
+  compare: { icon: 'layers', label: '对比节点', ratio: 0.62, width: 340 },
+  swap: { icon: 'wand', label: '人物替换', ratio: 9 / 16, width: 340 }
 }
 
 /** 节点本体（标题 + 预览 + 连接点）。控制面板由 NodePanel 在缩放层外渲染。 */
@@ -150,6 +153,9 @@ function NodeCardBase({
   // 节点宽统一（340），高度按素材自身宽高比算：同比例的素材不管原分辨率多大，落在画布上一样大。
   const h = node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
   const isBusy = node.status === 'running'
+  // 4 MP 档（2560×1440 起）引擎不做逐步 TAE 解码，预览帧要到采样末尾才出现，
+  // 采样中显示的"色块"其实只是 latent 线性投影。这种画幅换一句文案，别让人以为预览坏了。
+  const heavyPreview = Number(String(node.tela?.mp ?? '').replace(/[^0-9.]/g, '')) >= 3
   // 进度环：0..1 归一，跑满一圈即 100%；圆角半径跟节点框（rounded-[10px]）对齐，矮节点自动收小
   const pct = Math.max(0, Math.min(1, node.progress ?? 0))
   const ringR = Math.max(2, Math.min(9, Math.min(node.w, h) / 2 - 2))
@@ -300,7 +306,7 @@ function NodeCardBase({
           {/* 首帧还没到的那几秒：说清楚现在画面是参考图，别让人以为预览坏了 */}
           {isBusy && !preview && (node.kind === 'video' || node.kind === 'image') && (
             <span className="pointer-events-none absolute bottom-2 right-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white/55">
-              等待 TAEH3 首帧…
+              {heavyPreview ? '4MP 大图 · 预览帧出现较慢' : '等待 TAEH3 首帧…'}
             </span>
           )}
 
@@ -492,6 +498,10 @@ function EmptyPlaceholder({ kind }: { kind: NodeKind }): JSX.Element {
     upscale: [
       { icon: 'maximize', label: '连入图片 → 2× 放大' },
       { icon: 'video', label: '连入视频 → 时序超分' }
+    ],
+    swap: [
+      { icon: 'video', label: '连入视频 → 提供动作与镜头' },
+      { icon: 'image', label: '连入角色图 → 新的主体' }
     ]
   }
   if (kind === 'director') {
@@ -516,7 +526,7 @@ function EmptyPlaceholder({ kind }: { kind: NodeKind }): JSX.Element {
   return (
     <div className="relative h-full w-full">
       <div className="absolute inset-0 flex items-center justify-center text-white/20">
-        <Icon name={kind === 'video' ? 'play' : 'image'} size={34} />
+        <Icon name={kind === 'video' ? 'play' : kind === 'swap' ? 'wand' : 'image'} size={34} />
       </div>
       {list.length > 0 && (
         <div className="absolute bottom-3 left-3 space-y-1.5">

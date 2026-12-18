@@ -16,6 +16,7 @@ description: 在 H3-Canvas 上把一份剧本（.md/.txt）变成可跑的节点
 | `image` | 出定妆图 / 场景图 / 首帧 | 是 |
 | `video` | 主产出，MiniMax-H3 视频 | 是 |
 | `upscale` | 成片超分（SeedVR2 / 其它） | 是 |
+| `swap` | 人物替换（原片提供动作镜头，只把主体换掉） | 是 |
 | `compare` | A/B 对比（两条候选并存时的质检位） | 否 |
 | `config` | 聚合提示词枢纽（把上游多段描述合成一条） | 是 |
 
@@ -68,6 +69,15 @@ description: 在 H3-Canvas 上把一份剧本（.md/.txt）变成可跑的节点
 
 `create_graph` 的 `edges` 用 **key** 引用（不是 nodeId），前端负责换 id、排坐标、编组、连线。
 
+### 人物替换节点（`swap`）
+
+换人不是「重新生成一遍」，而是把已有片子的动作/运镜/背景全部沿用，只替换主体。所以它的上游必须是两条：**一段有内容的 `video`**（提供动作与镜头）+ **一张有 `assetPath` 的 `image`**（新主体）。二者缺一不能跑。
+
+- 面板里 `swapDurMode`：`preview_5s`（先花十几分钟验主体像不像）/ `full`（原片多长输出多长，小时级）。
+- 多张图上游时用 `swapRoleId` 指明哪一张是主角，其余按 `swapExtraRoles`（`scene|clothing|prop|style|other`）当额外参考。
+- `swapKeepBg` 默认保留原背景；原主体轮廓透出来（鬼影）时把 `swapBlurMode` 改 `head_only` / `full_body`。
+- 镜头层面需要新动作时，别在 swap 节点里硬写动作描述，另起一条 video 节点生成动作片，再接到 swap 上。
+
 ## 四、质检清单（建完自查，也用于回答「这版能不能跑」）
 
 - 每个 video 节点有非空 prompt，且 `seconds` 与提示词里的镜头时间码对得上。
@@ -76,6 +86,7 @@ description: 在 H3-Canvas 上把一份剧本（.md/.txt）变成可跑的节点
 - 竖屏项目里所有节点 `aspect` 一致（`9:16`），别混 `16:9`。
 - 空节点、孤立节点（没有入边也没有出边）要么补上线，要么别留在画布上。
 - 需要超分的镜头，把 `upscale` 节点接在 video 后面，而不是改 video 自己的 `postUpscale` 和实验参数叠加。
+- 换人节点（`swap`）必须同时连到「有素材的视频」和「有素材的图片」；只有视频没图会报「缺角色图」，只有图没视频会报「缺原视频」。
 
 ## 五、回复口径
 

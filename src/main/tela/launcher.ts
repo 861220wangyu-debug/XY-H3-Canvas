@@ -2,162 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, execFile, execSync, type ChildProcess } from 'node:child_process'
 import { app } from 'electron'
-import { healStudioUpdater } from './integrity'
+import { runtimeIntegrity } from './integrity'
+import { ensurePreviewBridge } from './previewBridge'
 
 /**
  * 内置 Tela 服务启动器：打包后 tela 运行时随应用一起分发（<应用目录>\tela 或 resources\tela）。
  * 只拉起 Studio（FastAPI），模型目录由用户在设置里选；不选则沿用 tela/studio_config.json 的 models_dir。
  */
-/**
- * Tela Studio 0.4.x 的 updater 有个坑：更新包里只要带了 studio_config.json 或 __pycache__，
- * 整个包就被判成“含白名单外路径”而拒绝安装——官方 0.4.9 包正是如此，结果谁都更新不了。
- * 这些文件本来就不该覆盖，正确做法是跳过而不是整包拒绝。这里在启动前做幂等修补：
- * 官方哪天自己修了（文案变了）就匹配不到，原样跳过，不影响启动。
- */
-const UPDATER_PATCH_MARK = 'TWY_PATCH_SKIP_DISALLOWED'
-
-export function patchTelaUpdater(root: string): boolean {
-  const file = path.join(root, 'studio', 'updater.py')
-  try {
-    if (!fs.existsSync(file)) return false
-    // v0.5.0+ 起 studio 带签名清单：这个文件（以及 studio/ 下所有核心文件）哪怕只多一行注释，
-    // 本地 sha 比对都会判「被非法修改」，随后 /api/generate/* 全部 403。
-    // 而 0.5.x 的官方包里已经没有白名单外文件（77 项里无 studio_config.json / __pycache__），
-    // 当年的补丁在这里只剩副作用 —— 有清单就一律不动，改由 integrity.ts 做校验与自愈。
-    if (fs.existsSync(path.join(root, 'studio', 'integrity_manifest.json'))) return false
-    const src = fs.readFileSync(file, 'utf8')
-    const callMark = `skipped.append(info.filename)  # ${UPDATER_PATCH_MARK}`
-    const contMark = `continue  # ${UPDATER_PATCH_MARK}`
-    const declMark = `skipped: list[str] = []  # ${UPDATER_PATCH_MARK}`
-    const rollMark = `require_core_files=(action != "rollback")  # ${UPDATER_PATCH_MARK}`
-    const has = (m: string): boolean => src.includes(m)
-    if (has(callMark) && has(contMark) && has(declMark) && has(rollMark)) return false
-
-    let next = src
-    if (!has(callMark)) {
-      next = next.replace(
-        'raise ValueError(f"更新包包含不在白名单内的文件路径：{info.filename}")',
-        `${callMark}\n                continue`
-      )
-    }
-    if (!has(contMark)) {
-      next = next.replace(
-        'raise ValueError(f"更新包包含非法路径：{member.filename}")',
-        contMark
-      )
-    }
-    if (!has(declMark)) {
-      // 必须接在 entries 声明后面：后面还有 entry_sizes / total_uncompressed 两行，
-      // 早先按「entries 紧跟 total_uncompressed」匹配永远不中，skipped 就没定义，一旦遇到白名单外的文件直接 NameError
-      next = next.replace(
-        '    entries: list[str] = []',
-        `    entries: list[str] = []\n    ${declMark}`
-      )
-    }
-    if (!has(rollMark)) {
-      // 回滚到旧版时旧备份本来就没有后来新增的核心文件（如 h3_prompt_skill.py），
-      // 官方校验会把它们当「包不完整」拒绝，导致所有历史备份都回滚不了。
-      next = next.replace(
-        'require_core_files=True,',
-        rollMark
-      )
-    }
-    if (next === src) return false
-    fs.writeFileSync(file, next, 'utf8')
-    return true
-  } catch {
-    /* 补丁写不进去就继续启动，最多是更新按钮回到原样 */
-    return false
-  }
-}
-
-/**
- * v0.5.19 的 tela.exe 内嵌了 `<activeCodePage>UTF-8</activeCodePage>` 清单（PR #212 引入），
- * 于是进程 ANSI 代码页变成 65001；而引擎创建时会调 nvidia-smi 读 GPU 进程列表，
- * nvidia-smi 没有该清单、按系统 CP936 输出中文路径，引擎拿 GBK 字节按 UTF-8 解就抛 Win32 1113
- * （"在多字节的目标代码页中，没有此 Unicode 字符可以映射到的字符"），任何真正加载模型的命令都秒崩。
- * 官方在 v0.5.20 才修，这里做等长抹除：把该元素整段替换成空格，XML 仍合法、PE 资源大小不变、
- * 进程代码页回到系统默认，与 v0.5.18 行为一致。幂等，重复调用返回 false。
- */
-export function patchTelaCodePage(root: string): boolean {
-  const exe = path.join(root, 'bin', 'tela.exe')
-  try {
-    if (!fs.existsSync(exe)) return false
-    const buf = fs.readFileSync(exe)
-    const raw = buf.toString('latin1')
-    const re = /<activeCodePage[^>]*>[^<]*<\/activeCodePage>/g
-    let changed = false
-    let m: RegExpExecArray | null
-    while ((m = re.exec(raw)) !== null) {
-      buf.fill(0x20, m.index, m.index + m[0].length)
-      changed = true
-    }
-    if (!changed) return false
-    fs.writeFileSync(exe, buf)
-    return true
-  } catch {
-    /* 改不动就照常启动，最多是该版本仍然 1113 */
-    return false
-  }
-}
-
-/**
- * 预览协议补丁：Studio 把传给 tela 的环境变量 TELA_PREVIEW_PROTO 硬编码成 ansi，
- * 管道里只能拿到 41×24 的半块字符画。改成 kitty 后 tela 直接吐 \x1b_G 真帧
- * （实测 0.5.22 + 448×256 六步：62 帧 256×146 RGB，与最终出图同一源）。
- * 0.5.21 及更早只给终态一帧，切了反而丢掉过程预览，所以由调用方按版本 gate。
- * 目标文件随 Studio 版本不同：0.4.15 内置版是 studio/app.py；0.5.x 挪到 studio/core/config_store.py。
- * 这两个文件都不在 Studio 的完整性清单里（清单 9 项：run_tela.py / bat / LICENSE / integrity_guard.py /
- * updater.py / avatar / index.html / anti-resale.js / main.js），改了不触发 403。
- * 幂等：已经是 kitty 就返回 false；改之前备份到 <root>/.integrity-bak/。
- */
-export function patchPreviewProto(root: string, proto = 'kitty'): boolean {
-  const from = '"TELA_PREVIEW_PROTO": "ansi"'
-  const to = `"TELA_PREVIEW_PROTO": "${proto}"`
-  const targets = [
-    path.join(root, 'studio', 'app.py'),
-    path.join(root, 'studio', 'core', 'config_store.py')
-  ]
-  for (const file of targets) {
-    try {
-      if (!fs.existsSync(file)) continue
-      const src = fs.readFileSync(file, 'utf8')
-      if (src.includes(to)) return false
-      if (!src.includes(from)) continue
-      const bak = path.join(root, '.integrity-bak')
-      fs.mkdirSync(bak, { recursive: true })
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-      fs.copyFileSync(file, path.join(bak, `${path.basename(file)}-proto-ansi-${stamp}`))
-      fs.writeFileSync(file, src.replace(from, to), 'utf8')
-      return true
-    } catch {
-      /* 改不动就继续启动，预览退回字符画 */
-    }
-  }
-  return false
-}
-
-/** 本地引擎版本是否 ≥ 指定版本（读不到版本按不满足处理，宁可保住字符画预览） */
-async function engineAtLeast(binDir: string, want: string): Promise<boolean> {
-  const exe = path.join(binDir, 'tela.exe')
-  if (!fs.existsSync(exe)) return false
-  const ver = await new Promise<string>((resolve) => {
-    execFile(exe, ['--version'], { windowsHide: true, timeout: 20_000 }, (err, stdout, stderr) => {
-      resolve(err ? '' : `${stdout}${stderr}`)
-    })
-  })
-  const got = /tela\s+(\d+\.\d+\.\d+)/i.exec(ver)?.[1]
-  if (!got) return false
-  const a = got.split('.').map((x) => parseInt(x, 10) || 0)
-  const b = want.split('.').map((x) => parseInt(x, 10) || 0)
-  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
-    const x = a[i] ?? 0
-    const y = b[i] ?? 0
-    if (x !== y) return x > y
-  }
-  return true
-}
-
 /** applyStudioUpdate 结果：verified=true 表示已经确认新版本在线 */export interface StudioApplyResult {
   ok: boolean
   from: string
@@ -485,36 +336,76 @@ export class TelaLauncher {
     return { root: this.resolveRoot(), running: this.child !== null && !this.child.killed }
   }
 
-  async start(): Promise<{ ok: boolean; message: string; root?: string }> {
+  /** 画布自己的后端日志（userData\logs），不写进 tela 目录 */
+  private backendLogPath(): string {
+    try {
+      const dir = path.join(app.getPath('userData'), 'logs')
+      fs.mkdirSync(dir, { recursive: true })
+      return path.join(dir, 'tela-backend.log')
+    } catch {
+      return ''
+    }
+  }
+
+  /**
+   * 用候选解释器真实 import 一次 Studio：缺依赖、半升级造成的 ImportError 都在这里暴露，
+   * 不会被“进程 spawn 成功”骗过去。只执行 Python，不写任何 Studio 文件。
+   */
+  private probePython(
+    entry: { cmd: string; args: string[] },
+    root: string,
+    env: NodeJS.ProcessEnv
+  ): Promise<{ ok: boolean; detail: string }> {
+    const code = "import sys; sys.path.insert(0, sys.argv[1]); import studio.app; print('h3-canvas-probe-ok')"
+    return new Promise((resolve) => {
+      execFile(
+        entry.cmd,
+        [...entry.args, '-B', '-c', code, root],
+        { cwd: root, env, windowsHide: true, timeout: 40_000, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          if (!err && String(stdout).includes('h3-canvas-probe-ok')) {
+            resolve({ ok: true, detail: '' })
+            return
+          }
+          const text = `${stderr || ''}\n${stdout || ''}\n${err ? err.message : ''}`
+          const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+          const errLine = [...lines].reverse().find((l) => /Error|Exception|Traceback|No module/i.test(l))
+          resolve({ ok: false, detail: errLine || lines[lines.length - 1] || '未知错误' })
+        }
+      )
+    })
+  }
+
+  async start(): Promise<{ ok: boolean; message: string; root?: string; logPath?: string }> {
     const root = this.resolveRoot()
     if (!root) return { ok: false, message: '找不到内置 Tela 运行时（tela\\run_tela.py）' }
-    // 每次启动都检查一遍：装完新版后官方 updater.py 会覆盖回有 bug 的版本，这里补回来
-    // （0.5.x 有签名清单时这个补丁会自动跳过，改由下面 healStudioUpdater 处理）
-    patchTelaUpdater(root)
-    // 同理：引擎更新会把带 UTF-8 清单的 tela.exe 换回来，启动前再抹一次（幂等，已是干净版则秒返回）
-    patchTelaCodePage(root)
-    // 预览协议：Studio 官方更新会把硬编码的 ansi 恢复回来，这里补成 kitty。
-    // 0.5.22 起引擎才逐步吐真帧，低版本切了只剩终态一帧，所以按版本 gate。
-    const binDir = path.join(root, 'bin')
-    if (await engineAtLeast(binDir, '0.5.22')) patchPreviewProto(root)
-    // 签名清单自愈：更新包里的 updater.py 与清单不符会直接 403，生成全被拦。拉起服务前先对齐。
-    let healNote = ''
-    try {
-      const heal = await healStudioUpdater(root, (l) => console.log(l))
-      if (heal.changed || !heal.ok) healNote = heal.message
-    } catch (e) {
-      healNote = `Studio 完整性自检异常：${(e as Error).message}`
+
+    // 只读巡检：画布不改 Studio / tela 的任何文件；不一致就明确告知，由官方完整包修复
+    const integ = runtimeIntegrity(root)
+    if (!integ.ok) {
+      return {
+        ok: false,
+        root,
+        message:
+          `Studio 运行时完整性异常（清单 v${integ.version || '未知'}）：` +
+          `${integ.mismatched.join('、')} 与官方签名清单不一致。` +
+          `画布不会修改 Studio 文件；请用官方 Tela Studio v${integ.version || '最新版'} 完整包修复该运行时（保留 studio_config.json / models / outputs）。`
+      }
     }
+
+    // 画布侧预览桥：只写 .venv 的 site-packages（studio 目录与签名清单一律不动），
+    // 让 Studio 调引擎时把预览协议换成 kitty 真帧；装不上就按 Studio 原生 ANSI HUD 映射兜底
+    try {
+      const bridge = ensurePreviewBridge(root)
+      if (!bridge.ok) console.warn('[tela] preview bridge not installed:', bridge.detail)
+    } catch {
+      /* 保留 ANSI 兜底 */
+    }
+
     // 已经在跑（用户自己开的或上一次启动的）就直接复用，避免起第二个端口
     try {
-      const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`)
-      if (alive.ok) {
-        return {
-          ok: true,
-          message: healNote ? `Tela 服务已在线，直接复用；${healNote}` : 'Tela 服务已在线，直接复用',
-          root
-        }
-      }
+      const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
+      if (alive.ok) return { ok: true, message: 'Tela 服务已在线，直接复用', root }
     } catch {
       /* 未在线，继续启动 */
     }
@@ -531,94 +422,127 @@ export class TelaLauncher {
     const env = {
       ...process.env,
       TELA_NO_BROWSER: '1',
-      TELA_PORT: String(port)
+      TELA_PORT: String(port),
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8'
     }
 
+    // 先探测哪个解释器真能加载 Studio：随包 runtime 可能只有标准库，带依赖的是 .venv
     const candidates = this.pythonCandidates(root)
-    let child: ChildProcess | null = null
-    const tried: string[] = []
+    const problems: string[] = []
+    let chosen: { cmd: string; args: string[] } | null = null
     for (const c of candidates) {
-      child = await this.spawnTela(c, root, env)
-      if (child) break
-      tried.push(c.args.length ? `${c.cmd} ${c.args.join(' ')}` : c.cmd)
+      const probe = await this.probePython(c, root, env)
+      if (probe.ok) {
+        chosen = c
+        break
+      }
+      problems.push(`${[c.cmd, ...c.args].join(' ')} → ${probe.detail}`)
     }
-    if (!child) {
+    if (!chosen) {
       return {
         ok: false,
-        message: `找不到可用的 Python（尝试过：${tried.join(' / ')}）。装 Python 3.12+ 后执行 pip install -r tela\\requirements.txt，或设置环境变量 TWY_PYTHON 指向 python.exe`,
-        root
+        root,
+        message:
+          `Tela 后端起不来：没有可用的 Python 环境能加载 Studio。` +
+          problems.join('；') +
+          `。请用官方包补齐运行时依赖（tela\\.venv 或随包 runtime），或设置 TWY_PYTHON 指向可用的 python.exe。`
       }
     }
-    this.child = child
-    child.on('exit', () => {
-      this.child = null
-    })
-    child.on('error', () => {
-      this.child = null
-    })
 
-    // 等 /api/status 起来（Tela 首次启动要初始化 CUDA/依赖，最多等 90 秒）
+    const logPath = this.backendLogPath()
+    let logStream: fs.WriteStream | null = null
+    if (logPath) {
+      try {
+        logStream = fs.createWriteStream(logPath, { flags: 'a' })
+        logStream.write(`\n===== ${new Date().toISOString()} start [${chosen.cmd}] port=${port} root=${root} =====\n`)
+      } catch {
+        logStream = null
+      }
+    }
+    const tail = { text: '' }
+    const appendLog = (chunk: string): void => {
+      tail.text = (tail.text + chunk).slice(-16_000)
+      logStream?.write(chunk)
+    }
+
+    let child: ChildProcess
+    try {
+      child = spawn(chosen.cmd, [...chosen.args, 'run_tela.py'], {
+        cwd: root,
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    } catch (e) {
+      logStream?.end()
+      return { ok: false, root, logPath: logPath || undefined, message: `Tela 后端进程创建失败：${(e as Error).message}` }
+    }
+    child.stdout?.on('data', (d: Buffer) => appendLog(d.toString('utf8')))
+    child.stderr?.on('data', (d: Buffer) => appendLog(d.toString('utf8')))
+    let exited = false
+    let exitCode: number | null = null
+    child.on('exit', (code) => {
+      exited = true
+      exitCode = code
+      if (this.child === child) this.child = null
+      logStream?.end()
+    })
+    child.on('error', (err) => {
+      exited = true
+      appendLog(`\n[spawn error] ${err.message}\n`)
+    })
+    this.child = child
+
+    const summarize = (): string => {
+      const lines = tail.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+      const errLine = [...lines].reverse().find((l) => /Error|Exception|Traceback|Failed|failed|No such file/i.test(l))
+      return errLine || lines.slice(-2).join(' | ') || '（没有输出）'
+    }
+
+    // 等 /api/status 起来（首次启动要初始化依赖，最多等 90 秒）；子进程死掉就立刻报错，不再干等
     const deadline = Date.now() + 90_000
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1500))
+      await new Promise((r) => setTimeout(r, 1200))
       try {
-        const res = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`)
+        const res = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
         if (res.ok) {
           const json = (await res.json()) as { version?: string }
-          const base = `Tela ${json.version ?? ''} 已启动（端口 ${port}）`
-          return { ok: true, message: healNote ? `${base}；${healNote}` : base, root }
+          return { ok: true, message: `Tela ${json.version ?? ''} 已启动（端口 ${port}）`, root }
         }
       } catch {
         /* 还在启动 */
       }
+      if (exited) {
+        return {
+          ok: false,
+          root,
+          logPath: logPath || undefined,
+          message: `Studio 启动失败（退出码 ${exitCode ?? '未知'}）：${summarize()}。完整日志：${logPath || '未写入'}`
+        }
+      }
     }
-    return { ok: false, message: 'Tela 启动超时：看 tela 控制台日志确认是否缺 CUDA/依赖', root }
+    return {
+      ok: false,
+      root,
+      logPath: logPath || undefined,
+      message: `Tela 启动超时（90s）：${summarize()}。完整日志：${logPath || '未写入'}`
+    }
   }
 
   dispose(): void {
-    if (this.child && !this.child.killed) this.child.kill()
-    this.child = null
-  }
-
-  /**
-   * 补丁是写磁盘的，正在跑的 Tela 内存里还是旧代码，必须让它重新加载一次。
-   * 只重启我们自己拉起的那份，且队列里有任务时不打断。
-   */
-  async restartAfterPatch(): Promise<void> {
-    const raw = this.baseUrl().replace(/\/+$/, '')
-    let port = 17860
-    try {
-      port = Number(new URL(this.baseUrl()).port || 17860)
-    } catch {
-      /* 地址不合法就用默认端口 */
-    }
-    // 队列里有任务在跑就不打断，等下次启动再重载
-    try {
-      const r = await fetch(`${raw}/api/queue`)
-      if (r.ok) {
-        const q = (await r.json()) as { running?: boolean; pending_count?: number }
-        if (q.running || (q.pending_count ?? 0) > 0) return
-      }
-    } catch {
-      /* 查不到就当作空闲 */
-    }
-
+    // Windows 上 child.kill() 只结束 run_tela.py supervisor，worker 会留下来继续占着端口/显存：
+    // 下次启动画布时旧 Studio（可能还没加载预览桥）仍占 17860，新 Studio 被挤到 17861，画布却还在连旧进程。
+    // 退出时用 taskkill /T 把整棵进程树收掉（停服时已有同类逻辑）；非 Windows 仍走 child.kill()。
     if (this.child && !this.child.killed) {
-      this.dispose()
-    } else if (process.platform === 'win32') {
-      // Tela 是上一次进程拉起的（现在成了孤儿）：杀掉 worker，让 supervisor 用新代码重拉
+      const pid = this.child.pid ?? 0
+      if (pid) this.killTree(pid)
       try {
-        const out = execSync('netstat -ano -p tcp', { encoding: 'utf8' })
-        const line = out
-          .split(/\r?\n/)
-          .find((l) => new RegExp(`:${port}\\s+\\S+\\s+LISTENING`, 'i').test(l))
-        const pid = line ? Number(line.trim().split(/\s+/).pop()) : 0
-        if (pid) execSync(`taskkill /PID ${pid} /F`)
+        this.child.kill()
       } catch {
-        /* 杀不掉就走下面的 start 兜底 */
+        /* 已退出 */
       }
     }
-    await new Promise((r) => setTimeout(r, 2500))
-    await this.start()
+    this.child = null
   }
 }

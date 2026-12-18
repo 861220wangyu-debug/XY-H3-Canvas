@@ -377,8 +377,17 @@ export class TelaClient {
     guide_video: string
     role_image?: string
     extra_images?: string[]
+    /** 额外参考图语义，与 studio 同名字段 */
+    extra_ref_roles?: string[]
+    swap_scene_note?: string
     swap_engine?: string
     prompt_style?: string
+    keep_bg?: boolean
+    keep_audio?: boolean
+    blur_mode?: string
+    /** 试片时长（秒）：preview_5s 传 5，全长传视频总长 */
+    seconds?: number
+    notes?: string
   }): Promise<TelaWatchPromptResult> {
     return requestJson<TelaWatchPromptResult>(this.u('/api/swap/watch-prompt'), {
       method: 'POST',

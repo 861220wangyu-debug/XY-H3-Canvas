@@ -183,6 +183,8 @@ export interface NodeGen {
   latentUpscalerS2?: number
   latentUpscalerDenoise?: number
   latentUpscalerScale?: number
+  /** 潜空间放大的精炼步数（tela v0.5.23+/Studio latent_upscaler_steps）：1 或 2；空/0 = 引擎默认（split 按 S1+S2 自动拆） */
+  latentUpscalerSteps?: number
   /** split 二采的分界 sigma（空 = 引擎按步数自动挑） */
   latentUpscalerSplitSigma?: number
   /** 结构控制：off | ref1（用第 1 张参考图）| video（用连入视频） */
@@ -265,10 +267,37 @@ export interface NodeGen {
   swapGuideMp?: string
   /** 走 CodecOPSD 参考编码 */
   swapUseCodecopsd?: boolean
-  /** 是否生成三向角色设定（turnaround） */
+  /** 角色图是三视图（正/侧/背）：引擎会按三视图拆参考，而不是当单张人像 */
   swapIsTurnaround?: boolean
+  /** 新角色特征描述（studio「新角色特征」）：留空由引擎自己看角色图写 */
+  swapRoleDesc?: string
+  /** 原视频内容描述（studio「原视频描述」）：留空由引擎按抽帧理解 */
+  swapTargetDesc?: string
   /** 参考区域遮罩（白=换，黑=留）的绝对路径 */
   swapRefMask?: string
+  /**
+   * 输出时长档：preview_5s 只出 5.17 秒试片，full 跟原视频同长（长片自动分窗）。
+   * 与 Tela SwapGenReq.duration_mode 同名；以前是拿 seconds 猜的，分段/续跑都会误判。
+   */
+  swapDurMode?: 'preview_5s' | 'full'
+  /** 主角色图来自哪个上游节点：上游连了多张图时，指哪张当 role_image，其余当额外参考 */
+  swapRoleId?: string
+  /**
+   * 每张上游图的用途，按节点 id 存（不是按下标）：
+   * 按下标一旦上游顺序变了或主角切换，用途就会串到别的图上，这是之前「选中的属性跑偏」的根因。
+   * 取值与引擎 extra_ref_roles 同一套：role（主角色）| outfit | prop | bg | symbol | face | other | none
+   */
+  swapImgRoles?: Record<string, string>
+  /** 额外参考图的语义（顺序对应额外图），提交时由 swapImgRoles 按 refs 顺序算出：outfit | prop | bg | symbol | face | other */
+  swapExtraRoles?: string[]
+  /** 场景补充说明，随提示词一起进 --swap-scene-note */
+  swapSceneNote?: string
+  /**
+   * 音轨策略（换人独立：auto | generate | none）。
+   * 换人默认必须是 auto（继承原声），跟 studio「自动继承原声」一致；
+   * 走通用的 audioMode 会带回文生视频的 generate，等于给换好的片子重新配一遍音。
+   */
+  swapAudioMode?: 'auto' | 'generate' | 'none'
 }
 
 /** 设置页「生成默认值」 */
@@ -281,6 +310,12 @@ export interface GenDefaults
       | 'recipeParams'
       // 自定义配方 id 只给面板回显，不是可下发的生成参数
       | 'customRecipeId'
+      // 换人节点专属：时长档、角色图槽位、额外参考语义、场景补充都是节点级选择，不进全局默认
+      | 'swapDurMode'
+      | 'swapRoleId'
+      | 'swapImgRoles'
+      | 'swapExtraRoles'
+      | 'swapSceneNote'
       // 超分与遮罩参数是节点级选择，不进全局默认值
       | 'upscaler'
       | 'upscalerScale'
@@ -349,7 +384,10 @@ export interface GenDefaults
       | 'swapGuideMp'
       | 'swapUseCodecopsd'
       | 'swapIsTurnaround'
+      | 'swapRoleDesc'
+      | 'swapTargetDesc'
       | 'swapRefMask'
+      | 'swapAudioMode'
     >
   > {
   backend: BackendId

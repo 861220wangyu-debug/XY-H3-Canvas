@@ -29,6 +29,9 @@ interface PerfDraft {
   /** 预览解码通道：auto / taeh3_12 / taeh3_24 / linear / off（tela v0.5.22+） */
   previewMode: string
   gpuLimit: number
+  /** 输出视频编码器 / preset（tela v0.5.24 起可选 NVENC；Studio 仅在引擎上报 video_codec_nvenc 时启用） */
+  videoCodec: string
+  videoPreset: string
 }
 
 /** 设置页 · Tela 后端：连接、队列、配方。 */
@@ -66,7 +69,9 @@ export function TelaTab(): JSX.Element {
       spill: String(c['spill_dir'] ?? ''),
       textQuant: String(c['text_quant'] ?? 'auto'),
       previewMode: String(c['preview_mode'] ?? 'auto'),
-      gpuLimit: Number(c['gpu_limit'] ?? 0)
+      gpuLimit: Number(c['gpu_limit'] ?? 0),
+      videoCodec: String(c['video_codec'] ?? 'libx264'),
+      videoPreset: String(c['video_preset'] ?? '')
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cfgKey])
@@ -185,14 +190,16 @@ export function TelaTab(): JSX.Element {
       const s = await window.api.tela.saveSettings({
         gpu_device: perf.gpu,
         vram_policy: perf.policy as 'auto' | 'quality' | 'speed' | 'low_vram',
-        vram_budget_mode: perf.budget as 'recommended' | 'low' | 'high' | 'custom',
+        vram_budget_mode: perf.budget as 'recommended' | 'low' | 'high' | 'custom' | 'unlimited',
         vram_budget_custom_gb: perf.vramGb,
         ram_budget_mode: perf.ramMode as 'auto' | 'custom',
         ram_budget_custom_gb: perf.ramGb,
         spill_dir: perf.spill.trim(),
         text_quant: perf.textQuant as 'auto' | 'w4a8' | 'w4a16' | 'int4' | 'nvfp4a8' | 'nvfp4' | 'int8',
         preview_mode: perf.previewMode as 'auto' | 'taeh3_12' | 'taeh3_24' | 'linear' | 'off',
-        gpu_limit: perf.gpuLimit
+        gpu_limit: perf.gpuLimit,
+        video_codec: perf.videoCodec as 'libx264' | 'auto' | 'h264_nvenc',
+        video_preset: perf.videoPreset
       })
       setTelaStatus(s)
       toast('引擎性能设置已写入 Tela', 'ok')
@@ -449,6 +456,7 @@ export function TelaTab(): JSX.Element {
                   <option value="recommended">{`recommended 推荐安全·默认防撞共享${gbText(presets?.recommended_gb)}`}</option>
                   <option value="high">{`high 最高激进·清后台冲极速${gbText(presets?.high_gb)}`}</option>
                   <option value="custom">custom 手动自定义·精准微调上限</option>
+                  <option value="unlimited">unlimited 不设上限·仅受物理显存约束（tela v0.5.23+）</option>
                 </select>
               </Field>
               <Field label="手动预算（GB）" hint={perf.budget === 'custom' ? rangeHint : 'custom 档位才生效'}>
@@ -546,6 +554,34 @@ export function TelaTab(): JSX.Element {
                   <option value="off">off（关闭预览，只等成片）</option>
                 </select>
               </Field>
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <Field label="输出视频编码" hint="libx264 兼容性最好；h264_nvenc 走 N 卡硬编（更快，需引擎上报 video_codec_nvenc；tela v0.5.24+）" className="col-span-2">
+                <select className={SELC} value={perf.videoCodec} onChange={(e) => setPerf({ ...perf, videoCodec: e.target.value })}>
+                  <option value="libx264">libx264（默认 · CPU 编码 · 兼容性最好）</option>
+                  <option value="auto" disabled={tela?.caps?.video_codec_nvenc === false}>auto（引擎自动选择 · 需 v0.5.24+ 硬编能力）</option>
+                  <option value="h264_nvenc" disabled={tela?.caps?.video_codec_nvenc === false}>h264_nvenc（NVIDIA 硬编码 · 更快 · tela v0.5.24+）</option>
+                </select>
+              </Field>
+              <div />
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-3">
+              <Field label="输出视频 preset" hint="libx264 用 ultrafast…placebo；NVENC 用 p1…p7；默认=引擎默认" className="col-span-2">
+                <select className={SELC} value={perf.videoPreset} onChange={(e) => setPerf({ ...perf, videoPreset: e.target.value })}>
+                  <option value="">默认（引擎默认）</option>
+                  <optgroup label="libx264">
+                    {['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo'].map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="NVENC">
+                    {['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'].map((v) => (
+                      <option key={v} value={v}>{v}</option>
+                    ))}
+                  </optgroup>
+                </select>
+              </Field>
+              <div />
             </div>
             <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
               显存/内存档位由 Tela 的 doctor 实测值算出；改了显卡或安全线后，正在跑的任务不会中断，下一单才用新预算。

@@ -446,6 +446,11 @@ export function TelaParams({
           </select>
         </label>
       )}
+      {gen.postUpscale && (gen.mp ?? '') === '16mp' && (
+        <div className="col-span-2 text-[10px] leading-relaxed text-amber-300/85">
+          16MP 下不执行像素超分：5120×2880 再 ×2 会到 59MP，超分器会在墙面、天空、皮肤这类平坦区注入细颗粒，看起来就是「噪点多」。要大图请用 4MP / 8MP 起步再超分。
+        </div>
+      )}
     </>
   )
 

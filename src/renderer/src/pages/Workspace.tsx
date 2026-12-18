@@ -19,6 +19,7 @@ import { MOTION_PRESETS } from '../lib/motions'
 import { MediaLightbox } from '../components/canvas/MediaLightbox'
 import { CompareLightbox } from '../components/canvas/CompareLightbox'
 import { CONFIG_NODE_ENABLED, EDITOR_ENABLED } from '../lib/features'
+import { swapRolePlan } from '../lib/swap-roles'
 import { IMAGE_EXT, VIDEO_EXT, aspectOf, fitNodeSize, probeMediaSize } from '../lib/media'
 import { assetUrl, useApp } from '../lib/store'
 import { suggestBeats } from '../lib/prompt-segments'
@@ -59,6 +60,35 @@ const PANEL_W = 660
 const RATIO = (k: NodeKind): number => KIND_META[k].ratio
 const WIDTH = (k: NodeKind): number => KIND_META[k].width
 const uid = (p: string): string => `${p}_${Math.random().toString(36).slice(2, 9)}`
+
+/**
+ * 节点序号：以前一律按 `nodes.length + 1` 算，只要删过节点就会算出已经存在的号，
+ * 复制/粘贴之后画布上就出现两个「视频节点 27」，拼接列表根本分不清谁是谁。
+ * 取当前最大号 + 1，新节点永远排在最后，也就等于按创建时间顺延。
+ */
+function nextSeq(nodes: Array<{ seq?: number }>): number {
+  let max = 0
+  for (const n of nodes) if (typeof n.seq === 'number' && n.seq > max) max = n.seq
+  return max + 1
+}
+
+/**
+ * 打开项目时修一遍历史重号：先到先得保留原号，重号的顺延到当前最大号之后。
+ * 只改内存里的 seq，下一次保存自然落盘，老画布不用手动整理。
+ */
+function reconcileSeq<T extends { seq?: number }>(nodes: T[]): T[] {
+  const used = new Set<number>()
+  let max = 0
+  for (const n of nodes) if (typeof n.seq === 'number' && n.seq > 0) max = Math.max(max, n.seq)
+  const keep = nodes.map((n) => {
+    const s = Number(n.seq)
+    if (!Number.isFinite(s) || s <= 0 || used.has(s)) return false
+    used.add(s)
+    return true
+  })
+  let cursor = max
+  return nodes.map((n, i) => (keep[i] ? n : { ...n, seq: (cursor += 1) }))
+}
 /** 没有上游的节点共用这一个空数组：引用稳定，节点 memo 比较不用每次重建 */
 const NO_UP: string[] = []
 
@@ -295,12 +325,14 @@ export default function Workspace({
       try {
         const remote = (await window.api.project.loadCanvas(projectId)) as CanvasState | null
         if (remote && Array.isArray(remote.nodes)) {
-          let restored = remote.nodes.map((n, i) => ({
-            ...n,
-            seq: n.seq ?? i + 1,
-            h: n.h ?? n.w * RATIO(n.kind),
-            w: n.w ?? WIDTH(n.kind)
-          }))
+          let restored = reconcileSeq(
+            remote.nodes.map((n, i) => ({
+              ...n,
+              seq: n.seq ?? i + 1,
+              h: n.h ?? n.w * RATIO(n.kind),
+              w: n.w ?? WIDTH(n.kind)
+            }))
+          )
           // P0-1 对账：上次退出时还在 running 的节点，查任务真实状态；任务已死则落回 error/idle
           // 同时给所有节点回填生成时长徽标（job 成功记录的 elapsedSec / 时间差估算）
           try {
@@ -309,21 +341,45 @@ export default function Workspace({
             const byNode = new Map<string, Job>()
             for (const j of jobs) if (j.nodeId && j.status === 'succeeded' && !byNode.has(j.nodeId)) byNode.set(j.nodeId, j)
             restored = restored.map((n) => {
+              const j = n.jobId ? byId.get(n.jobId) : byNode.get(n.id)
+              // elapsedSec 是秒，updatedAt-createdAt 是毫秒：以前混着除 1000，徽标才会显示「1秒」
+              const secs =
+                j && j.status === 'succeeded'
+                  ? typeof j.elapsedSec === 'number'
+                    ? j.elapsedSec
+                    : Math.max(0, Math.round((j.updatedAt - j.createdAt) / 1000))
+                  : undefined
               if (n.status !== 'running') {
-                // 非 running 节点：回填最近一次成功任务的耗时
-                const j = n.jobId ? byId.get(n.jobId) : byNode.get(n.id)
-                if (j && j.status === 'succeeded' && typeof n.genElapsedSec !== 'number') {
-                  const elapsed = (j as { elapsedSec?: number }).elapsedSec ?? j.updatedAt - j.createdAt
-                  return { ...n, genElapsedSec: Math.round(elapsed / 1000) }
+                if (!j || j.status !== 'succeeded') return n
+                const patch: Partial<CanvasNodeData> = {}
+                // 耗时以任务记录为准：节点上残留的旧值（历史 bug 写进去的「1秒」）要能纠正
+                if (secs) patch.genElapsedSec = secs
+                // 任务其实成功了，只是结果事件没赶上（窗口重建/切项目那一刻）：把 job 记的产物补回节点，
+                // 否则产物躺在 assets 里，节点却空着——用户只能重跑一遍
+                const path = j.resultPaths?.[0]
+                if (path && !n.assetPath) {
+                  patch.assetPath = path
+                  patch.assetName = path.split(/[\\/]/).pop()
+                  patch.status = 'done'
+                  patch.progress = 1
                 }
-                return n
+                return Object.keys(patch).length ? { ...n, ...patch } : n
               }
               if (!n.jobId) return { ...n, status: 'error' as const, error: '应用重启时任务中断，请重新生成' }
-              const j = byId.get(n.jobId)
               if (!j) return { ...n, status: 'error' as const, error: '应用重启时任务中断，请重新生成' }
               if (j.status === 'succeeded') {
-                const elapsed = (j as { elapsedSec?: number }).elapsedSec ?? j.updatedAt - j.createdAt
-                return { ...n, status: 'idle' as const, progress: 0, genElapsedSec: Math.round(elapsed / 1000) }
+                const path = j.resultPaths?.[0]
+                if (path) {
+                  return {
+                    ...n,
+                    status: 'done' as const,
+                    progress: 1,
+                    assetPath: path,
+                    assetName: path.split(/[\\/]/).pop(),
+                    ...(secs ? { genElapsedSec: secs } : {})
+                  }
+                }
+                return { ...n, status: 'idle' as const, progress: 0, ...(secs ? { genElapsedSec: secs } : {}) }
               }
               if (j.status === 'failed') return { ...n, status: 'error' as const, error: j.error ?? '任务失败' }
               return n
@@ -346,6 +402,17 @@ export default function Workspace({
           setEdges(Array.isArray(remote.edges) ? remote.edges : [])
           setView(remote.view ?? { x: 0, y: 0, k: 1 })
           probeNodeSizes(sized as CanvasNodeData[])
+          // 重号节点在加载时被顺延过：结果立刻落一次盘。
+          // 否则每次重启都只靠内存修正，磁盘里还留着两个「视频节点 27」，
+          // 复制节点、拼接列表、外部脚本读到的编号都对不上。
+          const beforeSeqs = remote.nodes.map((n, i) => n.seq ?? i + 1)
+          if (sized.some((n, i) => n.seq !== beforeSeqs[i])) {
+            void window.api.project.saveCanvas(projectId, {
+              nodes: sized,
+              edges: Array.isArray(remote.edges) ? remote.edges : [],
+              view: remote.view ?? { x: 0, y: 0, k: 1 }
+            })
+          }
         } else {
           setNodes([])
           setEdges([])
@@ -1036,7 +1103,7 @@ export default function Workspace({
         id: uid('n'),
         x: node.x + 26,
         y: node.y + 26,
-        seq: nodes.length + 1,
+        seq: nextSeq(nodes),
         assetPath: undefined,
         assetName: undefined,
         assetWidth: undefined,
@@ -1272,7 +1339,7 @@ export default function Workspace({
       y: ((rect?.height ?? 700) / 2 - view.y) / view.k - 120 + cascade
     }
     const c = config?.comfy
-    const seq = nodes.length + 1
+    const seq = nextSeq(nodes)
     const base: CanvasNodeData = {
       id: uid('n'),
       kind,
@@ -1285,6 +1352,11 @@ export default function Workspace({
     }
     if (kind === 'image') base.image = defaultImageData(c)
     if (kind === 'video') base.video = defaultVideoData(c)
+    if (kind === 'swap') {
+      // 换人默认档位：经典 Ref2VA + 5 秒试片 + 保留原背景。先花十几分钟验证像不像，再跑全长
+      base.video = defaultVideoData(c)
+      base.tela = { submode: 'ref2va', swapDurMode: 'preview_5s', swapKeepBg: true, swapBlurMode: 'none', seconds: 5, aspect: 'auto' }
+    }
     if (kind === 'text' || kind === 'script') base.text = ''
     if (kind === 'compare') base.compare = {}
     if (kind === 'config') {
@@ -1526,7 +1598,7 @@ export default function Workspace({
       id: uid('n'),
       x: node.x + 40,
       y: node.y + 40,
-      seq: nodes.length + 1,
+      seq: nextSeq(nodes),
       assetPath: undefined,
       assetName: undefined,
       assetWidth: undefined,
@@ -1551,7 +1623,7 @@ export default function Workspace({
         id: uid('n'),
         x: src.x + src.w + 60 + (i % 2) * (src.w + 30),
         y: src.y + Math.floor(i / 2) * (src.h + 30),
-        seq: nodes.length + 1 + i,
+        seq: nextSeq(nodes) + i,
         status: 'idle',
         progress: 0,
         error: undefined,
@@ -1602,8 +1674,53 @@ export default function Workspace({
 
     // ── Tela 通道：节点 → Tela /api/generate/{video|image|swap}，任务事件回写节点 ──
     {
-      if (node.kind !== 'image' && node.kind !== 'video' && node.kind !== 'config' && node.kind !== 'upscale') {
+      if (
+        node.kind !== 'image' &&
+        node.kind !== 'video' &&
+        node.kind !== 'config' &&
+        node.kind !== 'upscale' &&
+        node.kind !== 'swap'
+      ) {
         return toast('这个节点类型不需要生成', 'info')
+      }
+      // ── 人物替换节点：上游图片=角色图（第一张当 role_image）+ 上游视频=引导视频 → /api/generate/swap ──
+      if (node.kind === 'swap') {
+        const upImgs = resources.filter((r) => r.assetPath && r.kind === 'image')
+        const guide = resources.find((r) => r.assetPath && r.kind === 'video')
+        if (!guide?.assetPath) return toast('人物替换需要上游连入一段视频：动作、镜头、背景都取自它', 'warn')
+        if (!upImgs.length) return toast('人物替换需要上游连入角色参考图', 'warn')
+        // 主角色排第一（后端把 refs[0] 当 role_image），其余按面板顺序当额外参考；
+        // 「哪张是角色、各自什么用途」统一由 swap-roles 判定，面板显示什么就发什么
+        const plan = swapRolePlan(node.tela, upImgs)
+        const role = upImgs.find((r) => r.id === plan.roleId) ?? upImgs[0]
+        const extra = plan.extraIds
+          .map((id) => upImgs.find((r) => r.id === id))
+          .filter((r): r is CanvasNodeData => !!r?.assetPath)
+        const refs = [role.assetPath as string, ...extra.map((r) => r.assetPath as string)].slice(0, 9)
+        const swapPrompt = stripPlaceholders(node.video?.prompt ?? '').trim()
+        if ((node.tela?.submode ?? 'ref2va') === 'viggle_edit' && !swapPrompt) {
+          return toast('Viggle 视频编辑模式必须填写编辑指令', 'warn')
+        }
+        void window.api.promptHistory.add(projectId, { text: swapPrompt, nodeId: node.id, kind: 'video' }).catch(() => undefined)
+        try {
+          patchNode(node.id, { status: 'running', progress: 0.02, error: undefined })
+          const job = (await window.api.tela.generate({
+            projectId,
+            nodeId: node.id,
+            kind: 'swap',
+            prompt: swapPrompt,
+            // swapExtraRoles 跟着 refs 顺序一起下发（数组下标必须与 extra_ref_images 对齐）
+            params: { ...(node.tela ?? {}), swapExtraRoles: plan.extraRoles.slice(0, Math.max(0, refs.length - 1)) },
+            refs,
+            videoFile: guide.assetPath,
+            title: `人物替换 ${node.seq}`
+          })) as Job
+          jobNodeMap.current.set(job.id, node.id)
+          patchNode(node.id, { jobId: job.id })
+        } catch (e) {
+          patchNode(node.id, { status: 'error', error: e instanceof Error ? e.message : String(e) })
+        }
+        return
       }
       // ── 超分节点：不吃提示词，只把上游的图/视频送去放大（Tela /api/generate/upscale）──
       if (node.kind === 'upscale') {
@@ -1816,11 +1933,15 @@ export default function Workspace({
             y: pos.y,
             w: WIDTH(op.kind),
             h: WIDTH(op.kind) * RATIO(op.kind),
-            seq: cur.length + 1,
+            seq: nextSeq(cur),
             status: 'idle'
           }
           if (op.kind === 'image') created.image = { ...defaultImageData(c), prompt: op.prompt ?? '' }
           if (op.kind === 'video') created.video = { ...defaultVideoData(c), prompt: op.prompt ?? '' }
+          if (op.kind === 'swap') {
+            created.video = { ...defaultVideoData(c), prompt: op.prompt ?? '' }
+            created.tela = { submode: 'ref2va', swapDurMode: 'preview_5s', swapKeepBg: true, swapBlurMode: 'none', seconds: 5, aspect: 'auto' }
+          }
           if (op.kind === 'text' || op.kind === 'script') created.text = op.prompt ?? ''
           if (op.kind === 'config') {
             created.text = op.prompt ?? ''
@@ -1914,7 +2035,7 @@ export default function Workspace({
             origin,
             op.layout ?? 'flow'
           )
-          const seqBase = cur.length
+          const seqBase = nextSeq(cur)
           const byKey = new Map<string, CanvasNodeData>()
           const created: CanvasNodeData[] = []
           for (const [i, s] of specs.entries()) {
@@ -2599,7 +2720,7 @@ export default function Workspace({
           id: uid('n'),
           x: mx + (n.x - minX) + off,
           y: my + (n.y - minY) + off,
-          seq: nodes.length + 1 + i,
+          seq: nextSeq(nodes) + i,
           assetPath: undefined,
           assetName: undefined,
           assetWidth: undefined,
@@ -2625,7 +2746,7 @@ export default function Workspace({
             id: uid('n'),
             x: n.x + 40,
             y: n.y + 40,
-            seq: nodes.length + 1 + i,
+            seq: nextSeq(nodes) + i,
             assetPath: undefined,
             assetName: undefined,
             assetWidth: undefined,

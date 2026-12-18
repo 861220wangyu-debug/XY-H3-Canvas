@@ -41,6 +41,7 @@ export const defaultGen: GenDefaults = {
   steps: 0,
   cfg: 1,
   denoise: 0.75,
+  latentUpscalerSteps: 0,
   lora: '',
   loraStrength: 1,
   seed: -1,

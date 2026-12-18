@@ -11,7 +11,7 @@ export type AgentOp =
   | { op: 'set_prompt'; nodeId: string; text: string }
   | { op: 'set_tela'; nodeId: string; patch: Record<string, string | number> }
   | { op: 'set_vision'; nodeId: string; key: string; value: string }
-  | { op: 'create_node'; kind: 'image' | 'video' | 'text' | 'script' | 'config' | 'upscale'; prompt?: string; near?: string; x?: number; y?: number }
+  | { op: 'create_node'; kind: 'image' | 'video' | 'text' | 'script' | 'config' | 'upscale' | 'swap'; prompt?: string; near?: string; x?: number; y?: number }
   | { op: 'connect'; from: string; to: string }
   | { op: 'delete_node'; nodeId: string }
   | { op: 'run_node'; nodeId: string }
@@ -30,7 +30,7 @@ export type AgentOp =
 export type GraphLayout = 'flow' | 'column' | 'row'
 
 /** create_graph 里可建的节点类型（历史类型 director/editor/audio/asset 不再让 Agent 建） */
-export type GraphKind = 'image' | 'video' | 'text' | 'script' | 'upscale' | 'compare' | 'config'
+export type GraphKind = 'image' | 'video' | 'text' | 'script' | 'upscale' | 'compare' | 'config' | 'swap'
 
 export interface GraphNodeSpec {
   /** 本次规格内的临时 key，edges 用它连线；同时会写进节点别名 */
@@ -75,7 +75,7 @@ export const ALLOWED_VISION_KEYS = ['style', 'color', 'composition', 'rhythm', '
 export const DANGEROUS_OPS = new Set(['delete_node', 'run_node'])
 
 /** Agent 能新建的节点类型（枢纽节点停用时不出现，避免 AI 产出必被拒绝的 op） */
-const CREATABLE_KINDS = ['image', 'video', 'text', 'script', ...(CONFIG_NODE_ENABLED ? ['config'] : []), 'upscale']
+const CREATABLE_KINDS = ['image', 'video', 'text', 'script', ...(CONFIG_NODE_ENABLED ? ['config'] : []), 'upscale', 'swap']
 
 /** create_graph 允许的节点类型 */
 const GRAPH_KINDS: GraphKind[] = ['image', 'video', 'text', 'script', 'upscale', 'compare', ...(CONFIG_NODE_ENABLED ? (['config'] as GraphKind[]) : [])]
@@ -161,7 +161,7 @@ export function parseAgentReply(raw: unknown): AgentReply {
     if (name === 'create_node' && CREATABLE_KINDS.includes(String(o.kind))) {
       ops.push({
         op: 'create_node',
-        kind: o.kind as 'image' | 'video' | 'text' | 'script' | 'config' | 'upscale',
+        kind: o.kind as 'image' | 'video' | 'text' | 'script' | 'config' | 'upscale' | 'swap',
         prompt: typeof o.prompt === 'string' ? o.prompt.slice(0, 8000) : undefined,
         near: typeof o.near === 'string' ? o.near : undefined,
         x: typeof o.x === 'number' && Number.isFinite(o.x) ? o.x : undefined,
