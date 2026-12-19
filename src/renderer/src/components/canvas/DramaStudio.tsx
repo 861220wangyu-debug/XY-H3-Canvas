@@ -6,6 +6,9 @@ import {
   buildDramaGraphOp,
   characterPromptProblems,
   checkGraphSize,
+  dramaDurationPlan,
+  dramaShotsPlanProblems,
+  DRAMA_TIER_RANGES,
   errorText,
   parseAssets,
   parseOutline,
@@ -47,7 +50,95 @@ const DEFAULT_BRIEF: DramaBrief = {
   durationMode: 'standard',
   aspect: '9:16',
   shotsPerEpisode: 8,
-  style: ''
+  style: '',
+  targetSeconds: 0
+}
+
+/**
+ * 数字输入框：允许用户自由清空、逐位输入，不会在每次按键时被 min/max 强拉回默认值。
+ * 输入落在合法区间内即时提交；失焦/回车时对越界值做钳制并回显；Esc 还原。
+ */
+function BriefNumberInput({
+  value,
+  min,
+  max,
+  placeholder,
+  allowZero,
+  onCommit
+}: {
+  value: number
+  min: number
+  max: number
+  placeholder?: string
+  allowZero?: boolean
+  onCommit: (n: number) => void
+}): JSX.Element {
+  const shown = value === 0 && allowZero ? '' : String(value ?? '')
+  const [draft, setDraft] = useState(shown)
+  useEffect(() => {
+    setDraft(shown)
+  }, [shown])
+  const draftNum = Number(draft)
+  const draftOk =
+    !!draft.trim() &&
+    Number.isFinite(draftNum) &&
+    Number.isInteger(draftNum) &&
+    draftNum >= (allowZero ? 0 : min) &&
+    draftNum <= max
+  const commit = (): void => {
+    if (!draft.trim()) {
+      if (allowZero) {
+        setDraft('')
+        onCommit(0)
+      } else {
+        setDraft(shown)
+      }
+      return
+    }
+    const n = Number(draft)
+    if (!Number.isFinite(n)) {
+      setDraft(shown)
+      return
+    }
+    const v = Math.max(allowZero ? 0 : min, Math.min(max, Math.round(n)))
+    setDraft(v === 0 && allowZero ? '' : String(v))
+    onCommit(v)
+  }
+  return (
+    <input
+      type="number"
+      inputMode="numeric"
+      step={1}
+      min={allowZero ? 0 : min}
+      max={max}
+      placeholder={placeholder}
+      value={draft}
+      aria-invalid={!!draft.trim() && !draftOk}
+      className={`${FIELD} mt-1 ${draft.trim() && !draftOk ? '!border-rose-400/60' : ''}`}
+      onChange={(e) => {
+        const raw = e.target.value
+        setDraft(raw)
+        if (!raw.trim()) return
+        const n = Number(raw)
+        if (Number.isFinite(n) && Number.isInteger(n) && n >= (allowZero ? 0 : min) && n <= max) onCommit(n)
+      }}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commit()
+          e.currentTarget.blur()
+        } else if (e.key === 'Escape') {
+          setDraft(shown)
+          e.currentTarget.blur()
+        }
+      }}
+    />
+  )
+}
+
+function fmtSec(sec: number): string {
+  const total = Math.max(0, Math.round(sec))
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 
 const EMPTY_STORE: DramaStore = { brief: DEFAULT_BRIEF, stage: 'brief', outlineJson: '', assetsJson: '', shotsJson: '', report: '' }
@@ -222,6 +313,11 @@ export function DramaStudio({
       toast(llmMissingHint(), 'warn')
       return
     }
+    const plan = dramaDurationPlan(b)
+    if (!plan.feasible) {
+      toast(plan.problem, 'warn')
+      return
+    }
     setBusy(true)
     setError('')
     setProgress('')
@@ -257,10 +353,11 @@ export function DramaStudio({
 【创作简报】
 - 故事想法 / 原始素材：${b.idea.trim() || '（未填写；素材见下方附件）'}
 - 题材赛道（可空，由你判断）：${b.genre.trim() || '自行判断'}
-- 集数：${Math.max(1, Math.min(20, Math.round(b.episodes || 1)))}
+- 集数：${plan.episodes}
 - 单集时长档：${DURATION_LABEL[b.durationMode] || DURATION_LABEL.standard}
+- 成片总时长目标：${plan.totalTarget} 秒（${fmtSec(plan.totalTarget)}；每集约 ${Math.round(plan.perEpisodeTarget)} 秒${plan.explicitTotal ? '，按用户填写的成片总时长平均分配' : ''}）
+- 每集计划镜头数：${plan.shotsPerEpisode} 镜（用户设置上限 ${plan.shotsMax}，每镜 1–15 秒）
 - 目标画幅：${b.aspect}
-- 每集计划分镜数上限：${Math.max(3, Math.min(24, Math.round(b.shotsPerEpisode || 8)))}
 - 风格/受众补充：${b.style.trim() || '无'}
 
 ${sourceText ? `【用户上传的剧本/原作附件——这是本次改编的原始素材，请以它为依据，不要忽略】\n${sourceText}\n` : ''}
@@ -279,13 +376,17 @@ ${sourceText ? `【用户上传的剧本/原作附件——这是本次改编的
 }
 
 【硬性要求】
-1. 集数、每集数量必须与简报一致：episodes 长度 = ${Math.max(1, Math.min(20, Math.round(b.episodes || 1)))}。
-2. 角色最多 5 个（主要角色 ≤ 3），场景最多 4 个，关键道具最多 3 个；id 只用 c1..c5 / s1..s4 / p1..p3。
+1. episodes 长度必须严格等于 ${plan.episodes}（no 从 1 连续递增），一集都不能少/多。
+2. 每集内容量必须撑得起 ${plan.shotsPerEpisode} 个镜头、${Math.round(plan.perEpisodeTarget)} 秒的成片时长（全片 ${plan.totalTarget} 秒）：每集要安排完整的开场钩子、中段推进/反转、集尾悬念，不能只写一个 30–40 秒的小片段。
+3. 角色最多 5 个（主要角色 ≤ 3），场景最多 4 个，关键道具最多 3 个；id 只用 c1..c5 / s1..s4 / p1..p3。
 3. 每个角色必须写清「外观锚点」（服装颜色、发型、配饰），后续三视图和每集参考图都会沿用；不要用会变化的描述。
 4. 遵循短剧工厂的题材节奏、前三集钩子密度、情绪过山车与集尾悬念；每集必须有推进和钩子，禁止水剧情。
 5. 只输出 JSON。`
       const raw = extractJson((await callLlm({ system, user, json: true, temperature: 0.55, maxTokens: 6000 })).text)
       const outline = parseOutline(JSON.stringify(raw))
+      if (outline.episodes.length !== plan.episodes) {
+        throw new Error(`大纲集数不符合简报：要求 ${plan.episodes} 集，模型返回 ${outline.episodes.length} 集。请重新生成本阶段。`)
+      }
       setState((s) => ({ ...s, outlineJson: JSON.stringify(outline, null, 2), stage: 'outline' }))
       toast(`大纲已生成：《${outline.title}》，请审阅后确认`, 'ok')
     } catch (e) {
@@ -353,6 +454,8 @@ ${JSON.stringify(outline)}
     setBusy(true)
     setError('')
     try {
+      const plan = dramaDurationPlan(state.brief)
+      if (!plan.feasible) throw new Error(`时长预算无法满足：${plan.problem}`)
       const skill = await readPack([
         [SK.script, 'SKILL.md', 8000],
         [SK.board, 'SKILL.md', 9000],
@@ -362,95 +465,199 @@ ${JSON.stringify(outline)}
         [SK.pipeline, 'references/h3-rules.md', 2200],
         [SK.pipeline, 'references/shot-prompt-format.md', 12000]
       ])
-      const system = `${skill}\n\n你是 H3-Canvas「短剧工厂」流水线的第 3 阶段：分集分镜 + MiniMax-H3 视频提示词。每个 shot 的 prompt 必须严格按 h3-canvas-pipeline/references/shot-prompt-format.md 的强绑定格式写：Ref2VA 用六段格式 subject_definitions:/summary:/retention_analysis:/detailed_description:/overall_soundscape:/non_diegetic_music:；T2VA（asset_refs 为空）用同六段的文字约束版。该文件优先级最高，覆盖 h3-prompt-writing / h3-rules / novel-storyboard 的默认格式。\n${LANG_RULE}\n【本阶段语言硬要求】技能文件里“prompt 用英文”的写法被上面的【语言规则】覆盖：镜头标题、集名、描述、以及 video prompt 的正文全部用中文；只保留 H3 段首结构键、<Subject N>/<Picture N>、(S1) says: <d>[Chinese]…</d>、[Shot k] 这些技术标记为英文。\n${JSON_ONLY}`
-      const epCount = Math.max(1, Math.min(20, Math.round(state.brief.episodes || 1)))
-      const perEp = Math.max(3, Math.min(24, Math.round(state.brief.shotsPerEpisode || 8)))
-      const user = `依据已确认的大纲和资产清单，写分集分镜，并为每一镜产出可直接提交给 MiniMax-H3 视频节点的分镜提示词。
+      const system = `${skill}\n\n你是 H3-Canvas「短剧工厂」流水线的第 3 阶段：分集分镜 + MiniMax-H3 视频提示词。每次只生成指定的一集/一批镜头；每个 shot 的 prompt 必须严格按 h3-canvas-pipeline/references/shot-prompt-format.md 的强绑定格式写：Ref2VA（asset_refs 非空）用六段格式 subject_definitions:/summary:/retention_analysis:/detailed_description:/overall_soundscape:/non_diegetic_music:；T2VA（asset_refs 为空）用同六段的文字约束版（全文不得出现 <Picture）。该文件优先级最高，覆盖 h3-prompt-writing / h3-rules / novel-storyboard 的默认格式。\n${LANG_RULE}\n【本阶段语言硬要求】技能文件里“prompt 用英文”的写法被上面的【语言规则】覆盖：镜头标题、集名、描述、以及 video prompt 的正文全部用中文；只保留 H3 段首结构键、<Subject N>/<Picture N>、<d>[Chinese]…</d>、[Shot k] 这些技术标记为英文。\n${JSON_ONLY}`
 
-【画幅】${state.brief.aspect}（竖屏短剧固定 9:16；所有镜头的构图要按此画幅考虑）
-【集数】${epCount} 集；【每集镜头数】最多 ${perEp} 镜（可少，但每集至少 3 镜）
-【单集目标时长】${DURATION_LABEL[state.brief.durationMode] || DURATION_LABEL.standard}
+      const assetBrief = JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))
+      const assetIds = new Set(assets.map((a) => a.id))
+      const epCount = plan.episodes
+      const epShotCount = plan.shotsPerEpisode
+      const outlineEps = Array.from({ length: epCount }, (_, i) => {
+        const ep = outline.episodes[i]
+        return ep ? { ...ep, no: i + 1 } : { no: i + 1, title: `第 ${i + 1} 集`, summary: '', hook: '' }
+      })
 
-【大纲】
-${JSON.stringify(outline)}
+      const buildPrompt = (o: {
+        epNo: number
+        epOutline: (typeof outlineEps)[number]
+        epIndex: number
+        epTargetSec: number
+        totalEpShots: number
+        shotStart: number
+        batchCount: number
+        batchTargetSec: number
+        prevHint: string
+        feedback: string[]
+      }): string => {
+        const avg = (o.batchTargetSec / o.batchCount).toFixed(1)
+        const retry =
+          o.feedback.length > 0
+            ? `\n【你上一次的输出不符合要求，必须逐条修正】\n- ${o.feedback.join('\n- ')}\n`
+            : ''
+        return `依据已确认的大纲与资产清单，为短剧《${outline.title || ''}》写分镜，并为每个分镜产出可直接提交给 MiniMax-H3 视频节点的分镜提示词。
 
-【可用资产（asset_refs 只能从这里选）】
-${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
+【画幅】${state.brief.aspect}
+【全片目标】${epCount} 集，成片总时长 ${plan.totalTarget} 秒（${fmtSec(plan.totalTarget)}）；每集目标约 ${Math.round(plan.perEpisodeTarget)} 秒；每集恰好 ${epShotCount} 个镜头。
+【本次任务】只生成第 ${o.epNo} 集（共 ${epCount} 集）的第 ${o.shotStart}–${o.shotStart + o.batchCount - 1} 个镜头（本批 ${o.batchCount} 个；本集共 ${o.totalEpShots} 个）。
+【本批秒数硬约束】本批 ${o.batchCount} 个镜头的 seconds 相加必须**恰好等于 ${o.batchTargetSec} 秒**（平均 ${avg} 秒/镜，每镜只能是 1–15 的整数秒）。本集全部 ${o.totalEpShots} 镜合计 ${o.epTargetSec} 秒。
+${o.prevHint ? `【上一批最后一镜（保证衔接用）】${o.prevHint}\n` : ''}
+【本集大纲】
+${JSON.stringify(o.epOutline)}
+【整部大纲（保持人物、世界观、前后集钩子连贯）】
+${JSON.stringify({ title: outline.title, logline: outline.logline, world: outline.world, characters: outline.characters, scenes: outline.scenes, props: outline.props, episodes: outline.episodes })}
 
-【输出 JSON】
-{"episodes":[{"no":1,"title":"集名","shots":[{"id":"e1s01","title":"本镜标题(≤18字)","seconds":5,"asset_refs":["c1","s1"],"prompt":"subject_definitions:\n<Subject 1> 是 <Picture 1> 中的角色…只锁这个角色的外貌和服装。\n…\n\nsummary:\n[reference generation] …\n\nretention_analysis:\n…\n\ndetailed_description:\n…\n[Shot 1]\n00:00.000–00:03.000\n…\n\noverall_soundscape:\n…\n\nnon_diegetic_music:\nN/A"}]}]}
-
-【语言】所有标题、集名、描述、prompt 正文必须用中文；JSON 键名、id、asset_refs 里的 id、H3 段首结构键与 <Subject N>/<Picture N> 等技术标记保留英文。
+【可用资产（asset_refs 只能使用下面的精确 id）】
+${assetBrief}
+${retry}
+【输出 JSON（只输出第 ${o.epNo} 集、只含本次 ${o.batchCount} 个镜头）】
+{"episodes":[{"no":${o.epNo},"title":"${String(o.epOutline.title ?? '').replace(/"/g, '\\"')}","shots":[{"id":"e${o.epNo}s${String(o.shotStart).padStart(2, '0')}","title":"本镜标题(≤18字)","seconds":${Math.round(o.batchTargetSec / o.batchCount)},"asset_refs":["c1","s1"],"prompt":"subject_definitions:\\n<Subject 1> 是 <Picture 1> 中的角色…只锁这个角色的外貌和服装。\\n…\\n\\nsummary:\\n[reference generation] …\\n\\nretention_analysis:\\n…\\n\\ndetailed_description:\\n…\\n[Shot 1]\\n00:00.000–00:03.000\\n…\\n\\noverall_soundscape:\\n…\\n\\nnon_diegetic_music:\\nN/A"}]}]}
 
 【硬性规则】
-1. episodes 数量 = ${epCount}，no 从 1 递增；每集 shots ≤ ${perEp}，至少 3 镜；id 唯一且形如 e1s01（≤8 字符）。
-2. seconds 是 1–15 的整数（默认 5）；同一集所有镜的 seconds 之和要贴近该档目标时长（标准档约 105s、长档约 172s、漫剧档约 75s）。
-3. asset_refs 是资产 id 数组，按顺序对应 prompt 里的 <Picture 1..N> 与 <Subject 1..N>；最多 8 个；只能使用上面资产清单里的精确 id（c* / s* / p*）。
-   ★ 连线硬性要求（画布按 asset_refs 自动连线，漏写 = 节点孤立）：
-   a) 每个分镜的 asset_refs 必须至少包含 1 个资产 id（除非资产清单为空）；通常 = 出镜角色 c* + 所在场景 s* + 需要的道具 p*。
-   b) 资产清单里的每一个资产 id 都必须至少被一个分镜的 asset_refs 引用到（大纲里的角色/场景/道具都要在某一镜出场或出现），不得遗漏。
-   c) 禁止写不存在的 id 或空数组；若某镜确实无角色，也必须引用所在场景 s* 作为环境参考。
-4. prompt 必须严格按 h3-canvas-pipeline/references/shot-prompt-format.md 的强绑定格式书写（本条优先级最高，覆盖其它技能里的 H3/T2VA 默认写法），全文正文用中文，只保留技术标记英文。两种模式二选一：
-   【A. asset_refs 非空 → 参考生视频 Ref2VA 六段格式】必须严格依次包含这六个段首行（逐字拼写、独占一行、段与段之间空一行、段内逐行不插空行；不要再写 integrated_multimodal_description: 等旧段首，不加 Markdown/代码围栏/列表/前言后记）：
-   subject_definitions:
-   <Subject 1> 是 <Picture 1> 中的角色<角色名>。只锁这个角色的外貌和服装。
-   <Subject k> 是 <Picture k> 中的场景<场景名>。这是这个分镜里用到的场景图，成片的空间和布景以这张图为准。
-   <Subject k> 是 <Picture k> 中的道具<道具名>。只锁这件道具的外形。
-   （每个资产一行、按 asset_refs 顺序编号，k 从 1 连续到 N，<Subject k>/<Picture k> 编号相同；角色/场景/道具的固定句必须原样保留，不能改写或省略）
-   空一行后：
-   summary:
-   [reference generation] <用 <Subject N> 一句话/几句话概括本镜动作与事件>
-   空一行后：
-   retention_analysis:
-   <Subject 1> (appears in [Shot 1]): fully_preserved - <角色名的身份、面容、发型与服装/场景空间与陈设/道具外形>锁定为 <Picture 1>。
-   （每个已定义 <Subject k> 都要有一行，固定包含 (appears in [Shot 1]): fully_preserved - …锁定为 <Picture k>。）
-   空一行后：
-   detailed_description:
-   <第一行写中文风格总述：电影质感/光线色温/调色/镜头质感/景深等>
-   [Shot 1]
-   00:00.000–00:03.000
-   <镜头正文：景别、机位/运镜、<Subject N> 代表人物/场景/道具（可写“来自 <Picture 1> 的李静”）、动作、表情、光线、道具交互、声音触发；同镜更多节拍继续按 [Shot 2] → 时间码行 → 正文 逐行写；台词写 角色名 (S1) …：<d>[Chinese] 台词原文</d>，只给发声角色编号）
-   空一行后：
-   overall_soundscape:
-   <中文环境声/拟音/回声混响；不能为空>
-   空一行后：
-   non_diegetic_music:
-   <中文配乐情绪/乐器或 N/A>
-   【B. asset_refs 为空 → 文生视频 T2VA 文字约束版】仍用同样的六个段首行、顺序、独占一行、段间空一行、段内逐行；但整段 prompt 任何地方都不能出现 <Picture。把“参考图片锁定”改成“文字约束”：
-   subject_definitions:
-   <Subject 1> 是角色<角色名>，文字约束：<年龄、面容、发型、肤色、服装、配饰等稳定特征>。
-   <Subject 2> 是场景<场景名>，文字约束：<空间结构、陈设、光线、色调等>。
-   <Subject 3> 是道具<道具名>，文字约束：<外形、材质、裂纹/颜色等>。
-   （每行必须含“文字约束：”；k 从 1 连续编号）
-   summary:
-   [text generation] <用 <Subject N> 概括本镜>
-   retention_analysis:
-   <Subject k> (appears in [Shot 1]): fully_preserved - 按文字约束保持<名称/身份/面容/发型/服装/场景/外形>。
-   detailed_description: 版式同 A（中文风格总述行 → [Shot k] 行 → MM:SS.mmm–MM:SS.mmm 时间码行 → 正文；正文用 <Subject N> 指代并适当重复文字约束关键特征，不能出现 <Picture）。
-   overall_soundscape: <中文环境声，不能为空>
-   non_diegetic_music: <中文配乐情绪或 N/A>
-   （文件 shot-prompt-format.md 里有完整满分范例，按它的段落/空行/逐行版式逐字参照。）
-5. 每集要有清晰的开场钩子、中段冲突/反转、集尾悬念；镜头衔接要连贯，不要重复上一镜的相同画面。
-6. 输出前自检：逐镜 asset_refs 非空且 id 全部合法；资产清单里的每个 id 至少出现一次；prompt 里的 <Picture k>/<Subject k> 与 asset_refs 的顺序一一对应。
-7. 只输出 JSON。`
-      const raw = extractJson((await callLlm({ system, user, json: true, temperature: 0.55, maxTokens: 12000 })).text)
-      const shots = parseShots(JSON.stringify(raw))
-      const fmtProblems: string[] = []
-      for (const ep of shots.episodes) {
-        for (const sh of ep.shots) {
-          for (const pr of shotPromptProblems(sh.prompt, (sh.asset_refs?.length ?? 0) > 0)) fmtProblems.push(`${sh.id}：${pr}`)
+1. 本次输出 episodes 数组只能有 1 集，no = ${o.epNo}；该集 shots 数组必须**恰好 ${o.batchCount} 个**镜头，按顺序 id 为 ${Array.from({ length: o.batchCount }, (_, j) => `e${o.epNo}s${String(o.shotStart + j).padStart(2, '0')}`).join('、')}；标题 ≤18 字。不能少写镜头，也不能多写。
+2. seconds 是 1–15 的整数；本批 ${o.batchCount} 个镜头的 seconds 总和必须**恰好等于 ${o.batchTargetSec} 秒**（不是大约，不是上限，是精确相等）；本集全部 ${o.totalEpShots} 镜合计必须恰好 ${o.epTargetSec} 秒。建议按“${avg} 秒左右”分配（例如 9 秒/镜），自行核验求和后再输出。
+3. asset_refs 是资产 id 数组，按顺序对应 prompt 里的 <Picture 1..N> 与 <Subject 1..N>；最多 8 个；只能使用上面资产清单的精确 id（c* / s* / p*）。资产清单非空时每个分镜的 asset_refs 必须至少包含 1 个资产 id（禁止空数组/未知 id）；通常包含出镜角色 c* + 所在场景 s* + 需要的道具 p*。整个项目的每个资产 id 至少要在一个分镜里被引用（本集尽量分配好角色/场景/道具，全集至少覆盖各自场景与主要角色）。
+4. prompt 必须严格按 h3-canvas-pipeline/references/shot-prompt-format.md 的强绑定格式书写（本条优先级最高，覆盖其它技能里的 H3/T2VA 默认写法）。六个段首行逐字为 subject_definitions: / summary: / retention_analysis: / detailed_description: / overall_soundscape: / non_diegetic_music:，按此顺序各独占一行，段与段之间恰好空一行，段内逐行不插空行；不加 Markdown/代码围栏/列表/前言后记。正文全部中文，只保留技术标记英文：
+   【A. asset_refs 非空 → 参考生视频 Ref2VA 六段式】
+   - subject_definitions: 每个资产一行：<Subject k> 是 <Picture k> 中的角色<角色名>。只锁这个角色的外貌和服装。 / <Subject k> 是 <Picture k> 中的场景<场景名>。这是这个分镜里用到的场景图，成片的空间和布景以这张图为准。 / <Subject k> 是 <Picture k> 中的道具<道具名>。只锁这件道具的外形。 （k 从 1 连续，编号与 asset_refs 顺序一致，固定句原样保留）。
+   - summary: 第一行以 [reference generation] 开头，用 <Subject N> 概括本镜。
+   - retention_analysis: 每个已定义 Subject 一行：<Subject k> (appears in [Shot 1]): fully_preserved - <名称/特征>锁定为 <Picture k>。
+   - detailed_description: 第一行中文风格总述；然后 [Shot 1] 独占一行、时间码 MM:SS.mmm–MM:SS.mmm 独占一行、镜头正文；正文可用 <Subject N>/<Picture N> 指代（编号必须已定义），写清景别/机位/运镜/动作/表情/光线/道具交互/声音触发。
+   - overall_soundscape: 中文环境声/拟音/混响，不能为空；non_diegetic_music: 中文配乐情绪或 N/A。
+   【B. asset_refs 为空 → 文生视频 T2VA 文字约束版】
+   同样六段/顺序/空行，但整段 prompt 任何位置不得出现 <Picture；subject_definitions 每行改为：<Subject k> 是角色/场景/道具<名称>，文字约束：<稳定特征>。（必须有“文字约束：”）；summary 第一行以 [text generation] 开头；retention_analysis 每行用 按文字约束保持…。（不写“锁定为 <Picture k>”）；detailed_description 版式同 A 的 [Shot 1]/时间码/正文。
+5. 需要台词时写 角色名 (S1) …：<d>[Chinese] 台词原文</d>（主体编号必须是发声角色）；没有台词不写。每镜要有具体可拍的动作与画面变化，一集内镜头按顺序连贯、不重复上一镜画面。
+6. 输出前逐项自检：本批镜头数 = ${o.batchCount}；每个 seconds ∈ 1..15 整数；本批 seconds 求和 = ${o.batchTargetSec}；所有 asset_refs 合法且非空；每个 prompt 六段齐全/顺序正确/格式正确；然后只输出 JSON。`
+      }
+
+      const episodes: DramaShots['episodes'] = []
+      let totalShots = 0
+      for (let epIdx = 0; epIdx < epCount; epIdx += 1) {
+        const epNo = epIdx + 1
+        const epOutline = outlineEps[epIdx]
+        const epBudget = plan.episodeBudgets[epIdx] ?? Math.round(plan.perEpisodeTarget)
+        const epOutlineTitle = String(epOutline.title ?? '').trim() || `第 ${epNo} 集`
+
+        // 每集内按最多 6 镜一批生成（避免单次输出过长被截断）；整集镜头数/秒数仍严格满足预算
+        const batches: Array<{ start: number; count: number; target: number }> = []
+        let used = 0
+        for (let start = 0; start < epShotCount; start += 6) {
+          const count = Math.min(6, epShotCount - start)
+          let target = start + count >= epShotCount ? epBudget - used : Math.floor((epBudget * count) / epShotCount)
+          target = Math.max(count, Math.min(count * 15, target))
+          if (start + count >= epShotCount) target = epBudget - used
+          batches.push({ start, count, target })
+          used += target
         }
+        if (used !== epBudget) throw new Error(`内部时长分配异常：第 ${epNo} 集预算 ${epBudget}s，分配为 ${used}s`)
+
+        const epShots: DramaShots['episodes'][number]['shots'] = []
+        let prevHint = ''
+        let epTitle = epOutlineTitle
+        for (const batch of batches) {
+          setProgress(`正在生成第 ${epNo}/${epCount} 集 · 第 ${batch.start + 1}${batch.count > 1 ? `–${batch.start + batch.count}` : ''} 镜（本集 ${epShotCount} 镜 / ${epBudget} 秒）…`)
+          let feedback: string[] = []
+          let accepted: DramaShots['episodes'][number]['shots'] | null = null
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            let raw: unknown
+            try {
+              const resp = await callLlm({
+                system,
+                user: buildPrompt({
+                  epNo,
+                  epOutline,
+                  epIndex: epIdx,
+                  epTargetSec: epBudget,
+                  totalEpShots: epShotCount,
+                  shotStart: batch.start + 1,
+                  batchCount: batch.count,
+                  batchTargetSec: batch.target,
+                  prevHint,
+                  feedback: attempt === 0 ? [] : feedback
+                }),
+                json: true,
+                temperature: attempt === 0 ? 0.55 : 0.32,
+                maxTokens: 12000
+              })
+              raw = extractJson(resp.text)
+            } catch (e) {
+              feedback = [`模型返回不是可解析的 JSON：${errorText(e)}`]
+              continue
+            }
+            try {
+              const parsed = parseShots(JSON.stringify(raw))
+              if (parsed.episodes.length !== 1) throw new Error(`本次只能返回 1 集，实际返回 ${parsed.episodes.length} 集`)
+              const pe = parsed.episodes[0]
+              const problems: string[] = []
+              if (Number(pe.no) !== epNo) problems.push(`episode.no 必须是 ${epNo}，当前是 ${pe.no}`)
+              if (pe.title) epTitle = pe.title
+              const fixedShots = pe.shots.map((sh, j) => ({
+                ...sh,
+                id: `e${epNo}s${String(batch.start + j + 1).padStart(2, '0')}`
+              }))
+              if (fixedShots.length !== batch.count) {
+                problems.push(`本批 shots 必须恰好 ${batch.count} 个镜头，实际 ${fixedShots.length} 个`)
+              }
+              let secSum = 0
+              fixedShots.forEach((sh, j) => {
+                const sec = sh.seconds ?? 0
+                const refs = sh.asset_refs ?? []
+                secSum += sec
+                if (!Number.isInteger(sec) || sec < 1 || sec > 15) {
+                  problems.push(`第 ${j + 1} 镜 seconds=${sec} 不是 1–15 的整数`)
+                }
+                if (assets.length === 0) {
+                  if (refs.length > 0) problems.push(`第 ${j + 1} 镜没有可用资产，asset_refs 必须为空`)
+                } else if (refs.length === 0) {
+                  problems.push(`第 ${j + 1} 镜 asset_refs 不能为空（必须引用出镜角色/场景/道具 id）`)
+                } else {
+                  const badIds = refs.filter((id) => !assetIds.has(id))
+                  if (badIds.length) problems.push(`第 ${j + 1} 镜 asset_refs 含未知资产 id：${badIds.join(', ')}`)
+                }
+                for (const pr of shotPromptProblems(sh.prompt, refs.length > 0)) {
+                  problems.push(`第 ${j + 1} 镜 prompt 格式不合格：${pr}`)
+                }
+              })
+              if (secSum !== batch.target) {
+                problems.push(`本批 ${batch.count} 镜的 seconds 合计必须恰好 ${batch.target} 秒，当前是 ${secSum} 秒（每镜 1–15 整数，请重新分配使总和精确等于 ${batch.target}）`)
+              }
+              if (problems.length === 0) {
+                accepted = fixedShots
+                break
+              }
+              feedback = [...new Set(problems)].slice(0, 10)
+            } catch (e) {
+              feedback = [`输出解析/校验失败：${errorText(e)}`]
+            }
+          }
+          if (!accepted) {
+            throw new Error(`第 ${epNo} 集第 ${batch.start + 1}–${batch.start + batch.count} 镜连续 3 次未满足要求：${feedback.slice(0, 4).join('；')}`)
+          }
+          epShots.push(...accepted)
+          totalShots += accepted.length
+          const last = accepted[accepted.length - 1]
+          const summaryLine = (last?.prompt.split('\n') ?? []).find((line, i, arr) => i > 0 && arr[i - 1].trim() === 'summary:') ?? ''
+          prevHint = `标题《${last?.title ?? ''}》；${summaryLine.slice(0, 160)}`
+        }
+
+        const epSecSum = epShots.reduce((a, sh) => a + (sh.seconds ?? 0), 0)
+        if (epShots.length !== epShotCount) {
+          throw new Error(`第 ${epNo} 集镜头数应为 ${epShotCount}，实际 ${epShots.length}`)
+        }
+        if (epSecSum !== epBudget) {
+          throw new Error(`第 ${epNo} 集时长合计应为 ${epBudget} 秒，实际 ${epSecSum} 秒`)
+        }
+        episodes.push({ no: epNo, title: epTitle || epOutlineTitle, shots: epShots })
       }
-      if (fmtProblems.length) {
-        throw new Error(`分镜提示词未按强绑定格式输出（优先修复后重试）：${fmtProblems.slice(0, 3).join('；')}`)
-      }
+
+      const shots: DramaShots = { episodes }
+      const planProblems = dramaShotsPlanProblems(shots, plan)
+      if (planProblems.length) throw new Error(`分镜时长/镜头数不符合简报：${planProblems.slice(0, 4).join('；')}`)
       setState((s) => ({ ...s, shotsJson: JSON.stringify(shots, null, 2), stage: 'shots' }))
-      const n = shots.episodes.reduce((a, e) => a + e.shots.length, 0)
-      toast(`分镜已生成：${shots.episodes.length} 集 / ${n} 镜`, 'ok')
+      toast(`分镜已生成：${episodes.length} 集 / ${totalShots} 镜 / ${plan.totalTarget} 秒（${fmtSec(plan.totalTarget)}）`, 'ok')
     } catch (e) {
       setError(`分镜提示词生成失败：${errorText(e)}`)
     } finally {
       setBusy(false)
+      setProgress('')
     }
   }
 
@@ -468,6 +675,11 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
       }
       if (fmtProblems.length) {
         throw new Error(`分镜提示词格式不合格（已阻止铺到画布）：${fmtProblems.slice(0, 4).join('；')}。请回到「④ 分镜提示词」按 shot-prompt-format.md 修正 JSON 或点「重新生成本阶段」`)
+      }
+      const briefPlan = dramaDurationPlan(state.brief)
+      const planProblems = briefPlan.feasible ? dramaShotsPlanProblems(shots, briefPlan) : [briefPlan.problem]
+      if (planProblems.length) {
+        throw new Error(`分镜集数/镜头数/时长不符合简报（已阻止铺到画布）：${planProblems.slice(0, 4).join('；')}。请在「④ 分镜提示词」修正 JSON 或点「重新生成本阶段」`)
       }
       const g = buildDramaGraphOp(state.brief, outline, assets, shots)
       checkGraphSize(g)
@@ -502,16 +714,21 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
         if (ps.length) fmtWarns.push(`分镜 ${sh.id} 提示词格式：${ps[0]}`)
       }
     }
+    const briefPlan = dramaDurationPlan(state.brief)
+    const planWarns = briefPlan.feasible
+      ? dramaShotsPlanProblems(previewShots, briefPlan).map((w) => `时长/镜头数：${w}`)
+      : [`时长预算无法满足：${briefPlan.problem}`]
+    const allWarns = [...planWarns, ...fmtWarns]
     if (previewOutline && previewAssets) {
       try {
         const g = buildDramaGraphOp(state.brief, previewOutline, previewAssets, previewShots)
         edges = g.edgeCount
-        warns = [...g.errors, ...fmtWarns]
+        warns = [...g.errors, ...allWarns]
       } catch (e) {
-        warns = [errorText(e), ...fmtWarns]
+        warns = [errorText(e), ...allWarns]
       }
     } else {
-      warns = fmtWarns
+      warns = allWarns
     }
     return { eps: previewShots.episodes.length, shots, secs, edges, warns }
   }, [previewShots, previewOutline, previewAssets, state.brief])
@@ -609,34 +826,41 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
                   <input className={`${FIELD} mt-1`} placeholder="自动判断" value={state.brief.genre} onChange={(e) => upBrief({ genre: e.target.value })} />
                 </label>
                 <label className="text-[11px] text-white/45">
-                  集数（1–20）
-                  <input
-                    type="number"
+                  集数（1–20，可直接输入数字）
+                  <BriefNumberInput
+                    value={state.brief.episodes}
                     min={1}
                     max={20}
-                    className={`${FIELD} mt-1`}
-                    value={state.brief.episodes}
-                    onChange={(e) => upBrief({ episodes: Math.max(1, Math.min(20, Math.round(Number(e.target.value) || 1))) })}
+                    onCommit={(n) => upBrief({ episodes: n })}
                   />
                 </label>
                 <label className="text-[11px] text-white/45">
-                  每集分镜数上限（3–24）
-                  <input
-                    type="number"
+                  每集分镜数上限（3–24，可直接输入数字）
+                  <BriefNumberInput
+                    value={state.brief.shotsPerEpisode}
                     min={3}
                     max={24}
-                    className={`${FIELD} mt-1`}
-                    value={state.brief.shotsPerEpisode}
-                    onChange={(e) => upBrief({ shotsPerEpisode: Math.max(3, Math.min(24, Math.round(Number(e.target.value) || 8))) })}
+                    onCommit={(n) => upBrief({ shotsPerEpisode: n })}
                   />
                 </label>
                 <label className="text-[11px] text-white/45">
-                  单集时长档
+                  单集时长档（按每集计）
                   <select className={`${FIELD} mt-1`} value={state.brief.durationMode} onChange={(e) => upBrief({ durationMode: e.target.value as DramaBrief['durationMode'] })}>
-                    <option value="standard">标准 90–120 秒 / 集</option>
-                    <option value="long">长档 150–195 秒 / 集</option>
-                    <option value="manju">漫剧 60–90 秒 / 集</option>
+                    <option value="standard">{DRAMA_TIER_RANGES.standard.label}</option>
+                    <option value="long">{DRAMA_TIER_RANGES.long.label}</option>
+                    <option value="manju">{DRAMA_TIER_RANGES.manju.label}</option>
                   </select>
+                </label>
+                <label className="text-[11px] text-white/45">
+                  成片总时长目标（秒，留空自动）
+                  <BriefNumberInput
+                    value={Number(state.brief.targetSeconds || 0)}
+                    min={3}
+                    max={7200}
+                    allowZero
+                    placeholder="自动（按档位×集数）"
+                    onCommit={(n) => upBrief({ targetSeconds: n })}
+                  />
                 </label>
                 <label className="text-[11px] text-white/45">
                   画幅
@@ -647,11 +871,42 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
                     <option value="1:1">1:1</option>
                   </select>
                 </label>
-                <label className="text-[11px] text-white/45">
+                <label className="col-span-3 text-[11px] text-white/45">
                   风格 / 受众补充
                   <input className={`${FIELD} mt-1`} placeholder="如：古装、强反转、女频" value={state.brief.style} onChange={(e) => upBrief({ style: e.target.value })} />
                 </label>
               </div>
+              {(() => {
+                const p = dramaDurationPlan(state.brief)
+                const totalSlot = `${fmtSec(p.totalTarget)}（${p.totalTarget} 秒）`
+                return (
+                  <div
+                    className={`rounded-lg border px-2.5 py-1.5 text-[10.5px] leading-relaxed ${
+                      p.feasible
+                        ? p.outsideTier
+                          ? 'border-amber-400/25 bg-amber-400/[0.06] text-amber-200/85'
+                          : 'border-[#35e6c2]/20 bg-[#35e6c2]/[0.05] text-white/55'
+                        : 'border-rose-400/30 bg-rose-400/[0.06] text-rose-200/90'
+                    }`}
+                  >
+                    {p.feasible ? (
+                      <>
+                        <b>时长预算：</b>
+                        {p.explicitTotal
+                          ? `成片总目标 ${p.totalTarget} 秒（${fmtSec(p.totalTarget)}），平均每集约 ${Math.round(p.perEpisodeTarget)} 秒；`
+                          : `${DRAMA_TIER_RANGES[state.brief.durationMode].label}${p.autoClamped ? `（每集上限 ${p.shotsMax} 镜最多 ${p.shotsMax * 15} 秒，自动取 ${p.perEpisodeTarget} 秒/集）` : ''}；`}
+                        共 ${p.episodes} 集 × ${p.shotsPerEpisode} 镜 = <b>{p.episodes * p.shotsPerEpisode} 镜</b>，每镜平均约 <b>{(p.totalTarget / (p.episodes * p.shotsPerEpisode)).toFixed(1)} 秒</b>，成片总长 <b>{totalSlot}</b>。
+                        {p.outsideTier ? ` 当前每集约 ${Math.round(p.perEpisodeTarget)} 秒不在所选档位 ${p.tierMin}–${p.tierMax} 秒/集内，生成会按你填写的总时长执行；想贴合档位可调整总时长、集数或档位。` : ''}
+                      </>
+                    ) : (
+                      <>
+                        <b>时长预算无法满足：</b>
+                        {p.problem}
+                      </>
+                    )}
+                  </div>
+                )
+              })()}
               <div className="flex items-center gap-2 pt-1">
                 <button className={BTN_PRIMARY} disabled={busy} onClick={() => void runOutline()}>
                   生成大纲 →

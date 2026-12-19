@@ -406,7 +406,13 @@ export class TelaService {
   }
 
   private poll(job: Job, remoteId: string, projectId: string): void {
-    const started = Date.now()
+    // timeoutMs 只约束「连续联系不上 Tela」，不能从提交时起算总时长：
+    // 排队和真实渲染都算在总时长里，0.5–15 秒视频在单卡上很容易超过 90 分钟；
+    // 以前超时后只把画布 Job 标成 failed，既不取消远端任务也不收结果，造成“节点爆红但后端还在跑”。
+    const offlineTimeoutMs = Math.max(60_000, this.runtime().timeoutMs || 1000 * 60 * 90)
+    let lastConnectedAt = Date.now()
+    let lastPollError = ''
+    let missingTicks = 0
     // 上一次已经通知给界面的进度：进度文本没变就不重复发（每次 progress 都会让整画布重渲染）
     let lastVal = -1
     let lastText = ''
@@ -415,13 +421,17 @@ export class TelaService {
     let lastSteps = 0
     const tick = async (): Promise<void> => {
       try {
-        if (Date.now() - started > (this.runtime().timeoutMs || 1000 * 60 * 90)) {
-          if (this.previewJob?.id === job.id) this.previewJob = null
-          this.repo.updateJob(job.id, { status: 'failed', error: '等待超时（任务可能仍在 Tela 中运行）' })
-          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: '等待超时' })
-          return
-        }
         const q = await this.client.queue()
+        lastConnectedAt = Date.now()
+        if (lastPollError) {
+          this.emit({
+            jobId: job.id,
+            nodeId: job.nodeId ?? '',
+            type: 'logline',
+            line: `[Tela] 轮询已恢复：${lastPollError}`
+          })
+          lastPollError = ''
+        }
         if (q.active?.id === remoteId) {
           if (this.previewJob?.id !== job.id) {
             // 渲染权刚切到这个任务：清掉上一个任务留下的 kitty 分块 / 节流 / 取景锁 / 真帧标记
@@ -478,11 +488,16 @@ export class TelaService {
           if (this.previewJob?.id === job.id) this.previewJob = null
           const task = await this.client.task(remoteId)
           if (!task) {
-            this.repo.updateJob(job.id, { status: 'failed', error: 'Tela 队列与历史里都找不到该任务' })
-            this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: '任务丢失' })
-            return
-          }
-          if (task.status === 'done') {
+            // 队列刚切换到历史时可能有一瞬间两边都查不到：连续 3 次确认再判丢失。
+            missingTicks += 1
+            if (missingTicks >= 3) {
+              const msg = 'Tela 队列与历史中连续 3 次找不到该任务（可能被手动删除、后端重启或历史已清理）'
+              this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [msg] })
+              this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
+              return
+            }
+          } else if (task.status === 'done') {
+            missingTicks = 0
             let asset: Asset | null = null
             try {
               asset = await this.collect(job, task, projectId)
@@ -509,8 +524,8 @@ export class TelaService {
               stepsTotal: lastSteps || undefined
             })
             return
-          }
-          if (task.status === 'failed' || task.status === 'canceled') {
+          } else if (task.status === 'failed' || task.status === 'canceled') {
+            missingTicks = 0
             const msg = task.error || (task.status === 'canceled' ? '任务已取消' : '生成失败')
             this.repo.updateJob(job.id, {
               status: task.status === 'canceled' ? 'canceled' : 'failed',
@@ -523,10 +538,30 @@ export class TelaService {
               error: msg
             })
             return
+          } else {
+            missingTicks = 0
           }
         }
-      } catch {
-        /* Tela 短暂不可用，继续轮询 */
+      } catch (e) {
+        const msg = (e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ').trim().slice(0, 300)
+        if (msg !== lastPollError) {
+          lastPollError = msg
+          this.emit({
+            jobId: job.id,
+            nodeId: job.nodeId ?? '',
+            type: 'logline',
+            line: `[Tela] 暂时无法读取队列，继续重试（不影响远端任务）：${msg}`
+          })
+        }
+        // 正常渲染/排队时上面的 queue() 成功会刷新 lastConnectedAt，不会触发这里。
+        if (Date.now() - lastConnectedAt > offlineTimeoutMs) {
+          const minutes = Math.round(offlineTimeoutMs / 60000)
+          const failMsg = `连续 ${minutes} 分钟无法联系 Tela（${lastPollError || '未知错误'}）；未取消可能仍在远端运行的任务`
+          if (this.previewJob?.id === job.id) this.previewJob = null
+          this.repo.updateJob(job.id, { status: 'failed', error: failMsg, log: [failMsg] })
+          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: failMsg })
+          return
+        }
       }
       this.timers.set(job.id, setTimeout(() => void tick(), this.runtime().pollMs || 1200))
     }

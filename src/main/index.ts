@@ -1,3 +1,4 @@
+import './console-guard'
 import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
@@ -951,7 +952,15 @@ function registerIpc(): void {
     node: process.versions.node
   }))
   ipcMain.handle(IPC.appUpdateCheck, () => checkAppUpdate())
-  ipcMain.handle(IPC.appUpdateInstall, () => installAppUpdate())
+  ipcMain.handle(IPC.appUpdateInstall, () =>
+    installAppUpdate((p) => {
+      try {
+        win?.webContents.send(IPC.appUpdateProgress, p)
+      } catch {
+        /* 窗口关闭中，忽略进度推送 */
+      }
+    })
+  )
   ipcMain.handle(IPC.windowControl, (_e, action: 'minimize' | 'maximize' | 'close') => {
     if (!win) return
     if (action === 'minimize') win.minimize()

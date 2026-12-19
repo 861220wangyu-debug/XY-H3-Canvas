@@ -65,7 +65,17 @@ It installs a `sitecustomize.py` in the Tela venv (without modifying Studio sour
 6. Drag a finished result into the next node as input to continue the pipeline.
 7. For a complete story-to-canvas workflow, open the particle orb at the bottom-right and click **短剧工厂 (Short-Drama Factory)** in the Agent header — see [Canvas Agent & Short-Drama Factory](Canvas-Agent-and-Short-Drama-Factory.md).
 
-## 5. Build from source (developers)
+## 5. Updating the canvas itself
+
+Open **Settings → 版本更新 (Updates)** and use the **H3-Canvas 画布本体 (H3-Canvas app)** update card:
+
+1. Click the check button. The zip distribution compares its installed version with the latest GitHub Release; source checkouts compare the local commit with `main`.
+2. When a newer release exists, click **Update and restart**. In the zip distribution the canvas downloads the new archive in-app (a progress bar shows download progress), verifies that it is a zip, exits, replaces the program files, and relaunches automatically. Projects and settings in `%APPDATA%\H3-Canvas` are untouched; existing extras such as user models under `tela\models` are preserved.
+3. A backup of the previous `app.asar` and executable is stored under `%APPDATA%\H3-Canvas\updates\backup-before-<version>`. The update log is `%APPDATA%\H3-Canvas\app-update.log`.
+4. In source mode the same button pulls `main`, rebuilds with electron-vite and restarts the app.
+5. Release notes are published only on the version download page (Releases) and list only user-visible changes compared with the previous version.
+
+## 6. Build from source (developers)
 
 Prerequisites: Windows x64 with Node.js and npm available, plus the Tela runtime for actual generation.
 

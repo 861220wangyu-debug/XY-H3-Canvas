@@ -94,7 +94,7 @@ export interface TelaConfig {
   enabled: boolean
   /** 任务轮询间隔（毫秒） */
   pollMs: number
-  /** 单任务等待上限（毫秒） */
+  /** 连续无法联系后端的判定上限（毫秒）；排队与正常渲染不设总等待上限 */
   timeoutMs: number
   /** 参考素材先走 /api/upload 换成绝对路径再提交 */
   autoUploadRefs: boolean

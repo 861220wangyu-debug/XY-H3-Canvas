@@ -280,8 +280,16 @@ const api = {
       canAutoUpdate: boolean
       reason: string
     }> => ipcRenderer.invoke(IPC.appUpdateCheck),
-    /** 拉取仓库最新代码 → 重建 → 自动重启 */
-    updateInstall: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.appUpdateInstall)
+    /** 分发版：画布内下载新版并自动覆盖重启；源码版：拉取仓库最新代码 → 重建 → 自动重启 */
+    updateInstall: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.appUpdateInstall),
+    /** 画布本体自更新进度（分发版下载/校验/准备安装） */
+    onUpdateProgress: (
+      cb: (p: { phase: 'download' | 'verify' | 'install' | 'error'; pct: number; text: string }) => void
+    ): (() => void) => {
+      const handler = (_e: unknown, p: { phase: 'download' | 'verify' | 'install' | 'error'; pct: number; text: string }): void => cb(p)
+      ipcRenderer.on(IPC.appUpdateProgress, handler)
+      return () => ipcRenderer.removeListener(IPC.appUpdateProgress, handler)
+    }
   },
   /** 本地资产文件 → 可被 <img>/<video> 读取的 URL */
   assetUrl: (filePath: string): string => `twyasset://local/${encodeURIComponent(filePath).replace(/%5C/g, '/')}`

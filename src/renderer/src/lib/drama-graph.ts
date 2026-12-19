@@ -15,6 +15,141 @@ export interface DramaBrief {
   aspect: string
   shotsPerEpisode: number
   style: string
+  /** 成片总时长目标（秒）；留空/0 = 按时长档 × 集数自动计算 */
+  targetSeconds?: number
+}
+
+/** 短剧工厂三档篇幅（与内置 short-drama-factory 技能一致：均为「每集」秒数） */
+export const DRAMA_TIER_RANGES: Record<DramaBrief['durationMode'], { min: number; preferred: number; max: number; label: string }> = {
+  standard: { min: 90, preferred: 105, max: 120, label: '标准档 90–120 秒/集' },
+  long: { min: 150, preferred: 172, max: 195, label: '长档 150–195 秒/集' },
+  manju: { min: 60, preferred: 75, max: 90, label: '漫剧档 60–90 秒/集' }
+}
+
+export interface DramaDurationPlan {
+  episodes: number
+  /** 每集分镜数量上限（用户输入） */
+  shotsMax: number
+  /** 这次生成实际采用的每集镜头数（在 3..shotsMax 内按目标时长计算） */
+  shotsPerEpisode: number
+  /** 平均每集目标秒数（explicitTotal 时可能带小数） */
+  perEpisodeTarget: number
+  /** 每一集精确的秒数预算（总和 = totalTarget） */
+  episodeBudgets: number[]
+  totalTarget: number
+  tierMin: number
+  tierMax: number
+  tierPreferred: number
+  explicitTotal: boolean
+  /** 自动档位因每集镜头数上限导致取不到 preferred，按上限/下限钳制 */
+  autoClamped: boolean
+  /** 用户填的总目标使每集平均时长落在所选档位之外（仍按用户目标执行） */
+  outsideTier: boolean
+  feasible: boolean
+  problem: string
+  /** 至少需要多少镜才能容纳最大一集的秒数（每镜最多 15 秒） */
+  minShotsNeeded: number
+}
+
+/**
+ * 成片时长与镜头预算的唯一口径：
+ * - 不填 targetSeconds：按所选档位的「每集」目标 × 集数；若镜头数上限容不下 preferred，就压到上限（仍需 ≥ 档位下限）；
+ * - 填了 targetSeconds：以成片总时长为先，平均分到各集（余数给前几集），不受档位区间硬限制但 UI 会提示偏离档位。
+ * 每镜 1–15 秒；如果 每集镜头上限 × 15 秒仍达不到目标，视为不可行并给出可操作原因。
+ */
+export function dramaDurationPlan(brief: DramaBrief): DramaDurationPlan {
+  const episodes = Math.max(1, Math.min(20, Math.round(Number(brief.episodes) || 1)))
+  const shotsMax = Math.max(3, Math.min(24, Math.round(Number(brief.shotsPerEpisode) || 8)))
+  const tierKey = brief.durationMode === 'long' || brief.durationMode === 'manju' ? brief.durationMode : 'standard'
+  const tier = DRAMA_TIER_RANGES[tierKey]
+  const capPerEp = shotsMax * 15
+  const explicitTotal = Math.round(Number(brief.targetSeconds) || 0) > 0
+  let totalTarget: number
+  let perEpisodeTarget: number
+  let episodeBudgets: number[]
+  let outsideTier = false
+  let autoClamped = false
+  let feasible = true
+  let problem = ''
+  if (explicitTotal) {
+    totalTarget = Math.max(1, Math.round(Number(brief.targetSeconds) || 0))
+    const base = Math.floor(totalTarget / episodes)
+    const rem = totalTarget - base * episodes
+    episodeBudgets = Array.from({ length: episodes }, (_, i) => base + (i < rem ? 1 : 0))
+    perEpisodeTarget = totalTarget / episodes
+    outsideTier = perEpisodeTarget < tier.min || perEpisodeTarget > tier.max
+    if (episodeBudgets.some((b) => b < 3 || b > capPerEp)) {
+      feasible = false
+      problem = `成片总时长 ${totalTarget} 秒分到 ${episodes} 集后，每集约 ${Math.round(perEpisodeTarget)} 秒；但每集最多 ${shotsMax} 镜 × 15 秒 = ${capPerEp} 秒、最少 3 秒，无法排下。请调整成片总时长、集数或每集分镜数上限。`
+    }
+  } else {
+    perEpisodeTarget = Math.min(tier.preferred, capPerEp)
+    if (perEpisodeTarget < tier.min) {
+      feasible = false
+      perEpisodeTarget = tier.min
+      problem = `${tier.label}每集至少 ${tier.min} 秒，但当前每集上限 ${shotsMax} 镜 × 15 秒 = ${capPerEp} 秒，无法达到该档时长。请提高「每集分镜数上限」或改选更短的档位。`
+    }
+    autoClamped = feasible && perEpisodeTarget < tier.preferred
+    totalTarget = perEpisodeTarget * episodes
+    episodeBudgets = Array(episodes).fill(perEpisodeTarget)
+  }
+  const maxBudget = Math.max(...episodeBudgets)
+  const minShotsNeeded = Math.ceil(maxBudget / 15)
+  let shotsPerEpisode = Math.min(shotsMax, Math.max(3, Math.ceil(perEpisodeTarget / 15), Math.round(perEpisodeTarget / 8)))
+  if (minShotsNeeded > shotsMax) {
+    feasible = false
+    if (!problem) {
+      problem = `每集目标 ${Math.round(perEpisodeTarget)} 秒至少需要 ${minShotsNeeded} 个镜头（每镜最多 15 秒），但「每集分镜数上限」只有 ${shotsMax}。请把上限提高到至少 ${minShotsNeeded}，或降低目标时长/集数。`
+    }
+  }
+  // 选出的镜头数必须能容纳最大一集（不能出现 n 镜 ×15 还不到预算）
+  if (feasible && shotsPerEpisode * 15 < maxBudget) shotsPerEpisode = minShotsNeeded
+  return {
+    episodes,
+    shotsMax,
+    shotsPerEpisode: Math.min(shotsMax, Math.max(3, shotsPerEpisode)),
+    perEpisodeTarget,
+    episodeBudgets,
+    totalTarget,
+    tierMin: tier.min,
+    tierMax: tier.max,
+    tierPreferred: tier.preferred,
+    explicitTotal,
+    autoClamped,
+    outsideTier,
+    feasible,
+    problem,
+    minShotsNeeded
+  }
+}
+
+/** 校验生成/编辑后的分镜是否严格满足简报的集数、每集镜头数、每集秒数预算与总时长 */
+export function dramaShotsPlanProblems(shots: DramaShots, plan: DramaDurationPlan): string[] {
+  const bad: string[] = []
+  if (shots.episodes.length !== plan.episodes) bad.push(`集数应为 ${plan.episodes}，当前为 ${shots.episodes.length}`)
+  let total = 0
+  for (let i = 0; i < plan.episodes; i += 1) {
+    const ep = shots.episodes[i]
+    if (!ep) {
+      bad.push(`缺少第 ${i + 1} 集`)
+      continue
+    }
+    const count = ep.shots.length
+    if (count !== plan.shotsPerEpisode) bad.push(`第 ${i + 1} 集镜头数应为 ${plan.shotsPerEpisode}，当前为 ${count}`)
+    let sum = 0
+    ep.shots.forEach((s, j) => {
+      const sec = s.seconds ?? 0
+      if (!Number.isInteger(sec) || sec < 1 || sec > 15) {
+        bad.push(`第 ${i + 1} 集第 ${j + 1} 镜 seconds 必须是 1–15 的整数（当前 ${sec}）`)
+      }
+      sum += sec
+    })
+    total += sum
+    const budget = plan.episodeBudgets[i] ?? 0
+    if (sum !== budget) bad.push(`第 ${i + 1} 集时长合计应为 ${budget} 秒，当前为 ${sum} 秒`)
+  }
+  if (total !== plan.totalTarget) bad.push(`成片总时长应为 ${plan.totalTarget} 秒，当前为 ${total} 秒`)
+  return bad
 }
 
 export interface DramaCharacter {

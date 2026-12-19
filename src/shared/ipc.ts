@@ -115,6 +115,7 @@ export const IPC = {
   /** 画布本体更新：检查 GitHub 仓库 / 拉取并重启 */
   appUpdateCheck: 'app:updateCheck',
   appUpdateInstall: 'app:updateInstall',
+  appUpdateProgress: 'app:updateProgress',
   windowControl: 'window:control',
   editorExport: 'editor:export',
   fileProbe: 'file:probe',

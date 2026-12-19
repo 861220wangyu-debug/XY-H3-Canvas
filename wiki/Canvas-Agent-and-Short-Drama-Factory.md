@@ -39,9 +39,10 @@ Fill in:
 
 - **Story idea / synopsis / script excerpt** (optional if an Agent attachment is enabled)
 - **Genre / track** (optional; the model can infer one)
-- **Episodes** (1–20)
-- **Shots per episode limit** (3–24)
-- **Episode duration tier**: Standard 90–120 s · Long 150–195 s · Manju (animated-style) 60–90 s
+- **Episodes** (1–20, free-typed numeric input)
+- **Shots per episode limit** (3–24, free-typed numeric input)
+- **Episode duration tier** (per episode): Standard 90–120 s · Long 150–195 s · Manju (animated-style) 60–90 s
+- **Total film duration target (seconds, optional)**: leave blank to use tier × episodes; set an explicit total (for example `180` for a 3-minute film) to divide the duration evenly across episodes regardless of the tier preference. The form shows the live plan: episodes × shots per episode = total shots, average seconds per shot and total film length; impossible combinations (for example a target longer than shots × 15 s can hold) are flagged and blocked before generation.
 - **Aspect ratio**: 9:16 (vertical short drama) by default, 16:9, 3:4, 1:1
 - **Style / audience notes** (optional)
 
@@ -129,6 +130,7 @@ The pipeline writes per-episode shots:
   - **Reference video (Ref2VA, non-empty `asset_refs`)**: `subject_definitions` has one line per asset in `asset_refs` order: `<Subject k> 是 <Picture k> 中的角色/场景/道具…` with the fixed role/scene/prop sentences; `summary` begins `[reference generation] `; `retention_analysis` has one `<Subject k> (appears in [Shot 1]): fully_preserved - …锁定为 <Picture k>。` line per subject; `detailed_description` starts with a Chinese style line, then `[Shot k]`, a standalone time-code line such as `00:00.000–00:03.000`, and the shot body; dialogue uses `角色名 (S1) … <d>[Chinese] …</d>`.
   - **Text-to-video (T2VA, empty `asset_refs`)**: the same six headers and layout, but **no `<Picture` anywhere**; `subject_definitions` lines become pure text constraints (`<Subject k> 是角色/场景/道具…，文字约束：…。`), `summary` begins `[text generation] `, and `retention_analysis` uses `按文字约束保持…` instead of `锁定为 <Picture k>`.
 - The full exact templates and complete Ref2VA/T2VA examples are in `resources/skills/h3-canvas-pipeline/references/shot-prompt-format.md` and are injected into the stage. Prompts are Simplified Chinese; only the six section keys, `<Subject N>`, `<Picture N>`, `[Shot k]`, `[reference generation]` / `[text generation]`, `fully_preserved`, `<d>[Chinese] …</d>` and time codes remain technical English tokens.
+- **Budget validation**: the outline must contain exactly the requested number of episodes. Shot generation runs episode by episode and in batches of up to six shots, with each batch told its exact shot count and required seconds sum. After every response the canvas checks the shot count, per-shot 1–15 integer seconds, exact per-episode and total duration budgets, valid non-empty `asset_refs`, and the prompt format; failures are retried automatically with concrete feedback and are never silently accepted. Edited JSON is checked again before deployment.
 - **Validation**: generated shots are checked immediately; missing/misordered sections, wrong subject-definition sentences, missing retention lines, missing `[Shot k]`/time codes, T2VA containing `<Picture`, stray text or wrong summary prefixes are reported and the stage asks you to regenerate. The same checks run again when you press **确认分镜 → 铺到画布**, which blocks deployment if the format is invalid. One-line `summary: content` style output is normalized into the proper six-section layout automatically.
 
 ### Language rules for the whole pipeline

@@ -1067,6 +1067,14 @@ function AppUpdateCard(): JSX.Element {
   const [info, setInfo] = useState<AppUpdateInfo | null>(null)
   const [busy, setBusy] = useState('')
   const [msg, setMsg] = useState('')
+  const [progress, setProgress] = useState<{ phase: string; pct: number; text: string } | null>(null)
+
+  useEffect(() => {
+    const off = window.api.system.onUpdateProgress?.((p) => setProgress(p))
+    return () => {
+      off?.()
+    }
+  }, [])
 
   const check = async (): Promise<void> => {
     setBusy('check')
@@ -1087,6 +1095,8 @@ function AppUpdateCard(): JSX.Element {
 
   const install = async (): Promise<void> => {
     setBusy('install')
+    setProgress(null)
+    setMsg('')
     try {
       const r = await window.api.system.updateInstall()
       setMsg(r.message)
@@ -1109,7 +1119,7 @@ function AppUpdateCard(): JSX.Element {
           <div className="mt-0.5 text-[10.5px] text-white/35">
             {info?.mode === 'source'
               ? '源码模式：与 GitHub 仓库 main 分支直接比对，可拉取最新代码并重建'
-              : '分发版：按 GitHub Release 版本号比对，有新版会打开下载页（整包覆盖即可）'}
+              : '分发版：按 GitHub Release 版本号比对，有新版可直接在画布内下载、自动覆盖安装并重启（项目、模型与素材保留）'}
           </div>
         </div>
         <div className="flex shrink-0 gap-2">
@@ -1126,12 +1136,12 @@ function AppUpdateCard(): JSX.Element {
                   ? '拉取 → 重建 → 自动重启'
                   : '当前目录不是源码工作区，无法自动更新'
                 : avail
-                  ? '下载新版整包（没梯子也能下）'
+                  ? '在画布内下载新版并自动覆盖安装、重启（项目、模型与素材保留）'
                   : '已经是最新版本'
             }
             onClick={() => void install()}
           >
-            {avail ? (info?.mode === 'source' ? '更新并重启' : '下载新版') : '已是最新'}
+            {avail ? '更新并重启' : '已是最新'}
           </Button>
         </div>
       </div>
@@ -1164,9 +1174,23 @@ function AppUpdateCard(): JSX.Element {
         <div className="mt-1 text-[10.5px] text-white/30">读取通道：{info.remoteChannel}</div>
       )}
       {!!msg && <Notice text={msg} />}
+      {progress && busy === 'install' && (
+        <div className="mt-2 rounded-lg bg-white/[0.04] px-3 py-2">
+          <div className="flex items-center justify-between gap-3 text-[11px] text-white/65">
+            <span className="min-w-0 truncate">{progress.text}</span>
+            <span className="shrink-0 tabular-nums text-white/45">{progress.pct}%</span>
+          </div>
+          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#7c5cff] to-[#35e6c2] transition-[width] duration-200"
+              style={{ width: `${Math.max(0, Math.min(100, progress.pct))}%` }}
+            />
+          </div>
+        </div>
+      )}
       <div className="mt-2 text-[10.5px] leading-relaxed text-white/25">
         检查会自动换通道：发布/提交 feed → 接口（本地缓存 10 分钟）→ 系统代理 → 直连 + DoH → 公共加速镜像。
-        开不开代理都能读；镜像通道生效时「下载新版」直接给镜像直链，整机断网时上面会写出是哪一步失败。
+        开不开代理都能读；分发版点「更新并重启」会在画布内下载新版、退出后自动覆盖安装并重新打开，源码模式则拉取并重建。
         <br />
         分发版按 Release 版本号比对，源码版按提交比对；更新日志：userData\app-update.log
       </div>

@@ -258,7 +258,7 @@ export function TelaTab(): JSX.Element {
           <Field label="轮询间隔（毫秒）">
             <Input type="number" value={t.pollMs} onChange={(e) => set({ pollMs: Number(e.target.value) })} className="mono" />
           </Field>
-          <Field label="等待上限（毫秒）">
+          <Field label="后端失联上限（毫秒）" hint="仅用于连续联系不上 Tela 时；排队与正常渲染不设总时长上限">
             <Input type="number" value={t.timeoutMs} onChange={(e) => set({ timeoutMs: Number(e.target.value) })} className="mono" />
           </Field>
           <Field label="参考素材">

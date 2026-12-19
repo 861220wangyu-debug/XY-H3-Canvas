@@ -1,7 +1,10 @@
-import { app, shell } from 'electron'
+import { app } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import http from 'node:http'
+import https from 'node:https'
+import { dohAgentFor, proxyAgentFor } from './net/proxy'
 import { latestCommitFromAtom, latestReleaseFromAtom, channelLabel, githubJson, mirrorUrl } from './net/github'
 
 /** 画布本体（这个 Electron 应用）的更新通道：直接对着 GitHub 仓库走 */
@@ -47,6 +50,9 @@ let releaseUrlCache = `https://github.com/${REPO}/releases/latest`
  * 镜像只转发文件、不转发网页，打开发布页在无代理环境里是白屏，直接给包地址更实在。
  */
 let distZipCache = ''
+/** 分发版最新 Release 的 zip 直链与 tag（检查时刷新），供画布内自更新下载 */
+let zipUrlCache = ''
+let remoteTagCache = ''
 
 /** 本仓库的整包命名规则（与打包脚本一致） */
 function zipUrlOf(tag: string): string {
@@ -128,6 +134,8 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
     try {
       const rel = await latestReleaseFromAtom(REPO)
       info.remoteVersion = rel.tag.replace(/^v/i, '').trim()
+      remoteTagCache = rel.tag
+      zipUrlCache = zipUrlOf(rel.tag)
       info.releaseUrl = rel.url || info.releaseUrl
       // 走镜像读出来的，说明 github.com 网页本身打不开（镜像只转发文件、不转发网页），
       // 所以「下载新版」直接给整包的镜像直链，而不是让人去点一个打不开的发布页
@@ -186,24 +194,377 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
   return info
 }
 
-/** 拉取最新代码 → 重新构建 → 自动重启。真正干活的是脱离本进程的 PowerShell 脚本 */
-export function installAppUpdate(): { ok: boolean; message: string } {
-  const root = projectRoot()
-  if (!fs.existsSync(path.join(root, '.git'))) {
-    // 分发版没有 git 工作区，不能就地重建：能给镜像直链就直接下载整包
-    const target = distZipCache || releaseUrlCache || `https://github.com/${REPO}/releases/latest`
-    try {
-      void shell.openExternal(target)
-    } catch {
-      /* ignore */
+export interface AppUpdateProgress {
+  phase: 'download' | 'verify' | 'install' | 'error'
+  pct: number
+  text: string
+}
+
+function msgOf(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+function isZipFile(file: string): boolean {
+  try {
+    const fd = fs.openSync(file, 'r')
+    const buf = Buffer.alloc(4)
+    fs.readSync(fd, buf, 0, 4, 0)
+    fs.closeSync(fd)
+    return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)
+  } catch {
+    return false
+  }
+}
+
+/** 流式下载到指定文件；跟随 GitHub Release 的 302 跳转到对象存储；自动经过系统代理或 DoH 直连 */
+function downloadOnce(
+  url: string,
+  dest: string,
+  onProgress: (got: number, total: number) => void,
+  redirects = 0,
+  preferDirect = false
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (redirects > 8) {
+      reject(new Error('更新包下载重定向次数过多'))
+      return
     }
-    return {
-      ok: true,
-      message: distZipCache
-        ? '已在浏览器开始下载新版压缩包：解压覆盖当前安装目录即可（保留 userData 里的项目与素材）'
-        : '已在浏览器打开最新发布页：下载 H3-Canvas-*-windows-x64.zip，解压覆盖当前安装目录即可（保留 userData 里的项目与素材）'
+    ;(async () => {
+      let u: URL
+      try {
+        u = new URL(url)
+      } catch {
+        reject(new Error(`无效的下载地址：${url}`))
+        return
+      }
+      const isHttps = u.protocol === 'https:'
+      const lib = isHttps ? https : http
+      let agent: http.Agent | https.Agent | undefined
+      if (isHttps) {
+        try {
+          agent = preferDirect
+            ? ((await dohAgentFor(url)) ?? undefined)
+            : ((await proxyAgentFor(url)) ?? (await dohAgentFor(url)) ?? undefined)
+        } catch {
+          agent = undefined
+        }
+      }
+      let settled = false
+      const fail = (e: unknown): void => {
+        if (settled) return
+        settled = true
+        reject(e instanceof Error ? e : new Error(String(e)))
+      }
+      const req = lib.request(
+        {
+          protocol: u.protocol,
+          hostname: u.hostname,
+          port: u.port || (isHttps ? 443 : 80),
+          path: u.pathname + u.search,
+          method: 'GET',
+          headers: { 'User-Agent': 'H3-Canvas-Updater/1.0', Accept: 'application/octet-stream' },
+          agent
+        },
+        (res) => {
+          const status = res.statusCode ?? 0
+          const loc = res.headers.location
+          if ([301, 302, 303, 307, 308].includes(status) && loc) {
+            const next = new URL(String(loc), url).toString()
+            res.resume()
+            downloadOnce(next, dest, onProgress, redirects + 1, preferDirect).then(
+              () => {
+                if (!settled) {
+                  settled = true
+                  resolve()
+                }
+              },
+              fail
+            )
+            return
+          }
+          if (status !== 200) {
+            let errText = ''
+            res.on('data', (d: Buffer) => {
+              if (errText.length < 300) errText += d.toString('utf8')
+            })
+            res.on('end', () => fail(new Error(`下载地址返回 HTTP ${status}${errText ? `：${errText.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`)))
+            res.on('error', fail)
+            return
+          }
+          const total = Number(res.headers['content-length'] || 0)
+          let got = 0
+          const out = fs.createWriteStream(dest)
+          res.on('data', (chunk: Buffer) => {
+            got += chunk.length
+            onProgress(got, total)
+          })
+          res.on('error', fail)
+          out.on('error', fail)
+          out.on('finish', () => {
+            out.close(() => {
+              if (total > 0 && got !== total) {
+                fail(new Error(`更新包下载不完整（${got}/${total} 字节）`))
+              } else if (!settled) {
+                settled = true
+                resolve()
+              }
+            })
+          })
+          res.pipe(out)
+        }
+      )
+      req.setTimeout(120_000, () => req.destroy(new Error('下载更新包超时（120 秒无响应）')))
+      req.on('error', fail)
+      req.end()
+    })().catch((e) => reject(e instanceof Error ? e : new Error(String(e))))
+  })
+}
+
+function psQuote(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`
+}
+
+/** 生成独立的更新脚本：主进程退出后解压新版 → 备份 → robocopy 覆盖（保留 models/outputs 等额外文件）→ 重启 */
+export function buildInstalledUpdateScript(o: {
+  installRoot: string
+  exePath: string
+  zipPath: string
+  version: string
+  userData: string
+  pid: number
+}): string {
+  const stage = path.join(o.userData, 'updates', 'stage')
+  const backup = path.join(o.userData, 'updates', 'backup-before-' + o.version)
+  const log = path.join(o.userData, 'app-update.log')
+  const lines = [
+    `$ErrorActionPreference = 'Stop'`,
+    `$root = ${psQuote(o.installRoot)}`,
+    `$exe = ${psQuote(o.exePath)}`,
+    `$zip = ${psQuote(o.zipPath)}`,
+    `$stage = ${psQuote(stage)}`,
+    `$backup = ${psQuote(backup)}`,
+    `$log = ${psQuote(log)}`,
+    `function Write-UpdateLog($m) { try { "$((Get-Date).ToString('s')) $m" | Out-File -LiteralPath $log -Append -Encoding utf8 } catch {} }`,
+    `Write-UpdateLog '=== canvas update to v${o.version} start ==='`,
+    `$backupOk = $false`,
+    `try {`,
+    `  $p = Get-Process -Id ${Math.round(o.pid)} -ErrorAction SilentlyContinue`,
+    `  if ($p) { [void]$p.WaitForExit(30000) }`,
+    `  Start-Sleep -Milliseconds 1200`,
+    `  Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessId -ne $PID } | ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }`,
+    `  Start-Sleep -Milliseconds 700`,
+    `  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }`,
+    `  New-Item -ItemType Directory -Force -Path $stage | Out-Null`,
+    `  Write-UpdateLog 'extracting zip'`,
+    `  Add-Type -AssemblyName System.IO.Compression.FileSystem`,
+    `  [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage)`,
+    `  $src = $stage`,
+    `  if (-not (Test-Path -LiteralPath (Join-Path $src 'H3-Canvas.exe'))) {`,
+    `    $cand = Get-ChildItem -LiteralPath $stage -Directory | Select-Object -First 1`,
+    `    if ($cand -and (Test-Path -LiteralPath (Join-Path $cand.FullName 'H3-Canvas.exe'))) { $src = $cand.FullName } else { throw 'H3-Canvas.exe not found in update package' }`,
+    `  }`,
+    `  Write-UpdateLog "extracted to $src"`,
+    `  New-Item -ItemType Directory -Force -Path $backup | Out-Null`,
+    `  $oldAsar = Join-Path $root 'resources\\app.asar'`,
+    `  if (Test-Path -LiteralPath $oldAsar) { Copy-Item -LiteralPath $oldAsar -Destination (Join-Path $backup 'app.asar') -Force }`,
+    `  if (Test-Path -LiteralPath $exe) { Copy-Item -LiteralPath $exe -Destination (Join-Path $backup ([IO.Path]::GetFileName($exe))) -Force }`,
+    `  $backupOk = $true`,
+    `  Write-UpdateLog 'copying new files with robocopy /E /IS /IT'`,
+    `  & robocopy $src $root /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+    `  $rc = $LASTEXITCODE`,
+    `  Write-UpdateLog "robocopy exit $rc"`,
+    `  if ($rc -ge 8) { throw "robocopy failed: $rc" }`,
+    `  if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\\app.asar'))) { throw 'new app.asar missing after copy' }`,
+    `  Start-Sleep -Milliseconds 500`,
+    `  Write-UpdateLog "relaunch $exe"`,
+    `  Start-Process -FilePath $exe -WorkingDirectory $root`,
+    `  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue`,
+    `  Write-UpdateLog '=== canvas update finished ==='`,
+    `} catch {`,
+    `  Write-UpdateLog ('UPDATE FAILED: ' + $_.Exception.Message)`,
+    `  if ($backupOk) {`,
+    `    try {`,
+    `      $bkAsar = Join-Path $backup 'app.asar'`,
+    `      if (Test-Path -LiteralPath $bkAsar) { Copy-Item -LiteralPath $bkAsar -Destination (Join-Path $root 'resources\\app.asar') -Force }`,
+    `      $bkExe = Join-Path $backup ([IO.Path]::GetFileName($exe))`,
+    `      if (Test-Path -LiteralPath $bkExe) { Copy-Item -LiteralPath $bkExe -Destination $exe -Force }`,
+    `      Write-UpdateLog 'rollback restored app.asar and exe'`,
+    `    } catch { Write-UpdateLog ('ROLLBACK FAILED: ' + $_.Exception.Message) }`,
+    `  }`,
+    `  if (Test-Path -LiteralPath $exe) { try { Start-Process -FilePath $exe -WorkingDirectory $root } catch {} }`,
+    `}`,
+    ''
+  ]
+  return lines.join('\r\n')
+}
+
+/** 分发版（zip 解压目录）：在画布内下载新版 zip → 退出后自动覆盖安装 → 自动重启 */
+async function installInstalledAppUpdate(
+  root: string,
+  onProgress?: (p: AppUpdateProgress) => void
+): Promise<{ ok: boolean; message: string }> {
+  const emit = (phase: AppUpdateProgress['phase'], pct: number, text: string): void => {
+    try {
+      onProgress?.({ phase, pct, text })
+    } catch {
+      /* 忽略进度回调异常 */
     }
   }
+  try {
+    const info = await checkAppUpdate()
+    if (!info.remoteVersion) {
+      const m = info.reason || '读取最新版本失败'
+      emit('error', 0, m)
+      return { ok: false, message: m }
+    }
+    if (!info.updateAvailable) {
+      return { ok: false, message: `当前已是最新版本（v${info.version}）` }
+    }
+    const tag = remoteTagCache || `v${info.remoteVersion}`
+    const zipUrl = zipUrlCache || zipUrlOf(tag)
+    const userData = app.getPath('userData')
+    const updatesDir = path.join(userData, 'updates')
+    fs.mkdirSync(updatesDir, { recursive: true })
+    const zipName = `H3-Canvas-v${info.remoteVersion}-windows-x64.zip`
+    const zipPath = path.join(updatesDir, zipName)
+
+    let ready = false
+    try {
+      ready = fs.existsSync(zipPath) && fs.statSync(zipPath).size > 50 * 1024 * 1024 && isZipFile(zipPath)
+    } catch {
+      ready = false
+    }
+    if (!ready) {
+      const candidates = Array.from(
+        new Set([
+          zipUrl,
+          mirrorUrl(zipUrl),
+          `https://gh-proxy.org/${zipUrl}`,
+          `https://hk.gh-proxy.com/${zipUrl}`
+        ])
+      )
+      let lastErr = ''
+      for (const cand of candidates) {
+        const part = zipPath + '.part'
+        try {
+          try {
+            fs.rmSync(part, { force: true })
+          } catch {
+            /* ignore */
+          }
+          emit('download', 0, `正在连接下载 v${info.remoteVersion} 更新包…`)
+          let lastEmit = 0
+          const onDl = (got: number, total: number): void => {
+            const now = Date.now()
+            if (now - lastEmit > 400 || (total > 0 && got === total)) {
+              lastEmit = now
+              const pct = total > 0 ? Math.min(99, Math.floor((got / total) * 100)) : 0
+              emit(
+                'download',
+                pct,
+                `正在下载 v${info.remoteVersion} 更新包：${(got / 1048576).toFixed(1)}${total > 0 ? ` / ${(total / 1048576).toFixed(1)}` : ''} MB`
+              )
+            }
+          }
+          try {
+            await downloadOnce(cand, part, onDl, 0, false)
+          } catch (firstErr) {
+            // 代理通道失败时再尝试强制直连/DoH（不重新走坏代理）
+            try {
+              fs.rmSync(part, { force: true })
+            } catch {
+              /* ignore */
+            }
+            lastEmit = 0
+            try {
+              await downloadOnce(cand, part, onDl, 0, true)
+            } catch {
+              throw firstErr
+            }
+          }
+          const sz = fs.statSync(part).size
+          if (sz < 50 * 1024 * 1024 || !isZipFile(part)) throw new Error('下载的更新包不是有效的 zip 文件')
+          fs.renameSync(part, zipPath)
+          ready = true
+          break
+        } catch (e) {
+          lastErr = msgOf(e)
+          try {
+            fs.rmSync(part, { force: true })
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (!ready) {
+        const m = `下载更新包失败：${lastErr || '所有通道均不可用'}`
+        emit('error', 0, m)
+        return { ok: false, message: m }
+      }
+    }
+
+    emit('verify', 99, `v${info.remoteVersion} 更新包已下载，正在校验并准备安装…`)
+    // 安装根目录 = resources 的上一级（zip 解压目录）；若当前不是标准布局则退回 exe 所在目录
+    let installRoot = path.basename(root).toLowerCase() === 'resources' ? path.dirname(root) : path.dirname(process.execPath)
+    let exePath = path.join(installRoot, 'H3-Canvas.exe')
+    if (!fs.existsSync(exePath)) {
+      exePath = process.execPath
+      installRoot = path.dirname(exePath)
+    }
+    if (!fs.existsSync(exePath)) {
+      const m = `找不到当前画布程序文件，无法自动更新（安装目录：${installRoot}）`
+      emit('error', 0, m)
+      return { ok: false, message: m }
+    }
+    if (!fs.existsSync(path.join(installRoot, 'resources', 'app.asar'))) {
+      const m = `当前目录不是 zip 分发版安装目录（缺少 resources\\app.asar）：${installRoot}`
+      emit('error', 0, m)
+      return { ok: false, message: m }
+    }
+    const log = path.join(userData, 'app-update.log')
+    const scriptPath = path.join(userData, 'app-update.ps1')
+    fs.writeFileSync(
+      scriptPath,
+      '\uFEFF' +
+        buildInstalledUpdateScript({
+          installRoot,
+          exePath,
+          zipPath,
+          version: info.remoteVersion,
+          userData,
+          pid: process.pid
+        }),
+      'utf8'
+    )
+    emit('install', 100, '正在退出并安装更新，完成后会自动重新打开画布…')
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+      { detached: true, stdio: 'ignore', windowsHide: true }
+    )
+    child.unref()
+    setTimeout(() => app.quit(), 900)
+    return {
+      ok: true,
+      message: `已下载 v${info.remoteVersion}，正在退出并自动安装；画布会自动重新打开（项目、模型与素材保留）。更新日志：${log}`
+    }
+  } catch (e) {
+    const m = `画布自更新失败：${msgOf(e)}`
+    emit('error', 0, m)
+    return { ok: false, message: m }
+  }
+}
+
+/**
+ * 画布本体更新入口：
+ * - 分发版（zip 解压目录、没有 .git）：在画布内下载新版 Release zip → 退出 → 自动覆盖安装 → 重启；
+ * - 源码模式（有 .git 且装了 electron-vite）：拉取最新代码 → 重建 → 自动重启。
+ */
+export async function installAppUpdate(
+  onProgress?: (p: AppUpdateProgress) => void
+): Promise<{ ok: boolean; message: string }> {
+  const root = projectRoot()
+  if (!fs.existsSync(path.join(root, '.git'))) return installInstalledAppUpdate(root, onProgress)
   if (!fs.existsSync(path.join(root, 'node_modules', 'electron-vite'))) {
     return { ok: false, message: '缺少 node_modules，无法在本机重建' }
   }
@@ -256,7 +617,7 @@ export function installAppUpdate(): { ok: boolean; message: string } {
     )
     child.unref()
   } catch (e) {
-    return { ok: false, message: `启动更新脚本失败：${(e as Error).message}` }
+    return { ok: false, message: `启动更新脚本失败：${msgOf(e)}` }
   }
 
   // 给脚本 1.8s 等待窗口关闭，这里先退出，脚本占位后自动重启新版本

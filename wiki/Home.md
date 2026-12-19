@@ -15,6 +15,7 @@ Arrange text, images, video and audio on an unbounded canvas, wire nodes togethe
 - **Canvas Agent** — the particle orb at the bottom-right opens a conversational assistant that can create, connect, arrange, inspect and run canvas nodes through a whitelisted operation protocol. It loads the bundled creative skill library on demand and keeps recent conversation context.
 - **Controllable prompts and models** — storyboard prompts use a strict six-section format (Ref2VA reference version, or a text-constraint version for T2VA); scene asset prompts use the strict five-part “场景主图” format. Main LoRA, secondary LoRA and swap-node LoRA all share a searchable picker with same-folder thumbnail previews on hover.
 - **Local models and engine management** — bundled Tela runtime, a model catalog with download manager, task queue, live generation logs, project library and asset archive. Generated output is archived per project and can feed downstream nodes directly.
+- **In-canvas app updates** — the update card in Settings checks Releases and, for the Windows zip distribution, downloads the new package inside the canvas with progress, exits, replaces the installation automatically and relaunches while keeping projects, models and generated assets. Source checkouts keep the pull → rebuild → restart flow.
 - **Polished motion system** — spring press feedback, animated dropdowns, height-based expand/collapse panels, dialog enter/exit scale-fade, queue and sidebar drawer transitions, plus a particle Agent orb that reacts to the pointer.
 
 ## Wiki pages
