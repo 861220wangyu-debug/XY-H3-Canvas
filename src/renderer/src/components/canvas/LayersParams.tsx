@@ -516,6 +516,11 @@ export function LayersParams({
                 超分在同一条任务里接着跑，耗时与显存都会明显上升；SeedVR2 两档更吃显存，12G 卡建议先试 RelayVSR。
               </div>
             )}
+            {postOn && kind === 'image' && String(gen.mp ?? '') === '16mp' && (
+              <div className="mt-1 rounded bg-amber-400/10 px-1.5 py-1 text-[9.5px] leading-relaxed text-amber-200/85">
+                当前是 16MP 图片：画布不会向 Studio 发 <code>--upscaler</code>（5120×2880 再 ×2 会到 59MP，超分器会在墙面、天空、皮肤等平坦区注入细颗粒）——本次不会执行超分。要超分请把像素档改成 8MP 或 4MP 再生成。
+              </div>
+            )}
           </section>
 
           {/*

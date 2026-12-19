@@ -82,6 +82,13 @@ const paths: Record<string, React.ReactNode> = {
   external: <path d="M14 4h6v6M20 4 11 13M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />,
   grid: <path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z" />,
   list: <path d="M4 6h16M4 12h16M4 18h16" />,
+  logs: (
+    <>
+      <rect x="4" y="3.5" width="16" height="17" rx="2.5" />
+      <path d="M8 8h8M8 12h8M8 16h5" />
+    </>
+  ),
+  map: <path d="m3 6 6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14" />,
   stop: <rect x="6" y="6" width="12" height="12" rx="2" />,
   compass: (
     <>

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { useAnimatedPresence } from '../../lib/useAnimatedPresence'
 import { createPortal } from 'react-dom'
 import { Icon } from '../Icon'
 import type { Asset } from '@shared/types'
@@ -257,21 +258,22 @@ export function AssetPicker({
   onClose: () => void
 }): JSX.Element | null {
   const [q, setQ] = useState('')
+  const rendered = useAnimatedPresence(open, 200)
   useEffect(() => {
-    if (!open) setQ('')
-  }, [open])
+    if (!rendered) setQ('')
+  }, [rendered])
 
   const list = useMemo(() => {
     const filtered = assets.filter((a) => a.kind === kind)
     return q ? filtered.filter((a) => a.fileName.includes(q) || (a.prompt ?? '').includes(q)) : filtered
   }, [assets, kind, q])
 
-  if (!open) return null
+  if (!rendered) return null
 
   return createPortal(
-    <div className="fixed inset-0 z-[75] flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
-      <div className="relative flex h-[560px] w-[720px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#1c1c1c] shadow-2xl">
+    <div className={`ui-dialog-root fixed inset-0 z-[75] flex items-center justify-center ${open ? 'ui-dialog-in' : 'ui-dialog-out'}`}>
+      <div className="ui-dialog-backdrop absolute inset-0 bg-black/60" onClick={onClose} />
+      <div className="ui-dialog-card relative flex h-[560px] w-[720px] flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#10121a] shadow-2xl">
         <div className="flex items-center justify-between border-b border-white/8 px-4 py-3">
           <div className="flex items-center gap-2">
             <Icon name={kind === 'image' ? 'image' : 'video'} size={14} className="text-white/60" />

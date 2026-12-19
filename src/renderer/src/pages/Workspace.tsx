@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom'
 import { Icon } from '../components/Icon'
 import { Button, Modal, Tag } from '../components/ui'
 import { CanvasAgent } from '../components/canvas/CanvasAgent'
+import { AnimatedSelects } from '../components/canvas/AnimatedSelects'
 import { GRAPH_MAX_NODES, type AgentOp } from '../lib/agent-ops'
 import { AddNodeMenu, type AddableKind } from '../components/canvas/AddNodeMenu'
 import { TextOverlay } from '../components/canvas/NodePanel'
@@ -13,6 +14,7 @@ import { ShortcutsPanel } from '../components/canvas/ShortcutsPanel'
 import { EffectsPanel } from '../components/canvas/EffectsPanel'
 import { QueueDrawer } from '../components/canvas/QueueDrawer'
 import { CanvasMiniMap } from '../components/canvas/CanvasMiniMap'
+import { useAnimatedPresence } from '../lib/useAnimatedPresence'
 import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
 import { MOTION_PRESETS } from '../lib/motions'
@@ -260,6 +262,9 @@ export default function Workspace({
   const [logsOpen, setLogsOpen] = useState(false)
   /** 画布左下角画布地图（缩略导航）展开态 */
   const [mapOpen, setMapOpen] = useState(false)
+  /** 日志/地图关闭时保留到收起动画结束再卸载（否则内容瞬间消失，看不到关闭动画） */
+  const logsShown = useAnimatedPresence(logsOpen, 290)
+  const mapShown = useAnimatedPresence(mapOpen, 210)
   /** Tela 队列抽屉 */
   const [queueOpen, setQueueOpen] = useState(false)
   /** 节点全屏查看（生成结果放大看原始画幅） */
@@ -268,6 +273,19 @@ export default function Workspace({
   const [cmpZoom, setCmpZoom] = useState<string | null>(null)
   const [marquee, setMarquee] = useState<null | { x1: number; y1: number; x2: number; y2: number }>(null)
   const [rail, setRail] = useState<'none' | 'nodes' | 'assets' | 'library' | 'all'>('none')
+  /** 侧栏抽屉：关闭时保留最后内容 270ms 做收回动画 */
+  const lastRailRef = useRef<'nodes' | 'assets' | 'library' | 'all'>('nodes')
+  if (rail !== 'none') lastRailRef.current = rail
+  const railShown = rail !== 'none' ? rail : lastRailRef.current
+  const [railMounted, setRailMounted] = useState(false)
+  useEffect(() => {
+    if (rail !== 'none') {
+      setRailMounted(true)
+      return
+    }
+    const t = window.setTimeout(() => setRailMounted(false), 270)
+    return () => window.clearTimeout(t)
+  }, [rail])
   const [addMenu, setAddMenu] = useState<null | { x: number; y: number; link?: { from: string; side: 'left' | 'right' } }>(null)
   const [pendingPoint, setPendingPoint] = useState<{ x: number; y: number } | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
@@ -396,9 +414,16 @@ export default function Workspace({
           // 按「最长边 340」归一：横图 340×191、竖图 191×340，一边长按素材自身比例算。
           // 这样同比例的素材在画布上一定一样大，也不会出现超分节点比图片节点宽一圈、竖图拉成长条。
           const sized = restored.map((n) => {
-            if (n.kind !== 'image' && n.kind !== 'video' && n.kind !== 'upscale') return n
-            const fit =
-              n.assetWidth && n.assetHeight
+            if (n.kind !== 'image' && n.kind !== 'video' && n.kind !== 'upscale' && n.kind !== 'swap') return n
+            const am = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(n.tela?.aspect ?? ''))
+            const fitAspect = am && Number(am[1]) > 0 && Number(am[2]) > 0 ? fitNodeSize(Number(am[1]), Number(am[2])) : null
+            // 未生成 / 生成中 / 尚无真实产物尺寸：按所选画幅统一最长边 340 定框（9:16→191×340）。
+            // 原逻辑对没有 assetPath 的节点调用 fitNodeSize(undefined,undefined) 得到 340×191 横框，
+            // 再被 CanvasNode 按 aspect 算成 340×604 长条 → 重开画布后节点忽大忽小。
+            const preferAspect = !!fitAspect && (n.status === 'running' || !(n.assetWidth && n.assetHeight))
+            const fit = preferAspect
+              ? fitAspect!
+              : n.assetWidth && n.assetHeight
                 ? fitNodeSize(n.assetWidth, n.assetHeight)
                 : fitNodeSize(n.assetPath ? n.w : undefined, n.assetPath ? n.h : undefined)
             return n.w === fit.w && n.h === fit.h ? n : { ...n, w: fit.w, h: fit.h }
@@ -534,7 +559,15 @@ export default function Workspace({
       for (const n of list) {
         // 媒体类（图片/视频/超分）一律按同一规则归一；超分产物可能是 png/mp4 之外的格式，
         // 所以按 kind 判断而不是按扩展名判断
-        if (!n.assetPath || !(n.kind === 'image' || n.kind === 'video' || n.kind === 'upscale')) continue
+        if (!(n.kind === 'image' || n.kind === 'video' || n.kind === 'upscale' || n.kind === 'swap')) continue
+        const am = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(n.tela?.aspect ?? ''))
+        const fitAspect = am && Number(am[1]) > 0 && Number(am[2]) > 0 ? fitNodeSize(Number(am[1]), Number(am[2])) : null
+        // 生成中 / 没有真实产物尺寸：按所选画幅统一最长边 340 定框，不被旧产物宽高或旧 w/h 带偏
+        if (fitAspect && (n.status === 'running' || !(n.assetWidth && n.assetHeight))) {
+          if (Math.abs(n.w - fitAspect.w) > 1 || Math.abs(n.h - fitAspect.h) > 1) patchNode(n.id, { w: fitAspect.w, h: fitAspect.h })
+          continue
+        }
+        if (!n.assetPath) continue
         const sync = opts.syncAspect !== false && n.kind === 'image'
         if (n.assetWidth && n.assetHeight) {
           // 统一尺寸：宽度一律 340、高度按素材自身比例；已建好的老节点也按这条规则归一
@@ -762,6 +795,10 @@ export default function Workspace({
   const wheelRafRef = useRef(0)
   const onWheel = (e: React.WheelEvent): void => {
     e.preventDefault()
+    if (animRef.current) {
+      cancelAnimationFrame(animRef.current)
+      animRef.current = null
+    }
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
     /**
@@ -852,6 +889,10 @@ export default function Workspace({
     const okHand = toolMode === 'pan' && e.button === 0
     if (!okMiddle && !okHand) return
     e.preventDefault()
+    if (animRef.current) {
+      cancelAnimationFrame(animRef.current)
+      animRef.current = null
+    }
     setSelected(null)
     setMultiSelected(new Set())
     setAddMenu(null)
@@ -1687,7 +1728,9 @@ export default function Workspace({
     if (node.status === 'running') return toast('该节点正在生成中，请等当前任务完成', 'warn')
     // 对比节点只负责显示 A/B 两路结果，不产生新内容
     if (node.kind === 'compare') return toast('对比节点不参与生成：接两个结果进来对比即可', 'info')
-    const prefix = buildVisionPrefix(node.vision)
+    // 画面辅助预设（风格/构图/光影…）作为后缀追加到用户提示词之后：
+    // 用户的主体与族裔描述（如“亚洲人/东亚女性”）优先占住文本编码窗口前段，预设只做风格修饰，不再抢在主体之前。
+    const visionSuffix = buildVisionPrefix(node.vision).trim()
     // ── canvas-core 资源解析（infinite-canvas getGenerationResourceNodes 同构）──
     // 本节点作为资源流入 Config 时，复用 Config 的全部输入；否则用直连本节点的 input 资源
     const resources = getGenerationResourceNodes(node.id, nodes, edges)
@@ -1900,7 +1943,7 @@ export default function Workspace({
           projectId,
           nodeId: node.id,
           kind,
-          prompt: prefix + finalPrompt,
+          prompt: visionSuffix ? `${finalPrompt} ${visionSuffix}` : finalPrompt,
           params,
           refs,
           audioFile,
@@ -3008,16 +3051,16 @@ export default function Workspace({
   if (!loaded) return <div className="p-6 text-[13px] text-dim">加载画布…</div>
 
   return (
-    <div className="relative flex h-full overflow-hidden bg-[#141414]">
+    <div className="relative flex h-full overflow-hidden bg-[#0b0d13] text-white">
       {/* 左栏 */}
-      <div className="flex w-14 shrink-0 flex-col bg-[#121212] px-2 pb-3">
+      <div className="flex w-[60px] shrink-0 flex-col border-r border-white/[0.05] bg-gradient-to-b from-[#10121a] to-[#0a0c11] px-2 pb-3">
         <div className="mt-1 flex flex-col">
           {RAIL.filter((t) => t.id !== 'all').map((t) => (
             <button
               key={t.id}
               onClick={() => setRail((p) => (p === t.id ? 'none' : t.id))}
-              className={`flex h-[57px] w-10 flex-col items-center justify-center gap-1 rounded-lg text-[9px] transition-colors ${
-                rail === t.id ? 'bg-white/8 text-white' : 'text-white/45 hover:bg-white/5 hover:text-white/80'
+              className={`flex h-[56px] w-11 flex-col items-center justify-center gap-1 rounded-2xl text-[9px] transition-all duration-200 ${
+                rail === t.id ? 'bg-gradient-to-br from-[#8b6cff]/30 to-[#35e6c2]/15 text-white shadow-[0_0_18px_rgba(139,108,255,.18)] ring-1 ring-inset ring-white/10' : 'text-white/45 hover:bg-white/[0.07] hover:text-white/85'
               }`}
             >
               <Icon name={t.icon} size={18} />
@@ -3029,8 +3072,8 @@ export default function Workspace({
               const r = e.currentTarget.getBoundingClientRect()
               setAddMenu({ x: r.right + 10, y: r.top })
             }}
-            className={`flex h-[57px] w-10 flex-col items-center justify-center gap-1 rounded-lg text-[9px] transition-colors ${
-              addMenu ? 'bg-white/8 text-white' : 'text-white/45 hover:bg-white/5 hover:text-white/80'
+            className={`flex h-[56px] w-11 flex-col items-center justify-center gap-1 rounded-2xl text-[9px] transition-all duration-200 ${
+              addMenu ? 'bg-gradient-to-br from-[#8b6cff]/30 to-[#35e6c2]/15 text-white shadow-[0_0_18px_rgba(139,108,255,.18)] ring-1 ring-inset ring-white/10' : 'text-white/45 hover:bg-white/[0.07] hover:text-white/85'
             }`}
           >
             <Icon name="plus" size={18} />
@@ -3038,8 +3081,8 @@ export default function Workspace({
           </button>
           <button
             onClick={() => setRail((p) => (p === 'all' ? 'none' : 'all'))}
-            className={`flex h-[57px] w-10 flex-col items-center justify-center gap-1 rounded-lg text-[9px] transition-colors ${
-              rail === 'all' ? 'bg-white/8 text-white' : 'text-white/45 hover:bg-white/5 hover:text-white/80'
+            className={`flex h-[56px] w-11 flex-col items-center justify-center gap-1 rounded-2xl text-[9px] transition-all duration-200 ${
+              rail === 'all' ? 'bg-gradient-to-br from-[#8b6cff]/30 to-[#35e6c2]/15 text-white shadow-[0_0_18px_rgba(139,108,255,.18)] ring-1 ring-inset ring-white/10' : 'text-white/45 hover:bg-white/[0.07] hover:text-white/85'
             }`}
           >
             <Icon name="grid" size={18} />
@@ -3048,8 +3091,8 @@ export default function Workspace({
           <button
             onClick={() => setShowShortcuts(true)}
             title="快捷键对照表（?）"
-            className={`flex h-[57px] w-10 flex-col items-center justify-center gap-1 rounded-lg text-[9px] transition-colors ${
-              showShortcuts ? 'bg-white/8 text-white' : 'text-white/45 hover:bg-white/5 hover:text-white/80'
+            className={`flex h-[56px] w-11 flex-col items-center justify-center gap-1 rounded-2xl text-[9px] transition-all duration-200 ${
+              showShortcuts ? 'bg-gradient-to-br from-[#8b6cff]/30 to-[#35e6c2]/15 text-white shadow-[0_0_18px_rgba(139,108,255,.18)] ring-1 ring-inset ring-white/10' : 'text-white/45 hover:bg-white/[0.07] hover:text-white/85'
             }`}
           >
             <span className="flex h-[18px] w-[18px] items-center justify-center rounded-full border border-current text-[12px] leading-none">
@@ -3159,12 +3202,12 @@ export default function Workspace({
           <svg className="pointer-events-none absolute inset-0 h-full w-full" style={{ overflow: 'visible' }}>
             <g transform={`translate(${view.x}, ${view.y}) scale(${view.k})`}>
               {edgePaths.map((p) => (
-                <g key={p.id}>
+                <g key={p.id} className="edge-group">
                   {p.active && (
                     <path
                       d={p.d}
                       fill="none"
-                      stroke="#13d5ff"
+                      stroke="#35e6c2"
                       strokeWidth={7}
                       strokeLinecap="round"
                       opacity={0.18}
@@ -3173,9 +3216,10 @@ export default function Workspace({
                   )}
                   <path
                     data-edge-id={p.id}
+                    className={`edge-base ${p.active ? 'edge-on' : ''}`}
                     d={p.d}
                     fill="none"
-                    stroke={p.active ? '#13d5ff' : 'rgba(255,255,255,0.35)'}
+                    stroke={p.active ? '#35e6c2' : 'rgba(255,255,255,0.35)'}
                     strokeWidth={p.active ? 2 : 1.5}
                     strokeLinecap="round"
                   />
@@ -3232,10 +3276,11 @@ export default function Workspace({
           >
             <path
               ref={linkRef}
+              className="link-drag"
               fill="none"
-              stroke="#13d5ff"
-              strokeWidth={1.5}
-              strokeDasharray="4 4"
+              stroke="#35e6c2"
+              strokeWidth={2}
+              strokeDasharray="6 6"
             />
           </svg>
 
@@ -3404,9 +3449,10 @@ export default function Workspace({
         </div>
 
         {/* 底部工具条 */}
-        <div className="absolute bottom-2 left-2 z-20 flex h-10 items-center gap-2">
+        <div className="absolute bottom-2 left-2 z-20 flex h-11 items-center gap-2">
           <button
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-white/50 hover:bg-white/8"
+            title="适应画布（显示全部节点）"
+            className="group relative flex h-9 w-9 items-center justify-center rounded-xl text-white/55 transition-all hover:bg-white/[0.08] hover:text-white"
             onClick={() => {
               if (!nodes.length) return
               const minX = Math.min(...nodes.map((n) => n.x))
@@ -3419,22 +3465,19 @@ export default function Workspace({
               if (!rect) return
               const k = Math.min((rect.width - 200) / (maxX - minX), (rect.height - 200) / (maxY - minY), 1)
               const next = { x: 80 - minX * k, y: 80 - minY * k, k: Math.max(0.25, k) }
-              setView(next)
-              stateRef.current = { ...stateRef.current, view: next }
+              animateView(next)
             }}
           >
-            <Icon name="maximize" size={14} />
+            <Icon name="maximize" size={17} />
+            <span className="ui-tool-tip pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-40 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0f1118]/95 px-2.5 py-1 text-[11px] text-white/85 shadow-xl backdrop-blur-md group-hover:block">适应画布（显示全部节点）</span>
           </button>
           <button
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-white/50 hover:bg-white/8"
-            onClick={() => {
-              const next = { x: 0, y: 0, k: 1 }
-              setView(next)
-              stateRef.current = { ...stateRef.current, view: next }
-              persist(nodes, edges, next)
-            }}
+            title="重置视图（回到原点 100%）"
+            className="group relative flex h-9 w-9 items-center justify-center rounded-xl text-white/55 transition-all hover:bg-white/[0.08] hover:text-white"
+            onClick={() => animateView({ x: 0, y: 0, k: 1 })}
           >
-            <Icon name="refresh" size={14} />
+            <Icon name="refresh" size={17} />
+            <span className="ui-tool-tip pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-40 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0f1118]/95 px-2.5 py-1 text-[11px] text-white/85 shadow-xl backdrop-blur-md group-hover:block">重置视图（回到原点 100%）</span>
           </button>
           <span className="mono text-[12px] text-white/50">{Math.round(view.k * 100)}%</span>
 
@@ -3445,12 +3488,15 @@ export default function Workspace({
               setMapOpen((v) => !v)
               setLogsOpen(false)
             }}
-            title="画布地图"
-            className={`ml-2 flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
-              mapOpen ? 'bg-[#13d5ff]/15 text-[#13d5ff]' : 'text-white/50 hover:bg-white/8'
+            title="画布地图（展开 / 收起）"
+            className={`group relative flex h-10 w-10 items-center justify-center rounded-xl transition-all duration-200 ${
+              mapOpen
+                ? 'bg-[#35e6c2]/15 text-[#35e6c2] shadow-[0_0_18px_rgba(53,230,194,.22)] ring-1 ring-inset ring-[#35e6c2]/30'
+                : 'text-white/55 hover:bg-white/[0.08] hover:text-white'
             }`}
           >
-            <Icon name="compass" size={14} />
+            <Icon name="map" size={20} />
+            <span className="ui-tool-tip pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-40 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0f1118]/95 px-2.5 py-1 text-[11px] text-white/85 shadow-xl backdrop-blur-md group-hover:block">画布地图 · 展开 / 收起</span>
           </button>
 
           {/* 日志：左下角按钮 + 上滑展开面板（270ms ease-out） */}
@@ -3460,20 +3506,23 @@ export default function Workspace({
               setLogsOpen((v) => !v)
               setMapOpen(false)
             }}
-            title="生成日志"
-            className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
-              logsOpen ? 'bg-[#13d5ff]/15 text-[#13d5ff]' : 'text-white/50 hover:bg-white/8'
+            title="生成日志（展开 / 收起）"
+            className={`group relative flex h-10 w-10 items-center justify-center rounded-xl transition-all duration-200 ${
+              logsOpen
+                ? 'bg-[#35e6c2]/15 text-[#35e6c2] shadow-[0_0_18px_rgba(53,230,194,.22)] ring-1 ring-inset ring-[#35e6c2]/30'
+                : 'text-white/55 hover:bg-white/[0.08] hover:text-white'
             }`}
           >
-            <Icon name="clock" size={14} />
+            <Icon name="logs" size={20} />
+            <span className="ui-tool-tip pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-40 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0f1118]/95 px-2.5 py-1 text-[11px] text-white/85 shadow-xl backdrop-blur-md group-hover:block">生成日志 · 展开 / 收起</span>
           </button>
         </div>
 
         {/* 画布地图面板：锚在左下角工具条上方 */}
-        {mapOpen && (
-          <div className="absolute bottom-14 left-2 z-30">
+        {mapShown && (
+          <div className={`absolute bottom-16 left-2 z-30 ${mapOpen ? 'ui-map-in' : 'ui-map-out'}`}>
             <CanvasMiniMap
-              open={mapOpen}
+              open={mapShown}
               nodes={nodes}
               view={view}
               selectedId={selected}
@@ -3496,11 +3545,11 @@ export default function Workspace({
         {/* 日志抽屉：锚在左下角工具条上方，展开动画 */}
         <div
           data-panel="logs"
-          className={`absolute bottom-14 left-2 z-30 w-[460px] overflow-hidden rounded-xl border border-white/10 bg-[#161616] shadow-2xl transition-all duration-[270ms] ease-out ${
-            logsOpen ? 'h-[320px] translate-y-0 opacity-100' : 'pointer-events-none h-0 translate-y-3 opacity-0'
+          className={`absolute bottom-16 left-2 z-30 w-[460px] overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-b from-[#121522] to-[#0c0f16] shadow-2xl transition-[height,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            logsOpen ? 'h-[340px] translate-y-0 opacity-100' : 'pointer-events-none h-0 translate-y-3 opacity-0'
           }`}
         >
-          {logsOpen && <CanvasLogsPanel onClose={() => setLogsOpen(false)} />}
+          {logsShown && <CanvasLogsPanel onClose={() => setLogsOpen(false)} />}
         </div>
 
         {/* Tela 队列抽屉 */}
@@ -3516,6 +3565,9 @@ export default function Workspace({
           telaOnline={!!tela?.online}
           projectId={projectId}
         />
+
+        {/* 节点设置卡的原生 select 统一自绘为带逐步展开/收缩动画的下拉 */}
+        <AnimatedSelects />
 
         {/* 节点全屏：按原始画幅放大观看生成结果 */}
         {lightbox && <MediaLightbox path={lightbox.path} name={lightbox.name} onClose={() => setLightbox(null)} />}
@@ -3585,12 +3637,12 @@ export default function Workspace({
           />
         )}
 
-        {rail !== 'none' && (
-          <div className="absolute bottom-0 left-0 top-12 z-[58] w-[300px] border-r border-white/8 bg-[#161616] shadow-[0_0_18px_rgba(0,0,0,0.5)]">
-            {rail !== 'assets' && (
+        {railMounted && (
+          <div className={`rail-drawer ui-rail ${rail === 'none' ? 'ui-rail-out' : 'ui-rail-in'}`}>
+            {railShown !== 'assets' && (
               <div className="flex items-center justify-between px-3 py-2.5">
                 <span className="text-[13px] font-medium text-white/85">
-                  {rail === 'nodes' ? '节点列表' : rail === 'library' ? '资产库' : '全部功能'}
+                  {railShown === 'nodes' ? '节点列表' : railShown === 'library' ? '资产库' : '全部功能'}
                 </span>
                 <button className="text-white/35 hover:text-white" onClick={() => setRail('none')}>
                   <Icon name="x" size={13} />
@@ -3598,8 +3650,8 @@ export default function Workspace({
               </div>
             )}
             {/* 素材广场自带头部和滚动区，不能再套一层 padding + 滚动，否则标签条被裁、滚动打架 */}
-            <div className={rail === 'assets' ? 'h-full' : 'scroll-area h-[calc(100%-44px)] p-2'}>
-              {rail === 'nodes' && (
+            <div className={railShown === 'assets' ? 'h-full' : 'scroll-area h-[calc(100%-44px)] p-2'}>
+              {railShown === 'nodes' && (
                 <div className="space-y-0.5">
                   {nodes.map((n) => (
                     <button
@@ -3618,7 +3670,7 @@ export default function Workspace({
                   {!nodes.length && <div className="px-2 py-6 text-center text-[12px] text-white/30">画布还没有节点</div>}
                 </div>
               )}
-              {rail === 'assets' && (
+              {railShown === 'assets' && (
                 <EffectsPanel
                   assets={assets}
                   kind={(selectedNode?.kind as 'image' | 'video' | null) ?? null}
@@ -3669,7 +3721,7 @@ export default function Workspace({
                   onClose={() => setRail('none')}
                 />
               )}
-              {rail === 'library' && (
+              {railShown === 'library' && (
                 <div className="space-y-1">
                   {assets.map((a) => (
                     <button
@@ -3686,7 +3738,7 @@ export default function Workspace({
                   {!assets.length && <div className="px-2 py-6 text-center text-[12px] text-white/30">资产库为空</div>}
                 </div>
               )}
-              {rail === 'all' && (
+              {railShown === 'all' && (
                 <div className="space-y-0.5">
                   {[
                     // 剪辑器未完善，入口整体隐藏（EDITOR_ENABLED 开关控制）

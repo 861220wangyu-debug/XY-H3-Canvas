@@ -6,6 +6,8 @@
 
 <p align="center">无限画布 AI 视频 / 图像创作工作台 · 本地 Tela 引擎驱动</p>
 
+<p align="center"><b>English Wiki:</b> <a href="wiki/Home.md">Home</a> · <a href="wiki/Getting-Started.md">Getting Started</a> · <a href="wiki/Usage-Guide.md">Usage Guide</a> · <a href="wiki/Canvas-Agent-and-Short-Drama-Factory.md">Agent & Short-Drama Factory</a></p>
+
 ---
 
 ## 这是什么
@@ -14,7 +16,7 @@
 
 ## 下载即用
 
-不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.3.1），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
+不需要装环境：到 [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) 下最新的 **H3-Canvas-…-windows-x64.zip**（当前 v1.3.2），解压到任意目录（建议数据盘，路径别带中文），双击 `H3-Canvas.exe` 就能用。
 
 每个版本都在 Release 页留了更新日志，想回退旧版直接下历史版本即可。
 
@@ -125,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File resources\tools\install-net-routing.ps1
 ## 运行时完整性与更新边界
 
 - Studio 与 tela 是上游项目，本仓库只调用它们的 HTTP API，**不修改它们的任何文件**；随包分发的运行时从官方 release 原样组装，不在运行时打补丁。
-- 打包脚本（`scripts/package.ps1`）校验官方 Studio 包的 SHA-256，并按 Studio 自带签名清单核对文件哈希，不一致直接中止打包；引擎与 Studio 版本由脚本参数固定（当前 Studio v0.5.4 / tela v0.5.24）。
+- 打包脚本（`scripts/package.ps1`）校验官方 Studio 包的 SHA-256，并按 Studio 自带签名清单核对文件哈希，不一致直接中止打包；引擎与 Studio 版本由脚本参数固定（当前 Studio v0.5.4 / tela v0.5.25）。
 - 画布启动时只做**只读巡检**：运行时文件与官方签名清单不一致时，直接列出缺失/被改的文件名并提示用官方完整包修复，画布自身不写盘“自愈”。
 - 画布升级只替换画布自身（`app.asar` / 画布源码）；重新安装运行时会整体替换 `tela\studio`、`tela\bin` 等代码目录，保留 `models`、`outputs`、`updates` 与用户配置。
 - 生成中的实时预览由画布映射 Studio 的 SSE 预览帧：引擎给出 kitty 真帧时优先解码 kitty，否则把 Studio 原生 ANSI HUD 真彩字符画（40 列 × 12 行 → 约 80×48 像素）逐帧转 PNG。

@@ -2,8 +2,8 @@ import React, { useState, useMemo, useRef } from 'react'
 import { KIND_META, type CanvasNodeData } from './CanvasNode'
 
 /** 缩略图绘制区尺寸（外框 148×111 含 6px 内边距，对齐 LibTV 小地图） */
-const MAP_W = 136
-const MAP_H = 99
+const MAP_W = 194
+const MAP_H = 142
 const TITLE_H = 24
 
 /** LibTV 小地图：节点统一灰块，只有选中的节点高亮 */
@@ -113,8 +113,8 @@ export function CanvasMiniMap({
     <div
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
-      className="rounded-[10px] border bg-[#1f1f1f] p-1.5 transition-colors"
-      style={{ borderColor: hover ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.12)' }}
+      className="rounded-2xl border bg-gradient-to-b from-[#171b28] to-[#0d1017] p-2 shadow-[0_16px_46px_rgba(0,0,0,.55)] backdrop-blur-md transition-colors"
+      style={{ borderColor: hover ? 'rgba(53,230,194,0.42)' : 'rgba(255,255,255,0.12)' }}
     >
       <div
         onPointerDown={(e) => {
@@ -133,7 +133,7 @@ export function CanvasMiniMap({
           dragging.current = false
         }}
         onClick={jump}
-        className="relative cursor-pointer overflow-hidden rounded-[3px] bg-[#111111]"
+        className="relative cursor-pointer overflow-hidden rounded-lg bg-[#0a0c11] ring-1 ring-inset ring-white/[0.04]"
         style={{ width: MAP_W, height: MAP_H }}
       >
         {nodes.map((n) => {
@@ -171,7 +171,7 @@ export function CanvasMiniMap({
           }}
         />
         {!nodes.length && (
-          <div className="absolute inset-0 flex items-center justify-center text-[10px] text-white/20">
+          <div className="absolute inset-0 flex items-center justify-center text-[11px] text-white/25">
             空画布
           </div>
         )}

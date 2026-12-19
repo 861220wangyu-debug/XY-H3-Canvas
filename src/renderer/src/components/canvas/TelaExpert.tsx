@@ -2,6 +2,7 @@ import React from 'react'
 import { Icon } from '../Icon'
 import { useApp } from '../../lib/store'
 import { useTelaScan } from '../../lib/telaModels'
+import { LoraPicker } from './LoraPicker'
 import type { NodeGen } from '@shared/types'
 
 const SEL =
@@ -19,16 +20,6 @@ const ATTN = ['auto', 'int8', 'fp8', 'fp4']
 const LORA_MODE = ['auto', 'fold', 'branch', 'ref']
 const DIFF = ['auto', 'on', 'off']
 const SEED_MODE = ['random', 'increment', 'same']
-
-/** 配方别名 → 面板可读文案：面板上写的就是后端会挂的那一族，不再显示成「未选」 */
-const LORA_LABELS: Record<string, string> = {
-  auto: '自动（引擎按采样器匹配）',
-  none: '不使用 LoRA',
-  auto_pika: '自动 · Pika Flex 6步',
-  auto_lightx2v: '自动 · LightX2V 8步',
-  auto_anyflow2: '自动 · AnyFlow2 4步',
-  auto_pih3: '自动 · pi-H3 4步 DWD'
-}
 
 /**
  * 专家模式参数（写到 node.tela.recipeParams，原样透传给 Tela）。
@@ -113,39 +104,6 @@ export function TelaExpert({
               ))}
             </select>
           </label>
-          <label className={label + ' col-span-3'}>
-            LoRA
-            <select
-              className={SEL}
-              value={gen.lora ?? ''}
-              title={LORA_LABELS[gen.lora ?? ''] ?? gen.lora ?? '不使用 LoRA'}
-              onChange={(e) => onChange({ lora: e.target.value })}
-            >
-              <option value="">不使用 LoRA（不挂载）</option>
-              <option value="auto">自动（引擎按采样器匹配）</option>
-              {/* 配方下发的是别名（auto_pika / auto_lightx2v …），不在文件列表里，
-                  以前这里显示成「不套 LoRA」，让人以为是没挂 LoRA，实际后端挂的是 6 步 Pika。
-                  现在按别名给出可读文案，面板所见 = 后端实际用的家族。 */}
-              {gen.lora && !(scan?.available_loras ?? []).includes(gen.lora) ? (
-                <option value={gen.lora}>{LORA_LABELS[gen.lora] ?? `${gen.lora}（配方）`}</option>
-              ) : null}
-              {(scan?.available_loras ?? []).map((v, i) => (
-                <option key={i} value={v}>
-                  {String(v)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className={label}>
-            LoRA 强度
-            <input
-              className={NUM}
-              type="number"
-              step={0.05}
-              value={gen.loraStrength ?? 1}
-              onChange={(e) => onChange({ loraStrength: Number(e.target.value) })}
-            />
-          </label>
           <label className={label + ' col-span-4'}>
             文本编码器
             <select
@@ -193,25 +151,16 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
-              <label className={label + ' col-span-2'}>
+              <div className={label + ' col-span-2 min-w-0'}>
                 第二个 LoRA
-                <select
-                  className={SEL}
+                <LoraPicker
                   value={str('lora2')}
-                  title={str('lora2') || '无'}
-                  onChange={(e) => set('lora2', e.target.value)}
-                >
-                  <option value="">无</option>
-                  {str('lora2') && !(scan?.available_loras ?? []).includes(str('lora2')) ? (
-                    <option value={str('lora2')}>{str('lora2')}</option>
-                  ) : null}
-                  {(scan?.available_loras ?? []).map((v, i) => (
-                    <option key={i} value={v}>
-                      {String(v)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  loras={scan?.available_loras ?? []}
+                  details={scan?.available_loras_detail}
+                  noneLabel="不使用副 LoRA"
+                  onChange={(v) => set('lora2', v)}
+                />
+              </div>
               <label className={label}>
                 LoRA2 强度
                 <input
@@ -373,25 +322,16 @@ export function TelaExpert({
             </>
           ) : (
             <>
-              <label className={label + ' col-span-3'}>
+              <div className={label + ' col-span-3 min-w-0'}>
                 副 LoRA
-                <select
-                  className={SEL}
+                <LoraPicker
                   value={str('lora2')}
-                  title={str('lora2') || '不使用副 LoRA'}
-                  onChange={(e) => set('lora2', e.target.value)}
-                >
-                  <option value="">不使用副 LoRA</option>
-                  {str('lora2') && !(scan?.available_loras ?? []).includes(str('lora2')) ? (
-                    <option value={str('lora2')}>{str('lora2')}（配方）</option>
-                  ) : null}
-                  {(scan?.available_loras ?? []).map((v, i) => (
-                    <option key={i} value={v}>
-                      {String(v)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  loras={scan?.available_loras ?? []}
+                  details={scan?.available_loras_detail}
+                  noneLabel="不使用副 LoRA"
+                  onChange={(v) => set('lora2', v)}
+                />
+              </div>
               <label className={label}>
                 副 LoRA 强度
                 <input

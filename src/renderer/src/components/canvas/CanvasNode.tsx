@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Icon } from '../Icon'
 import { assetUrl } from '../../lib/store'
-import { VIDEO_EXT } from '../../lib/media'
+import { VIDEO_EXT, fitNodeSize } from '../../lib/media'
 import { Thumb } from '../Thumb'
 import type { ImageNodeData, VideoNodeData } from '../ParamPanels'
 import type { NodeGen } from '@shared/types'
@@ -151,14 +151,29 @@ function NodeCardBase({
     void videoRef.current?.play().catch(() => undefined)
   }, [videoOn])
   // 节点宽统一（340），高度按素材自身宽高比算：同比例的素材不管原分辨率多大，落在画布上一样大。
-  const h = node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
   const isBusy = node.status === 'running'
-  // 进度环：0..1 归一，跑满一圈即 100%；圆角半径跟节点框（rounded-[10px]）对齐，矮节点自动收小
+  let frameW = node.w
+  let h = node.assetWidth && node.assetHeight ? node.w * (node.assetHeight / node.assetWidth) : node.h || node.w * meta.ratio
+  // 框体跟随所选画幅：生成中/排队中，或还没有真实产物尺寸（assetWidth/Height 缺失）时，
+  // 按画布统一「最长边 340」规则定框（9:16 → 191×340、16:9 → 340×191），
+  // 与加载归一化后的已生成节点同尺寸；不再出现 340×604 长条导致节点忽大忽小。
+  const mediaLike = node.kind === 'image' || node.kind === 'video' || node.kind === 'swap' || node.kind === 'upscale'
+  const aspectPair = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(node.tela?.aspect ?? ''))
+  if (mediaLike && aspectPair) {
+    const aw = Number(aspectPair[1])
+    const ah = Number(aspectPair[2])
+    if (aw > 0 && ah > 0 && (isBusy || !(node.assetWidth && node.assetHeight))) {
+      const fit = fitNodeSize(aw, ah)
+      frameW = fit.w
+      h = fit.h
+    }
+  }
+  // 进度环：0..1 归一，跑满一圈即 100%；圆角半径跟节点框对齐，矮节点自动收小
   const pct = Math.max(0, Math.min(1, node.progress ?? 0))
-  const ringR = Math.max(2, Math.min(9, Math.min(node.w, h) / 2 - 2))
+  const ringR = Math.max(2, Math.min(9, Math.min(frameW, h) / 2 - 2))
 
   return (
-    <div style={{ left: node.x, top: node.y, width: node.w, zIndex: selected ? 40 : 10 + node.seq }} className="absolute">
+    <div style={{ left: node.x, top: node.y, width: frameW, zIndex: selected ? 40 : 10 + node.seq }} className="absolute">
       <div className="group/title mb-1.5 flex h-[24px] cursor-move items-center gap-1.5 px-1" onPointerDown={onPointerDown}>
         <Icon name={meta.icon} size={12} className="text-white/45" />
         <span className={`truncate text-[12px] ${node.alias ? 'text-white/55' : 'text-white/40'}`} title={node.alias}>
@@ -179,7 +194,6 @@ function NodeCardBase({
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation()
-              onSelect()
               setErrOpen((v) => !v)
             }}
             title={node.error || '任务失败，后端没有返回原因'}
@@ -204,9 +218,13 @@ function NodeCardBase({
         <div
           onPointerDown={onPointerDown}
           onClick={onSelect}
-          className={`h-full w-full cursor-move overflow-hidden rounded-[10px] border bg-[#1c1c1c] transition-colors ${
-            selected ? 'border-white/80' : multi ? 'border-[#13d5ff]/70' : 'border-white/12 hover:border-white/25'
-          }`}
+          className={`h-full w-full cursor-move overflow-hidden rounded-2xl border bg-[#0f1118] transition-[border-color,box-shadow] duration-200 ${
+            selected
+              ? 'border-white/90 shadow-[0_0_0_1px_rgba(255,255,255,.55),0_0_28px_rgba(139,108,255,.38)]'
+              : multi
+                ? 'border-[#35e6c2]/70 shadow-[0_0_20px_rgba(53,230,194,.22)]'
+                : 'border-white/10 shadow-[0_10px_26px_rgba(0,0,0,.30)] hover:border-white/25'
+          } ${isBusy ? 'node-running' : ''} ${node.status === 'error' ? 'node-error' : ''} ${node.status === 'done' && !selected ? 'node-done' : ''}`}
         >
           {/* 对比节点：A 铺底，B 按分割线裁切叠在上面；没手动选就用上游连进来的产物 */}
           {node.kind === 'compare' ? (
@@ -217,7 +235,7 @@ function NodeCardBase({
                 src={preview}
                 // object-cover：按比例裁切铺满。object-fill 会把帧拉伸到节点框，
                 // 帧比例和节点比例差一点就变成"一会拉长一会压扁"
-                className="pointer-events-none h-full w-full object-cover"
+                className="ui-preview-in pointer-events-none h-full w-full object-cover"
                 style={{ imageRendering: 'auto' }}
                 draggable={false}
               />
@@ -286,7 +304,6 @@ function NodeCardBase({
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation()
-                  onSelect()
                   onEditText?.()
                 }}
                 title="打开大编辑器"
@@ -325,16 +342,16 @@ function NodeCardBase({
         {isBusy && h > 24 && (
           <svg
             className="pointer-events-none absolute inset-0 z-20 overflow-visible"
-            width={node.w}
+            width={frameW}
             height={h}
-            viewBox={`0 0 ${node.w} ${h}`}
+            viewBox={`0 0 ${frameW} ${h}`}
             aria-hidden="true"
           >
             {/* 外圈光晕：同路径放大描边宽度、压低透明度 */}
             <rect
               x={0.5}
               y={0.5}
-              width={node.w - 1}
+              width={frameW - 1}
               height={h - 1}
               rx={ringR}
               ry={ringR}
@@ -352,7 +369,7 @@ function NodeCardBase({
             <rect
               x={0.5}
               y={0.5}
-              width={node.w - 1}
+              width={frameW - 1}
               height={h - 1}
               rx={ringR}
               ry={ringR}
@@ -369,7 +386,7 @@ function NodeCardBase({
             <rect
               x={0.5}
               y={0.5}
-              width={node.w - 1}
+              width={frameW - 1}
               height={h - 1}
               rx={ringR}
               ry={ringR}
@@ -392,7 +409,6 @@ function NodeCardBase({
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation()
-                onSelect()
                 onExtend()
               }}
               title="用这一段的尾帧接着拍下一段"
@@ -409,7 +425,6 @@ function NodeCardBase({
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation()
-                onSelect()
                 onFullscreen()
               }}
               title="全屏查看"
@@ -467,9 +482,13 @@ function Handle({
         onStart(e)
       }}
       title={side === 'left' ? '输入' : '输出'}
-      className={`absolute top-1/2 flex h-[22px] w-[22px] -translate-y-1/2 items-center justify-center rounded-full border transition-opacity ${
-        side === 'left' ? '-left-[11px]' : '-right-[11px]'
-      } ${active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'} border-white/15 bg-[#2a2a2a] text-white/70 hover:border-white/40 hover:text-white`}    >
+      className={`absolute top-1/2 flex h-[26px] w-[26px] -translate-y-1/2 items-center justify-center rounded-full border shadow-[0_2px_10px_rgba(0,0,0,.45)] transition-[opacity,scale,background-color,border-color,color] duration-150 ${
+        side === 'left' ? '-left-[13px]' : '-right-[13px]'
+      } ${
+        active
+          ? 'scale-100 border-[#35e6c2]/70 bg-[#152829] text-[#8ef7dd] opacity-100'
+          : 'scale-90 border-white/20 bg-[#222532] text-white/75 opacity-0 group-hover:scale-100 group-hover:opacity-100 hover:border-[#35e6c2]/70 hover:text-[#8ef7dd]'
+      }`}    >
       <Icon name="plus" size={12} />
     </button>
   )

@@ -4,6 +4,7 @@ import { Thumb } from '../Thumb'
 import { useApp } from '../../lib/store'
 import type { TelaQueueSnapshot } from '@shared/tela'
 import { KIND_META, type CanvasNodeData } from './CanvasNode'
+import { useAnimatedPresence } from '../../lib/useAnimatedPresence'
 
 /**
  * Tela 队列抽屉：看正在跑的任务、排队中的任务，支持暂停 / 上移下移 / 清空。
@@ -29,6 +30,8 @@ export function QueueDrawer({
   /** 分镜拼接：勾选已完成的视频片段 */
   const [sel, setSel] = useState<string[]>([])
   const [concatOpen, setConcatOpen] = useState(false)
+  /** 队列抽屉：open=false 后保留 250ms 播放收回动画再卸载 */
+  const rendered = useAnimatedPresence(open, 250)
   /**
    * 拼接候选 = 画布上所有带视频产物的节点，按节点序号（创建顺序）排。
    * 以前是从任务历史里取 `.slice(0, 14)`，记录一长就翻不到早期片段，
@@ -100,13 +103,13 @@ export function QueueDrawer({
     }
   }
 
-  if (!open) return null
+  if (!rendered) return null
 
   const active = snap?.active ?? null
   const pending = snap?.pending ?? []
 
   return (
-    <div className="absolute bottom-0 right-0 top-12 z-[70] flex w-[330px] flex-col border-l border-white/10 bg-[#171717]">
+    <div className={`queue-drawer absolute bottom-0 right-0 top-12 z-[70] flex w-[330px] flex-col border-l border-white/10 ${open ? 'ui-queue-in' : 'ui-queue-out'}`}>
       <div className="flex h-11 shrink-0 items-center gap-2 px-3">
         <Icon name="list" size={13} className="text-white/45" />
         <span className="text-[13px] text-white/85">Tela 队列</span>
@@ -188,12 +191,18 @@ export function QueueDrawer({
           className="flex w-full items-center gap-1.5 px-3 py-1.5 text-[11px] text-white/45 hover:text-white/75"
           onClick={() => setConcatOpen((v) => !v)}
         >
-          <Icon name="chevron" size={10} className={concatOpen ? '' : '-rotate-90'} />
+          <Icon name="chevron" size={10} className={`transition-transform duration-300 ${concatOpen ? '' : '-rotate-90'}`} />
           分镜拼接
           <span className="text-[10px] text-white/25">勾选已完成的片段合并成一条</span>
         </button>
-        {concatOpen && (
-          <div className="max-h-56 space-y-0.5 overflow-y-auto px-2 pb-1">
+        {/* 分镜拼接：向上展开 / 向下收缩（高度 + 上移淡入） */}
+        <div
+          className="ui-fold-grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          style={{ gridTemplateRows: concatOpen ? '1fr' : '0fr', opacity: concatOpen ? 1 : 0, pointerEvents: concatOpen ? 'auto' : 'none' }}
+          aria-hidden={!concatOpen}
+        >
+          <div className="min-h-0 overflow-hidden">
+            <div className={`max-h-56 space-y-0.5 overflow-y-auto px-2 pb-1 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${concatOpen ? 'translate-y-0' : 'translate-y-2'}`}>
             {clips.length === 0 && <div className="px-1 py-1 text-[10.5px] text-white/30">还没有已完成的视频片段</div>}
             {clips.map((c) => {
               const p = c.path
@@ -260,8 +269,9 @@ export function QueueDrawer({
             <div className="px-0.5 text-[9.5px] leading-relaxed text-white/25">
               按序号顺序拼接（取消再勾选可调整先后）；缩略图取自片段首帧。无损流拷贝优先，参数不一致时自动重编码。
             </div>
+            </div>
           </div>
-        )}
+        </div>
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5 border-t border-white/8 p-2">

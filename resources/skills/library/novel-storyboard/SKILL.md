@@ -194,3 +194,9 @@ node {baseDir}/scripts/selftest.mjs
 ## H3-Canvas 内置约定（语言，优先级最高）
 
 在本画布内使用本技能时：分镜标题、场次/镜头说明、人物动作、声音与音乐描述、以及每段 H3 视频 prompt 的正文一律用【中文】书写；只有 JSON 键名/枚举/id 与 H3 必需的技术标记保留英文（段首结构键 subject_definitions: / summary: / retention_analysis: / detailed_description: / overall_soundscape: / non_diegetic_music: 或三段式结构键、<Subject N> / <Picture N>、(S1) says: <d>[Chinese] …</d>、[Shot k] 时间码）。本约定覆盖技能正文里默认英文 prompt 的写法。
+
+---
+
+## H3-Canvas 短剧工厂 · 分镜提示词强绑定格式（优先级最高）
+
+在 H3-Canvas 的「短剧工厂 · 分镜提示词」阶段，每个 shot 的 prompt 必须严格按 `h3-canvas-pipeline/references/shot-prompt-format.md` 的六段强绑定格式输出：`subject_definitions:` / `summary:` / `retention_analysis:` / `detailed_description:` / `overall_soundscape:` / `non_diegetic_music:`，段首各自独占一行、段间空一行；资产非空走 Ref2VA 参考六段式（`<Subject k> 是 <Picture k> 中的角色/场景/道具…`、`[reference generation]`、`fully_preserved - …锁定为 <Picture k>`）；无参考走 T2VA 文字约束版（无 `<Picture`、`文字约束：`、`[text generation]`、`按文字约束保持`）。本技能默认的 H3 提示词格式与中文/英文写法如与本约定冲突，一律以该文件为准。

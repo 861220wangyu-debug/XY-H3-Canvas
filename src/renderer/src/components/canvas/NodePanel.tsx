@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../Icon'
 import { Button } from '../ui'
@@ -18,6 +18,7 @@ import { CAMERA_ANGLE_ITEMS, CAMERA_ITEMS, EFFECT_GROUPS, LIGHTING_ITEMS, SHOT_S
 import { ASPECT_RATIOS, aspectToSize } from './sizing'
 import { AssetPicker } from './EffectsPanel'
 import { PromptEditor, type MentionCandidate, type MentionChip } from './PromptEditor'
+import { useAnimatedPresence } from '../../lib/useAnimatedPresence'
 import { MaskEditor } from './MaskEditor'
 import { Thumb } from '../Thumb'
 import { GenerateButton, MenuItem, MiniSelect, PillSelect, Popover, ToolButton } from './PanelControls'
@@ -155,7 +156,7 @@ function NodePanelInner({
        * 画布容器是 overflow-hidden：不加 max-h 的话 03/04/05 区和「开始换人」按钮直接被裁掉，
        * 看起来像「选项根本没做」。这里让面板自己滚，画布不跟着滚。
        */
-      className="absolute z-[55] max-h-[calc(100vh-210px)] w-[660px] overflow-y-auto rounded-[14px] border border-white/8 bg-[#1a1a1a] p-3 shadow-2xl"
+      className="absolute z-[55] max-h-[calc(100vh-210px)] w-[660px] overflow-y-auto rounded-[22px] border border-white/10 bg-[#0f1118] p-3.5 shadow-[0_24px_70px_rgba(0,0,0,.55)] backdrop-blur-xl"
     >
       {node.kind === 'director' ? (
         <div className="px-2 py-6 text-center text-[12px] text-white/35">该节点类型已移除</div>
@@ -231,27 +232,44 @@ export function TextOverlay({
   candidates?: MentionCandidate[]
   chips?: MentionChip[]
 }): JSX.Element {
+  const [closing, setClosing] = useState(false)
+  const closeTimer = useRef<number | undefined>(undefined)
+  useEffect(
+    () => () => {
+      if (closeTimer.current !== undefined) window.clearTimeout(closeTimer.current)
+    },
+    []
+  )
+  const beginClose = (): void => {
+    if (closing) return
+    setClosing(true)
+    closeTimer.current = window.setTimeout(() => {
+      closeTimer.current = undefined
+      onClose()
+    }, 190)
+  }
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape') beginClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  })
   const withMentions = !!candidates
   return createPortal(
-    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-10" onMouseDown={onClose}>
+    <div className={`ui-dialog-root fixed inset-0 z-[120] flex items-center justify-center p-10 ${closing ? 'ui-dialog-out' : 'ui-dialog-in'}`}>
+      <div className="ui-dialog-backdrop absolute inset-0 bg-black/60" onMouseDown={beginClose} />
       <div
-        className="fade-up flex h-[72vh] w-[760px] max-w-[92vw] flex-col rounded-2xl border border-white/10 bg-[#16161b] shadow-2xl"
+        className="ui-dialog-card relative flex h-[72vh] w-[760px] max-w-[92vw] flex-col rounded-2xl border border-white/10 bg-[#11131c] shadow-2xl"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-white/8 px-4 py-2.5">
           <span className="flex items-center gap-2 text-[13px] font-medium text-white/85">
-            <Icon name="chat" size={13} className="text-[#13d5ff]" />
+            <Icon name="chat" size={13} className="text-[#35e6c2]" />
             {title}
             {withMentions && <span className="text-[11px] font-normal text-white/30">输入 @ 引用素材</span>}
           </span>
-          <button className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white" onClick={onClose}>
+          <button className="flex h-7 w-7 items-center justify-center rounded-md text-white/40 hover:bg-white/8 hover:text-white" onClick={beginClose}>
             <Icon name="x" size={13} />
           </button>
         </div>
@@ -277,7 +295,7 @@ export function TextOverlay({
         )}
         <div className="flex items-center justify-between border-t border-white/8 px-4 py-2 text-[11px] text-white/35">
           <span>{value.length} 字 · Esc 或点击遮罩关闭</span>
-          <button className="rounded-lg bg-white px-3 py-1 text-[12px] font-medium text-black hover:bg-white/90" onClick={onClose}>
+          <button className="rounded-lg bg-white px-3 py-1 text-[12px] font-medium text-black hover:bg-white/90" onClick={beginClose}>
             完成
           </button>
         </div>
@@ -642,6 +660,8 @@ function GeneratePanel({
   /** 历史提示词（视频 / 图片两套独立，各上限 9999）：点一次生成就落一条，可单删 / 批量删 / 一键填回 */
   const histKind: 'video' | 'image' = isVideo ? 'video' : 'image'
   const [histOpen, setHistOpen] = useState(false)
+  /** 保持历史弹层挂载到收缩动画结束 */
+  const histShown = useAnimatedPresence(histOpen, 200)
   const [hist, setHist] = useState<PromptHistoryEntry[]>([])
   const [histSel, setHistSel] = useState<Set<string>>(new Set())
   useEffect(() => {
@@ -794,11 +814,17 @@ function GeneratePanel({
           ) : (
             <span className="truncate text-white/20">未选</span>
           )}
-          <Icon name="chevron" size={10} className={`ml-auto shrink-0 text-white/25 ${visionOpen ? '-rotate-90' : 'rotate-90'}`} />
+          <Icon name="chevron" size={10} className={`ml-auto shrink-0 text-white/25 transition-transform duration-300 ${visionOpen ? '-rotate-90' : 'rotate-90'}`} />
         </button>
       </div>
-      {visionOpen && (
-        <div className="grid grid-cols-3 gap-1.5">
+      {/* 画面辅助：grid-rows 0fr↔1fr 真实高度展开/收缩（内容常驻 DOM，关闭时不闪空） */}
+      <div
+        className="ui-fold-grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={{ gridTemplateRows: visionOpen ? '1fr' : '0fr', opacity: visionOpen ? 1 : 0, pointerEvents: visionOpen ? 'auto' : 'none' }}
+        aria-hidden={!visionOpen}
+      >
+        <div className="min-h-0 overflow-hidden">
+          <div className="grid grid-cols-3 gap-1.5 pb-1 pt-0.5">
           <PillSelect icon="image" label="风格" options={GROUP_STYLE} value={node.vision?.style} onPick={(v) => setVision('style', v)} />
           <PillSelect icon="sparkle" label="配色" options={GROUP_COLOR} value={node.vision?.color} onPick={(v) => setVision('color', v)} />
           <PillSelect icon="grid" label="构图" options={GROUP_COMP} value={node.vision?.composition} onPick={(v) => setVision('composition', v)} />
@@ -815,8 +841,9 @@ function GeneratePanel({
               onPick={(v) => onPatch({ video: { ...node.video!, motion: v } })}
             />
           )}
+          </div>
         </div>
-      )}
+      </div>
 
       <PromptEditor
         value={prompt}
@@ -1001,11 +1028,11 @@ function GeneratePanel({
           document.body
         )}
 
-      {histOpen &&
+      {histShown &&
         createPortal(
-          <div className="fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-8" onClick={() => setHistOpen(false)}>
+          <div className={`ui-dialog-root fixed inset-0 z-[95] flex items-center justify-center bg-black/65 p-8 ${histOpen ? 'ui-dialog-in' : 'ui-dialog-out'}`} onClick={() => setHistOpen(false)}>
             <div
-              className="flex h-[68vh] w-[620px] flex-col rounded-xl border border-white/10 bg-[#1b1b1b] p-3 shadow-2xl"
+              className="ui-dialog-card flex h-[68vh] w-[620px] flex-col rounded-2xl border border-white/10 bg-[#11131c] p-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
@@ -1041,7 +1068,7 @@ function GeneratePanel({
                   >
                     清空
                   </button>
-                  <button className="ml-1 text-white/40 hover:text-white" onClick={() => setHistOpen(false)} title="关闭">
+                  <button className="ml-1 flex h-7 w-7 items-center justify-center rounded-md text-white/45 hover:bg-white/10 hover:text-white" onClick={() => setHistOpen(false)} title="关闭">
                     <Icon name="x" size={13} />
                   </button>
                 </div>

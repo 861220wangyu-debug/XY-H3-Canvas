@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from '../../lib/store'
 import {
   IMAGE_MPS,
@@ -16,6 +16,7 @@ import type { NodeGen } from '@shared/types'
 import type { TelaRecipe } from '@shared/tela'
 import { TelaExpert } from './TelaExpert'
 import { LayersParams } from './LayersParams'
+import { LoraPicker } from './LoraPicker'
 import { clearRecipePatch } from '../../lib/recipe'
 import { fitNodeSize } from '../../lib/media'
 
@@ -97,18 +98,54 @@ function Fold({
   defaultOpen?: boolean
 }): JSX.Element {
   const [open, setOpen] = useState(!!defaultOpen)
+  const [mounted, setMounted] = useState(!!defaultOpen)
+  const timerRef = useRef<number | undefined>(undefined)
+  useEffect(
+    () => () => {
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
+    },
+    []
+  )
+  const toggle = (): void => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = undefined
+    }
+    if (open) {
+      // 先过渡到 0fr（高度+透明度回缩），结束后再卸载内容
+      setOpen(false)
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined
+        setMounted(false)
+      }, 290)
+    } else {
+      // 先挂载 0fr 状态，下一帧再切到 1fr，保证展开过渡可见
+      setMounted(true)
+      requestAnimationFrame(() => requestAnimationFrame(() => setOpen(true)))
+    }
+  }
   return (
-    <section className="rounded-md bg-white/[0.035]">
+    <section className="rounded-2xl border border-white/[0.06] bg-white/[0.03] transition-[border-color,background-color] duration-200 hover:border-white/[0.1]">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left hover:bg-white/[0.04]"
+        aria-expanded={open}
+        onClick={toggle}
+        className="flex w-full items-center gap-2 rounded-2xl px-2.5 py-2 text-left transition-colors hover:bg-white/[0.045]"
       >
-        <span className="w-2 shrink-0 text-[9px] leading-none text-white/40">{open ? '▾' : '▸'}</span>
-        <span className="shrink-0 text-[10.5px] font-medium text-white/60">{title}</span>
+        <span className={`w-2.5 shrink-0 text-[10px] leading-none text-white/45 transition-transform duration-300 ${open ? 'rotate-0' : '-rotate-90'}`}>▾</span>
+        <span className="shrink-0 text-[11px] font-medium text-white/70">{title}</span>
         {hint && <span className="min-w-0 flex-1 truncate text-[9px] text-white/25">{hint}</span>}
       </button>
-      {open && <div className="space-y-1.5 px-1.5 pb-1.5">{children}</div>}
+      <div
+        className="ui-fold-grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+        style={{ gridTemplateRows: open ? '1fr' : '0fr', opacity: open ? 1 : 0 }}
+      >
+        <div className="min-h-0 overflow-hidden">
+          {mounted ? (
+            <div className="space-y-1.5 border-t border-white/[0.05] px-2.5 pb-2 pt-1.5">{children}</div>
+          ) : null}
+        </div>
+      </div>
     </section>
   )
 }
@@ -377,39 +414,37 @@ export function TelaParams({
       ? `步数 ${gen.steps ?? 0} · 采样 ${gen.sampler ?? 'auto'} · CFG ${gen.cfg ?? config?.gen.cfg ?? 1}`
       : ''
 
-  const loraSelect = (
-    <label className={LBL}>
-      主 LoRA
-      <select
-        className={SEL}
-        value={gen.lora ?? ''}
-        title={gen.lora || '不使用 LoRA（不挂载）'}
-        onChange={(e) => set({ lora: e.target.value })}
-      >
-        <option value="">不使用 LoRA（不挂载）</option>
-        {gen.lora && !loraList.includes(gen.lora) ? <option value={gen.lora}>{gen.lora}（配方）</option> : null}
-        {loraList.map((v) => (
-          <option key={v} value={v}>
-            {v}
-          </option>
-        ))}
-      </select>
-    </label>
-  )
-
-  const loraStrengthInput = (
-    <label className={LBL}>
-      强度
-      <input
-        className={SEL + ' tabular-nums'}
-        type="number"
-        step={0.05}
-        min={0}
-        max={2}
-        value={gen.loraStrength ?? 1}
-        onChange={(e) => set({ loraStrength: Number(e.target.value) })}
-      />
-    </label>
+  /**
+   * 主 LoRA + 强度：常驻设置卡（不再折叠在专家「更多参数」里）。
+   * 单行紧凑排版：左侧可搜索下拉按钮 + 右侧窄强度输入；下拉悬停 LoRA 名称时右侧显示同目录同名缩略图。
+   */
+  const loraRow = (
+    <div className="mt-1.5 flex items-end gap-1.5">
+      <div className="min-w-0 flex-1 space-y-0.5 text-[9.5px] text-white/40">
+        <div>
+          LoRA <span className="text-white/20">· 悬停名称看缩略图</span>
+        </div>
+        <LoraPicker
+          value={gen.lora ?? ''}
+          loras={loraList}
+          details={scan?.available_loras_detail}
+          onChange={(v) => set({ lora: v })}
+        />
+      </div>
+      <label className="w-[60px] shrink-0 space-y-0.5 text-[9.5px] text-white/40">
+        强度
+        <input
+          className={SEL + ' tabular-nums'}
+          title="LoRA 强度（0–2，默认 1）"
+          type="number"
+          step={0.05}
+          min={0}
+          max={2}
+          value={gen.loraStrength ?? 1}
+          onChange={(e) => set({ loraStrength: Number(e.target.value) })}
+        />
+      </label>
+    </div>
   )
 
   const postUpscaleBlock = (
@@ -786,6 +821,9 @@ export function TelaParams({
             </div>
           )}
         </div>
+
+        {/* LoRA 常驻：主 LoRA 选择 + 强度（从专家折叠区挪出，紧凑单行） */}
+        {loraRow}
       </section>
 
       {/* 配音 / 续写：这两条路线不吃参考图，只吃一片「底片」，所以单独给一块常驻输入 */}
@@ -1106,11 +1144,9 @@ export function TelaParams({
             </div>
           </Block>
 
-          {/* 新手 ③ LoRA · 放大（配方下拉已上移到常驻区） */}
-          <Block title="LoRA · 放大" hint={isVideo ? '放大器与生成串一趟跑完' : '图片走底座内嵌 6 步'}>
+          {/* 新手 ③ 放大（LoRA 已上移到常驻区，不再折叠；配方下拉也在常驻区） */}
+          <Block title="放大" hint={isVideo ? '放大器与生成串一趟跑完' : '图片走底座内嵌 6 步'}>
             <div className="grid grid-cols-2 gap-1.5">
-              {loraSelect}
-              {loraStrengthInput}
               {isVideo && latentBlock}
               {postUpscaleBlock}
             </div>

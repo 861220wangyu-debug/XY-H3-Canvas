@@ -344,11 +344,25 @@ export class TelaClient {
             .map((x) => (typeof x['filename'] === 'string' ? (x['filename'] as string) : ''))
             .filter(Boolean)
         : []
+    // LoRA 详情保留 abs_path：主进程不再直接读缩略图，但 renderer 需要它拼同目录同名缩略图（twyasset://local/...）
+    const loraDetails = (Array.isArray((raw as unknown as { available_loras?: unknown[] }).available_loras)
+      ? ((raw as unknown as { available_loras?: unknown[] }).available_loras ?? [])
+      : []
+    )
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object')
+      .map((x) => ({
+        filename: typeof x['filename'] === 'string' ? (x['filename'] as string) : '',
+        ...(typeof x['abs_path'] === 'string' && x['abs_path'] ? { abs_path: x['abs_path'] as string } : {}),
+        ...(typeof x['role'] === 'string' ? { role: x['role'] as string } : {}),
+        ...(typeof x['from_fallback'] === 'boolean' ? { from_fallback: x['from_fallback'] as boolean } : {})
+      }))
+      .filter((x) => !!x.filename)
     const scan: TelaScan = {
       ...raw,
       catalog,
       available_dit: names(raw.available_dit),
       available_loras: names(raw.available_loras),
+      available_loras_detail: loraDetails,
       available_dwd_adapters: names(raw.available_dwd_adapters),
       available_text_encoders: names(raw.available_text_encoders),
       available_image_vaes: names(raw.available_image_vaes),

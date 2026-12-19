@@ -578,3 +578,300 @@ button,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ============================================================
+   UI 2.0 — 灵动微弹性设计系统（画布 / 面板 / 节点 / 连线）
+   统一圆角、描边、阴影层级；按压/选中/状态反馈使用独立 scale 属性，
+   不会覆盖原本的 translate/rotate 定位；系统减少动效时由上方 @media 全局降为 0.01ms。
+   ============================================================ */
+:root {
+  --ui-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ui-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ui-accent: #35e6c2;
+  --ui-violet: #8b6cff;
+  --ui-surface: #10121a;
+  --ui-border: rgba(255, 255, 255, 0.09);
+}
+
+/* 统一交互按压：使用独立 scale 属性，与 -translate / rotate 等 transform 复合 */
+button {
+  transition:
+    scale 0.16s var(--ui-ease-spring),
+    background-color 0.16s var(--ui-ease-out),
+    border-color 0.16s var(--ui-ease-out),
+    color 0.16s var(--ui-ease-out),
+    box-shadow 0.18s var(--ui-ease-out),
+    opacity 0.16s var(--ui-ease-out);
+}
+button:not(:disabled):active {
+  scale: 0.955;
+}
+select,
+input[type='text'],
+input[type='number'],
+textarea {
+  transition: border-color 0.16s var(--ui-ease-out), background-color 0.16s var(--ui-ease-out), box-shadow 0.16s var(--ui-ease-out);
+}
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(53, 230, 194, 0.55), 0 0 0 5px rgba(53, 230, 194, 0.1);
+}
+
+@keyframes ui-modal-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.982); }
+  to { opacity: 1; transform: none; }
+}
+.ui-modal-in { animation: ui-modal-in 0.24s var(--ui-ease-spring) both; }
+
+@keyframes ui-msg-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.ui-msg-in { animation: ui-msg-in 0.2s var(--ui-ease-out) both; }
+
+@keyframes ui-fold-in {
+  from { opacity: 0; transform: translateY(-5px); }
+  to { opacity: 1; transform: none; }
+}
+.ui-fold-in { animation: ui-fold-in 0.2s var(--ui-ease-out) both; }
+
+@keyframes ui-shake {
+  0%, 100% { translate: 0 0; }
+  25% { translate: -3px 0; }
+  75% { translate: 3px 0; }
+}
+
+/* 节点状态 */
+@keyframes node-breathe {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(53, 230, 194, 0.5), 0 0 18px rgba(53, 230, 194, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
+  50% { box-shadow: 0 0 0 1px rgba(53, 230, 194, 0.85), 0 0 32px rgba(53, 230, 194, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+}
+.node-running { animation: node-breathe 2.1s ease-in-out infinite; }
+.node-error {
+  animation: ui-shake 0.32s ease-out 1;
+  box-shadow: 0 0 0 1px rgba(255, 92, 108, 0.6), 0 0 24px rgba(255, 92, 108, 0.22) !important;
+}
+@keyframes node-done-flash {
+  0% { box-shadow: 0 0 0 1px rgba(53, 230, 194, 0.85), 0 0 30px rgba(53, 230, 194, 0.32); }
+  100% { box-shadow: 0 0 0 1px rgba(53, 230, 194, 0.2), 0 8px 26px rgba(0, 0, 0, 0.35); }
+}
+.node-done {
+  animation: node-done-flash 0.55s var(--ui-ease-out) 1;
+  box-shadow: 0 0 0 1px rgba(53, 230, 194, 0.2), 0 8px 26px rgba(0, 0, 0, 0.35);
+}
+
+@keyframes ui-preview-in {
+  from { opacity: 0.3; filter: saturate(0.85); }
+  to { opacity: 1; filter: none; }
+}
+.ui-preview-in { animation: ui-preview-in 0.24s var(--ui-ease-out) both; }
+
+/* 连线：hover 高亮、拖线流动虚线、选中流光 */
+.edge-base {
+  transition: stroke 0.18s var(--ui-ease-out), stroke-width 0.18s var(--ui-ease-out), opacity 0.18s var(--ui-ease-out);
+}
+.edge-group:hover .edge-base { stroke: #35e6c2; stroke-width: 2.6; }
+.edge-base.edge-on { filter: drop-shadow(0 0 5px rgba(53, 230, 194, 0.55)); }
+@keyframes ui-dash { to { stroke-dashoffset: -16; } }
+.link-drag {
+  animation: ui-dash 0.7s linear infinite;
+  filter: drop-shadow(0 0 4px rgba(53, 230, 194, 0.55));
+  stroke: #35e6c2;
+}
+
+/* 节点设置卡：更统一的圆角/描边/阴影层级 + 弹入 */
+[data-panel='node'] {
+  border-radius: 22px !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  background: linear-gradient(180deg, rgba(22, 24, 34, 0.97) 0%, rgba(14, 15, 22, 0.97) 100%) !important;
+  backdrop-filter: blur(18px);
+  box-shadow:
+    0 24px 70px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(139, 108, 255, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+  animation: ui-modal-in 0.22s var(--ui-ease-spring) both !important;
+}
+[data-panel='node'] select,
+[data-panel='node'] input[type='text'],
+[data-panel='node'] input[type='number'] {
+  border-radius: 9px;
+}
+[data-panel='node'] section { border-radius: 14px; }
+
+/* Agent 面板细节：以右下角粒子球中心（距面板右/下边各 28px）为轴心展开/收缩 */
+.agent-panel {
+  animation: none !important;
+  transform-origin: calc(100% - 28px) calc(100% - 28px) !important;
+  will-change: transform, opacity, filter;
+  backface-visibility: hidden;
+}
+.agent-panel-in { animation: ui-agent-in 0.3s cubic-bezier(0.34, 1.32, 0.64, 1) both !important; }
+.agent-panel-out { animation: ui-agent-out 0.22s cubic-bezier(0.4, 0, 0.7, 0.3) both !important; pointer-events: none; }
+@keyframes ui-agent-in {
+  0% { opacity: 0; transform: scale(0.12); filter: blur(8px); }
+  60% { opacity: 1; }
+  100% { opacity: 1; transform: scale(1); filter: none; }
+}
+@keyframes ui-agent-out {
+  0% { opacity: 1; transform: scale(1); filter: none; }
+  100% { opacity: 0; transform: scale(0.14); filter: blur(6px); }
+}
+.agent-panel .ui-msg-in { animation: ui-msg-in 0.2s var(--ui-ease-out) both; }
+
+/* ============================================================
+   Round 2：侧栏抽屉展开/收回、节点下拉逐步展开/收缩、折叠高度动画、LoRA 上滑渐显/下滑渐隐
+   ============================================================ */
+.ui-fold-grid { display: grid; }
+
+.rail-drawer {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  top: 48px;
+  z-index: 58;
+  width: 300px;
+  overflow: hidden;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  background: linear-gradient(180deg, #121522 0%, #0c0f16 100%);
+  box-shadow: 20px 0 46px rgba(0, 0, 0, 0.4);
+  transform-origin: left center;
+  will-change: transform, opacity;
+}
+.ui-rail-in { animation: ui-rail-in 0.27s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ui-rail-out { animation: ui-rail-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.3) both; pointer-events: none; }
+@keyframes ui-rail-in {
+  from { opacity: 0; transform: translateX(-26px) scaleX(0.93); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-rail-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(-24px) scaleX(0.93); }
+}
+
+.ui-native-select-panel {
+  position: fixed;
+  z-index: 150;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(14, 16, 24, 0.98);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(14px);
+  transform-origin: top center;
+  will-change: transform, opacity;
+}
+.ui-native-select-panel[data-up='1'] { transform-origin: bottom center; }
+.ui-select-in { animation: ui-select-in 0.2s var(--ui-ease-out) both; }
+.ui-select-out { animation: ui-select-out 0.16s ease-in both; pointer-events: none; }
+@keyframes ui-select-in {
+  from { opacity: 0; transform: scaleY(0.86) translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-select-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: scaleY(0.88) translateY(-3px); }
+}
+.ui-select-opt {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.72);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  background: transparent;
+}
+.ui-select-in .ui-select-opt { animation: ui-opt-in 0.18s var(--ui-ease-out) both; animation-delay: var(--i, 0ms); }
+.ui-select-out .ui-select-opt { animation: ui-opt-out 0.12s ease-in both; animation-delay: var(--ri, 0ms); }
+@keyframes ui-opt-in {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-opt-out {
+  from { opacity: 1; }
+  to { opacity: 0; transform: translateY(3px); }
+}
+.ui-select-opt[data-active='1'],
+.ui-select-opt:hover { background: linear-gradient(90deg, rgba(139, 108, 255, 0.28), rgba(53, 230, 194, 0.14)); color: #fff; }
+.ui-select-opt[data-selected='1'] { color: #35e6c2; }
+.ui-select-opt:disabled { opacity: 0.35; pointer-events: none; }
+
+.ui-lora-in { animation: ui-lora-in 0.22s cubic-bezier(0.34, 1.56, 0.64, 1) both; }
+.ui-lora-out { animation: ui-lora-out 0.17s ease-in both; pointer-events: none; }
+@keyframes ui-lora-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-lora-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(9px) scale(0.985); }
+}
+
+/* ============================================================
+   Round 3：素材导入 / 历史提示词 / 提示词大编辑弹层：展开与收缩动画
+   ============================================================ */
+.ui-dialog-root { will-change: opacity; }
+.ui-dialog-in { animation: ui-dialog-fade-in 0.18s ease-out both; }
+.ui-dialog-out { animation: ui-dialog-fade-out 0.17s ease-in both; pointer-events: none; }
+@keyframes ui-dialog-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ui-dialog-fade-out { from { opacity: 1; } to { opacity: 0; } }
+.ui-dialog-in .ui-dialog-card { animation: ui-dialog-card-in 0.24s cubic-bezier(0.34, 1.32, 0.64, 1) both; }
+.ui-dialog-out .ui-dialog-card { animation: ui-dialog-card-out 0.17s cubic-bezier(0.4, 0, 0.7, 0.3) both; }
+@keyframes ui-dialog-card-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.94); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-dialog-card-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(8px) scale(0.955); }
+}
+
+/* ============================================================
+   Round 4：Tela 队列抽屉（右侧向外展开 / 向内收回）
+   ============================================================ */
+.queue-drawer {
+  transform-origin: right center;
+  will-change: transform, opacity;
+  overflow: hidden;
+  background: linear-gradient(180deg, #121522 0%, #0c0f16 100%);
+  box-shadow: -20px 0 46px rgba(0, 0, 0, 0.42);
+}
+.ui-queue-in { animation: ui-queue-in 0.27s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ui-queue-out { animation: ui-queue-out 0.24s cubic-bezier(0.4, 0, 0.7, 0.3) both; pointer-events: none; }
+@keyframes ui-queue-in {
+  from { opacity: 0; transform: translateX(28px) scaleX(0.93); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-queue-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateX(26px) scaleX(0.93); }
+}
+
+/* ============================================================
+   Round 5：画布地图展开/收起、底部工具提示
+   ============================================================ */
+.ui-map-in { animation: ui-map-in 0.24s cubic-bezier(0.34, 1.32, 0.64, 1) both; transform-origin: left bottom; }
+.ui-map-out { animation: ui-map-out 0.18s cubic-bezier(0.4, 0, 0.7, 0.3) both; transform-origin: left bottom; pointer-events: none; }
+@keyframes ui-map-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.9); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes ui-map-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(8px) scale(0.92); }
+}
+.ui-tool-tip {
+  animation: ui-tip-in 0.14s ease-out both;
+}
+@keyframes ui-tip-in {
+  from { opacity: 0; transform: translate(-50%, 4px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}

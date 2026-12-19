@@ -49,6 +49,26 @@ export class TelaLauncher {
     }
   }
 
+  /** 读取某个 PID 的可执行路径与命令行，用于判断占着 Tela 端口的到底是不是本运行时进程 */
+  private processInfo(pid: number): { exe: string; cmd: string } {
+    if (process.platform !== 'win32' || !pid) return { exe: '', cmd: '' }
+    try {
+      const script = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output ($p.ExecutablePath + [char]9 + $p.CommandLine) }`
+      const enc = Buffer.from(script, 'utf16le').toString('base64')
+      const out = execSync(`powershell.exe -NoProfile -NonInteractive -EncodedCommand ${enc}`, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 6000,
+        windowsHide: true
+      })
+      const line = String(out).trim().split(/\r?\n/)[0] || ''
+      const [exe, ...rest] = line.split('\t')
+      return { exe: (exe || '').trim(), cmd: rest.join('\t').trim() }
+    } catch {
+      return { exe: '', cmd: '' }
+    }
+  }
+
   private killTree(pid: number): void {
     if (!pid) return
     try {
@@ -402,6 +422,8 @@ export class TelaLauncher {
       /* 保留 ANSI 兜底 */
     }
 
+    const port = this.portNum()
+
     // 已经在跑（用户自己开的或上一次启动的）就直接复用，避免起第二个端口
     try {
       const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
@@ -409,16 +431,58 @@ export class TelaLauncher {
     } catch {
       /* 未在线，继续启动 */
     }
+
+    // 关键修复：端口被占但 /api/status 不通（旧 Studio/孤儿 supervisor 卡死、或正在跑渲染导致无响应）。
+    // 以前这里继续往同一端口 spawn 新进程 → 绑定失败 → 空等 90s 后报“拉起超时”，画布启动也被拖慢。
+    // 现在识别占用者：确认是本运行时的 tela/python 进程就整棵进程树收掉再重启；是别的程序则立刻报具体原因。
+    const occupiedPid = this.listeningPid(port)
+    if (occupiedPid) {
+      const info = this.processInfo(occupiedPid)
+      const cmdLower = info.cmd.toLowerCase()
+      const exeLower = info.exe.toLowerCase()
+      const rootLower = root.toLowerCase().replace(/[\\/]+$/, '')
+      const isTela =
+        cmdLower.includes('run_tela.py') ||
+        exeLower.endsWith('\\tela.exe') ||
+        (!!exeLower && exeLower.startsWith(rootLower))
+      if (!isTela) {
+        return {
+          ok: false,
+          root,
+          message: `Tela 端口 ${port} 被其他程序占用（PID ${occupiedPid}${info.exe ? `：${info.exe}` : ''}），请先关闭占用程序或到设置里修改 Tela 端口`
+        }
+      }
+      console.warn(`[tela] port ${port} held by unresponsive Tela Studio (PID ${occupiedPid}); restarting`)
+      try {
+        const lp = this.backendLogPath()
+        if (lp) fs.appendFileSync(lp, `\n===== ${new Date().toISOString()} recover: unresponsive Studio PID ${occupiedPid} on port ${port}, restarting =====\n`)
+      } catch {
+        /* 日志写不了不影响恢复 */
+      }
+      if (this.child) {
+        this.killTree(this.child.pid ?? 0)
+        try {
+          this.child.kill()
+        } catch {
+          /* 已退出 */
+        }
+        this.child = null
+      }
+      this.killTelaProcesses(root)
+      // 等端口释放；若 listener 还活着，再定点清一次（含 tela.exe 子进程）
+      const portDeadline = Date.now() + 10_000
+      while (Date.now() < portDeadline) {
+        const pidNow = this.listeningPid(port)
+        if (!pidNow) break
+        this.killTree(pidNow)
+        await new Promise((r) => setTimeout(r, 600))
+      }
+      await new Promise((r) => setTimeout(r, 500))
+    }
     if (this.child && !this.child.killed) return { ok: true, message: 'Tela 服务已在启动中', root }
 
     this.applyModelsDir(root)
 
-    let port = 17860
-    try {
-      port = Number(new URL(this.baseUrl()).port || 17860)
-    } catch {
-      /* 地址不合法就用默认端口 */
-    }
     const env = {
       ...process.env,
       TELA_NO_BROWSER: '1',

@@ -9,6 +9,7 @@ import type { CanvasNodeData } from './CanvasNode'
 import type { CanvasEdge } from '../../lib/canvas-core'
 import { DramaStudio } from './DramaStudio'
 import { createPortal } from 'react-dom'
+import { AgentOrb } from './AgentOrb'
 
 interface Turn {
   role: 'user' | 'assistant'
@@ -182,6 +183,32 @@ export function CanvasAgent({
   const config = useApp((s) => s.config)
   const toast = useApp((s) => s.toast)
   const [open, setOpen] = useState(false)
+  /** shown 保持到收起动画结束；动画以粒子球中心为轴心缩放 */
+  const [shown, setShown] = useState(false)
+  const panelTimer = useRef<number | undefined>(undefined)
+  useEffect(
+    () => () => {
+      if (panelTimer.current !== undefined) window.clearTimeout(panelTimer.current)
+    },
+    []
+  )
+  const openPanel = (): void => {
+    if (panelTimer.current !== undefined) {
+      window.clearTimeout(panelTimer.current)
+      panelTimer.current = undefined
+    }
+    setShown(true)
+    setOpen(true)
+  }
+  const closePanel = (): void => {
+    if (!shown || !open) return
+    setOpen(false)
+    if (panelTimer.current !== undefined) window.clearTimeout(panelTimer.current)
+    panelTimer.current = window.setTimeout(() => {
+      panelTimer.current = undefined
+      setShown(false)
+    }, 230)
+  }
   const [turns, setTurns] = useState<Turn[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -410,24 +437,16 @@ export function CanvasAgent({
     setTurns((prev) => prev.map((t, i) => (i === idx ? { ...t, pending: undefined, errors: [...(t.errors ?? []), '已取消危险指令'] } : t)))
   }
 
-  if (!open) {
-    return (
-      <button
-        onClick={() => setOpen(true)}
-        title="画布 Agent"
-        className="s-orb group fixed bottom-6 right-6 z-[70] flex h-14 w-14 items-center justify-center rounded-full"
-      >
-        <span className="s-orb-halo" />
-        <span className="s-orb-core">
-          <Icon name="sparkle" size={20} />
-        </span>
-      </button>
-    )
+  if (!shown) {
+    return <AgentOrb onClick={openPanel} />
   }
 
   return (
-    <div
-      className={`fixed bottom-6 right-6 z-[70] flex h-[560px] w-[392px] flex-col overflow-hidden rounded-2xl border bg-[#141418]/95 shadow-2xl backdrop-blur-md ${
+    <>
+      {/* 收起动画进行中：粒子球先在原中心位置露出来，面板向它收缩 */}
+      {!open ? <AgentOrb onClick={openPanel} /> : null}
+      <div
+      className={`agent-panel ${open ? 'agent-panel-in' : 'agent-panel-out'} fixed bottom-6 right-6 z-[71] flex h-[600px] w-[424px] max-w-[94vw] flex-col overflow-hidden rounded-[22px] border bg-[#10121a]/95 shadow-[0_24px_80px_rgba(0,0,0,.6)] backdrop-blur-xl ${
         dragOver ? 'border-[#4DF2C8]/70 ring-2 ring-[#4DF2C8]/20' : 'border-white/10'
       }`}
       onDragOver={(e) => {
@@ -447,7 +466,7 @@ export function CanvasAgent({
           松手导入剧本（md / txt）
         </div>
       ) : null}
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-white/[0.06] px-3">
+      <div className="flex h-[52px] shrink-0 items-center gap-2 border-b border-white/[0.06] bg-gradient-to-r from-[#8b6cff]/15 via-transparent to-[#35e6c2]/10 px-3.5">
         <span className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-[#7C5CFF] to-[#4DF2C8] text-black">
           <Icon name="sparkle" size={12} />
         </span>
@@ -472,15 +491,8 @@ export function CanvasAgent({
           </button>
           <button
             className="flex h-7 w-7 items-center justify-center rounded-md text-white/35 hover:bg-white/8 hover:text-white"
-            title="新对话"
-            onClick={() => setTurns([])}
-          >
-            <Icon name="plus" size={13} />
-          </button>
-          <button
-            className="flex h-7 w-7 items-center justify-center rounded-md text-white/35 hover:bg-white/8 hover:text-white"
             title="收起"
-            onClick={() => setOpen(false)}
+            onClick={closePanel}
           >
             <Icon name="minimize" size={13} />
           </button>
@@ -562,7 +574,7 @@ export function CanvasAgent({
           </div>
         ) : (
           turns.map((t, i) => (
-            <div key={i} className={`flex ${t.role === 'user' ? 'justify-end' : ''}`}>
+            <div key={i} className={`ui-msg-in flex ${t.role === 'user' ? 'justify-end' : ''}`}>
               <div className={`max-w-[92%] space-y-1.5 ${t.role === 'user' ? '' : 'w-full'}`}>
                 <div
                   className={`whitespace-pre-wrap rounded-2xl px-3 py-2 text-[12.5px] leading-[1.7] ${
@@ -657,7 +669,7 @@ export function CanvasAgent({
             </button>
           </div>
         ) : null}
-        <div className="rounded-xl border border-white/8 bg-white/[0.04] p-2">
+        <div className="rounded-2xl border border-white/10 bg-black/30 p-2 transition-[border-color,box-shadow] duration-200 focus-within:border-[#35e6c2]/45 focus-within:shadow-[0_0_0_3px_rgba(53,230,194,0.08)]">
           <textarea
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -706,6 +718,7 @@ export function CanvasAgent({
             document.body
           )
         : null}
-    </div>
+      </div>
+    </>
   )
 }

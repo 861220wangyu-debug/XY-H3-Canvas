@@ -10,6 +10,8 @@ import {
   parseAssets,
   parseOutline,
   parseShots,
+  shotPromptProblems,
+  scenePromptProblems,
   type DramaAsset,
   type DramaBrief,
   type DramaOutline,
@@ -304,9 +306,9 @@ ${sourceText ? `【用户上传的剧本/原作附件——这是本次改编的
         [SK.art, 'SKILL.md', 5500],
         [SK.lira, 'SKILL.md', 3500],
         [SK.filmAssets, 'SKILL.md', 1500],
-        [SK.pipeline, 'references/asset-prompt-format.md', 4000]
+        [SK.pipeline, 'references/asset-prompt-format.md', 14000]
       ])
-      const system = `${skill}\n\n你是 H3-Canvas「短剧工厂」流水线的第 2 阶段：为已确认的大纲写「资产图」的出图提示词（Tela H3 图像模型）。\n【重要】上面 asset-prompt-format.md（短剧工厂 · 资产图提示词格式）是画布强制约束，优先级高于其它技能里冲突的语言/写法要求：prompt 一律用【中文】写，角色必须是「左侧【三视图】… / 右侧【面部特写】… / 【画风】…」严格三段式（三段各占一行、固定顺序、不得增删）。\n${LANG_RULE}\n${JSON_ONLY}`
+      const system = `${skill}\n\n你是 H3-Canvas「短剧工厂」流水线的第 2 阶段：为已确认的大纲写「资产图」的出图提示词（Tela H3 图像模型）。\n【重要】上面 asset-prompt-format.md（短剧工厂 · 资产图提示词格式）是画布强制约束，优先级高于其它技能里冲突的语言/写法要求：prompt 一律用【中文】写；角色必须是「左侧【三视图】… / 右侧【面部特写】… / 【画风】…」严格三段式（三段各占一行、固定顺序、不得增删）；场景必须是「场景主图」+「【主场景】/【光线】/【地标】/【材质】/【画风】」严格五段式（六行固定顺序、各占一行、不得增删/合并/调换）。\n${LANG_RULE}\n${JSON_ONLY}`
       const user = `依据下面已确认的短剧大纲，为每个角色 / 场景 / 关键道具各写 1 条可直接用于文生图模型的提示词。
 
 【大纲】
@@ -320,16 +322,23 @@ ${JSON.stringify(outline)}
    第二段必须以「右侧【面部特写】」开头，只写面部：<时代/身份>，眼神…，嘴唇…，眉头…，气质…；皮肤保留自然纹理，不做过度磨皮，呈现<年龄段>真实的面部细节。
    第三段必须以「【画风】」开头：均匀柔和的前侧方影棚布光，中性胶片摄影质感，结合干净的角色模型渲染效果，高细节、写实克制，整体像可用于后续视频生成的统一角色设定参考图。
    把大纲里该角色的 appearance 锚点（年龄、脸型、发型、服装颜色/材质/配饰/鞋履）原样落到三段里，不要泛化、不要换装；aspect 用 "16:9"。
-3. type = scene：中文写场景概念图（空景、无人物、无文字水印），体现时代/地域、空间陈设、材质磨损、时段、光源方向与色温、色调、景深构图；aspect 用 "${state.brief.aspect}"（与短剧画幅一致）。
+3. type = scene（最高优先级，段落格式严格执行）：prompt 必须是严格六行：第一行固定为「场景主图」，其下固定五个段首标记、顺序固定且各占一行：【主场景】→【光线】→【地标】→【材质】→【画风】（整串 prompt 共 6 行；每行一个段落；用换行分隔，JSON 字符串里写成换行转义）。不得改写标记、增删/合并/调换段落、加编号/Markdown/前言后记/空行；全部中文，不得出现人物、<Picture>/<Subject> 标记、文字/Logo/水印。
+   ★ 必须逐字参照 asset-prompt-format.md 里的「场景满分范例」的段落格式与信息密度来写：
+   - 【主场景】：先写机位/视角与站位方向、画幅（${state.brief.aspect === '16:9' ? '横版16:9' : state.brief.aspect === '9:16' ? '竖版9:16' : state.brief.aspect}铺满画面）；再从近景→中景→远景写清空间纵深、主要家具/物件、各门/窗/家具在左/右/后的位置、层高与时段/天气/氛围，最后以“画面里没有人。”收尾（空景无人物）。内容须沿用大纲 scenes.description。
+   - 【光线】：时段、主光方向/色温/落点、辅助光源与补亮部位、冷暖对比、光质与暗部/明暗关系。
+   - 【地标】：逐项写清门/窗/桌/碗/厨房/卧室/道具等关键物件与家具相对摄像机的左/右/前/后/近/远位置与状态（如“防盗门在画面左侧…餐桌在客厅正中…卧室门在餐桌右后方…”），并在末尾写“左右前后关系不可调换。”；空间关系不能含糊或自相矛盾。
+   - 【材质】：墙/地/家具/门窗/织物/器皿等表面材质与污渍、磨损、旧化、水汽/油光、褶皱、磕口等细节。
+   - 【画风】：写实电影质感等画面质感、色调与明度、光质与暗部、锐度克制、颗粒、景深与构图纵深。
+   不得缩写成一段话；aspect 用 "${state.brief.aspect}"（与短剧画幅一致）。
 4. type = prop：中文写道具设定图，中性浅色/纯色无缝背景、单件居中、材质纹理与磨损、尺寸参照或握持比例、光线均匀；aspect 用 "16:9"。
-5. prompt 一律用【中文】写（不要英文）；角色严格按第 2 条模板，场景/道具写清主体、构图、光线、材质、画风与画质；不要要求生成任何文字、标签、水印、界面元素；角色图约 180–300 字，场景/道具约 80–180 字。
+5. prompt 一律用【中文】写（不要英文）；角色严格按第 2 条模板（约 180–300 字），场景严格按第 3 条「场景主图」五段式（六行固定段落，内容参考满分范例，约 450–700 字，信息密度不低于范例），道具写清主体、构图、光线、材质、画风与画质（约 80–180 字）；不要要求生成任何文字、标签、水印、界面元素。
 6. 不要把多个角色画在同一张角色设定图里；每个角色单独一张。
 7. 只输出 JSON：
 {"assets":[{"id":"c1","type":"character","name":"角色名","aspect":"16:9","prompt":"..."}]}`
       const raw = extractJson((await callLlm({ system, user, json: true, temperature: 0.5, maxTokens: 6000 })).text)
       const assets = parseAssets(JSON.stringify(raw))
-      const badChar = characterPromptProblems(assets)
-      if (badChar.length) throw new Error(`角色提示词未按严格三段式（左侧【三视图】/右侧【面部特写】/【画风】，三段各占一行）输出：${badChar.join('；')}。请重新生成本阶段`)
+      const badAssets = [...characterPromptProblems(assets), ...scenePromptProblems(assets)]
+      if (badAssets.length) throw new Error(`资产提示词未按内置严格格式输出：${badAssets.join('；')}。请重新生成本阶段`)
       setState((s) => ({ ...s, assetsJson: JSON.stringify({ assets }, null, 2), stage: 'assets' }))
       toast(`资产提示词已生成：${assets.length} 项`, 'ok')
     } catch (e) {
@@ -350,9 +359,10 @@ ${JSON.stringify(outline)}
         [SK.board, 'references/h3-prompt.md', 3500],
         [SK.board, 'references/shot-writing.md', 4000],
         [SK.h3, 'SKILL.md', 2200],
-        [SK.pipeline, 'references/h3-rules.md', 2200]
+        [SK.pipeline, 'references/h3-rules.md', 2200],
+        [SK.pipeline, 'references/shot-prompt-format.md', 12000]
       ])
-      const system = `${skill}\n\n你是 H3-Canvas「短剧工厂」流水线的第 3 阶段：分集分镜 + MiniMax-H3 视频提示词。严格按 h3-prompt-writing 与画布 h3-rules 的结构写 prompt。\n${LANG_RULE}\n【本阶段语言硬要求】技能文件里“prompt 用英文”的写法被上面的【语言规则】覆盖：镜头标题、集名、描述、以及 video prompt 的正文全部用中文；只保留 H3 段首结构键、<Subject N>/<Picture N>、(S1) says: <d>[Chinese]…</d>、[Shot k] 这些技术标记为英文。\n${JSON_ONLY}`
+      const system = `${skill}\n\n你是 H3-Canvas「短剧工厂」流水线的第 3 阶段：分集分镜 + MiniMax-H3 视频提示词。每个 shot 的 prompt 必须严格按 h3-canvas-pipeline/references/shot-prompt-format.md 的强绑定格式写：Ref2VA 用六段格式 subject_definitions:/summary:/retention_analysis:/detailed_description:/overall_soundscape:/non_diegetic_music:；T2VA（asset_refs 为空）用同六段的文字约束版。该文件优先级最高，覆盖 h3-prompt-writing / h3-rules / novel-storyboard 的默认格式。\n${LANG_RULE}\n【本阶段语言硬要求】技能文件里“prompt 用英文”的写法被上面的【语言规则】覆盖：镜头标题、集名、描述、以及 video prompt 的正文全部用中文；只保留 H3 段首结构键、<Subject N>/<Picture N>、(S1) says: <d>[Chinese]…</d>、[Shot k] 这些技术标记为英文。\n${JSON_ONLY}`
       const epCount = Math.max(1, Math.min(20, Math.round(state.brief.episodes || 1)))
       const perEp = Math.max(3, Math.min(24, Math.round(state.brief.shotsPerEpisode || 8)))
       const user = `依据已确认的大纲和资产清单，写分集分镜，并为每一镜产出可直接提交给 MiniMax-H3 视频节点的分镜提示词。
@@ -368,7 +378,7 @@ ${JSON.stringify(outline)}
 ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
 
 【输出 JSON】
-{"episodes":[{"no":1,"title":"集名","shots":[{"id":"e1s01","title":"本镜标题(≤18字)","seconds":5,"asset_refs":["c1","s1"],"prompt":"...中文 H3 视频提示词，段首结构键保留英文..."}]}]}
+{"episodes":[{"no":1,"title":"集名","shots":[{"id":"e1s01","title":"本镜标题(≤18字)","seconds":5,"asset_refs":["c1","s1"],"prompt":"subject_definitions:\n<Subject 1> 是 <Picture 1> 中的角色…只锁这个角色的外貌和服装。\n…\n\nsummary:\n[reference generation] …\n\nretention_analysis:\n…\n\ndetailed_description:\n…\n[Shot 1]\n00:00.000–00:03.000\n…\n\noverall_soundscape:\n…\n\nnon_diegetic_music:\nN/A"}]}]}
 
 【语言】所有标题、集名、描述、prompt 正文必须用中文；JSON 键名、id、asset_refs 里的 id、H3 段首结构键与 <Subject N>/<Picture N> 等技术标记保留英文。
 
@@ -380,16 +390,60 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
    a) 每个分镜的 asset_refs 必须至少包含 1 个资产 id（除非资产清单为空）；通常 = 出镜角色 c* + 所在场景 s* + 需要的道具 p*。
    b) 资产清单里的每一个资产 id 都必须至少被一个分镜的 asset_refs 引用到（大纲里的角色/场景/道具都要在某一镜出场或出现），不得遗漏。
    c) 禁止写不存在的 id 或空数组；若某镜确实无角色，也必须引用所在场景 s* 作为环境参考。
-4. prompt 正文一律用【中文】写（本条优先级最高，覆盖前面技能文件里默认英文/英文正文的写法）；只有 H3 必需的结构键与技术标记保留英文：subject_definitions: / summary: / retention_analysis: / detailed_description: / overall_soundscape: / non_diegetic_music:（或三段式 integrated_multimodal_description: / overall_soundscape: / non_diegetic_music:）、<Subject N> / <Picture N>、(S1) says: <d>[Chinese] …</d>、[Shot k] / At MM:SS.mmm。除这些技术标记外，画面、动作、表情、镜头运动、光线、声音环境、音乐情绪、台词说明等全部用中文写，让人能直接看懂。必须是完整的 H3 视频提示词：
-   - asset_refs 非空 → Ref2VA 六段式：subject_definitions: … / summary: … / retention_analysis: … / detailed_description: … / overall_soundscape: … / non_diegetic_music: …（六段各自以换行分隔；每个 <Subject k> 必须对应 <Picture k> 所指资产，且与 asset_refs 顺序一致）
-   - asset_refs 为空 → T2VA 三段式：integrated_multimodal_description: … / overall_soundscape: … / non_diegetic_music: …
-   - 需要说话时只写 (S1) says: <d>[Chinese] 台词原文</d> 这种格式（主体编号必须是发声角色），不要给非发声角色编号；没有台词就不写。
-   - 描述要具体可拍：景别、机位、运镜、动作、表情、光线、道具交互、声音环境、音乐情绪；一镜一个清晰动作节拍，不要一个镜头塞入多段跨越时空的情节。
+4. prompt 必须严格按 h3-canvas-pipeline/references/shot-prompt-format.md 的强绑定格式书写（本条优先级最高，覆盖其它技能里的 H3/T2VA 默认写法），全文正文用中文，只保留技术标记英文。两种模式二选一：
+   【A. asset_refs 非空 → 参考生视频 Ref2VA 六段格式】必须严格依次包含这六个段首行（逐字拼写、独占一行、段与段之间空一行、段内逐行不插空行；不要再写 integrated_multimodal_description: 等旧段首，不加 Markdown/代码围栏/列表/前言后记）：
+   subject_definitions:
+   <Subject 1> 是 <Picture 1> 中的角色<角色名>。只锁这个角色的外貌和服装。
+   <Subject k> 是 <Picture k> 中的场景<场景名>。这是这个分镜里用到的场景图，成片的空间和布景以这张图为准。
+   <Subject k> 是 <Picture k> 中的道具<道具名>。只锁这件道具的外形。
+   （每个资产一行、按 asset_refs 顺序编号，k 从 1 连续到 N，<Subject k>/<Picture k> 编号相同；角色/场景/道具的固定句必须原样保留，不能改写或省略）
+   空一行后：
+   summary:
+   [reference generation] <用 <Subject N> 一句话/几句话概括本镜动作与事件>
+   空一行后：
+   retention_analysis:
+   <Subject 1> (appears in [Shot 1]): fully_preserved - <角色名的身份、面容、发型与服装/场景空间与陈设/道具外形>锁定为 <Picture 1>。
+   （每个已定义 <Subject k> 都要有一行，固定包含 (appears in [Shot 1]): fully_preserved - …锁定为 <Picture k>。）
+   空一行后：
+   detailed_description:
+   <第一行写中文风格总述：电影质感/光线色温/调色/镜头质感/景深等>
+   [Shot 1]
+   00:00.000–00:03.000
+   <镜头正文：景别、机位/运镜、<Subject N> 代表人物/场景/道具（可写“来自 <Picture 1> 的李静”）、动作、表情、光线、道具交互、声音触发；同镜更多节拍继续按 [Shot 2] → 时间码行 → 正文 逐行写；台词写 角色名 (S1) …：<d>[Chinese] 台词原文</d>，只给发声角色编号）
+   空一行后：
+   overall_soundscape:
+   <中文环境声/拟音/回声混响；不能为空>
+   空一行后：
+   non_diegetic_music:
+   <中文配乐情绪/乐器或 N/A>
+   【B. asset_refs 为空 → 文生视频 T2VA 文字约束版】仍用同样的六个段首行、顺序、独占一行、段间空一行、段内逐行；但整段 prompt 任何地方都不能出现 <Picture。把“参考图片锁定”改成“文字约束”：
+   subject_definitions:
+   <Subject 1> 是角色<角色名>，文字约束：<年龄、面容、发型、肤色、服装、配饰等稳定特征>。
+   <Subject 2> 是场景<场景名>，文字约束：<空间结构、陈设、光线、色调等>。
+   <Subject 3> 是道具<道具名>，文字约束：<外形、材质、裂纹/颜色等>。
+   （每行必须含“文字约束：”；k 从 1 连续编号）
+   summary:
+   [text generation] <用 <Subject N> 概括本镜>
+   retention_analysis:
+   <Subject k> (appears in [Shot 1]): fully_preserved - 按文字约束保持<名称/身份/面容/发型/服装/场景/外形>。
+   detailed_description: 版式同 A（中文风格总述行 → [Shot k] 行 → MM:SS.mmm–MM:SS.mmm 时间码行 → 正文；正文用 <Subject N> 指代并适当重复文字约束关键特征，不能出现 <Picture）。
+   overall_soundscape: <中文环境声，不能为空>
+   non_diegetic_music: <中文配乐情绪或 N/A>
+   （文件 shot-prompt-format.md 里有完整满分范例，按它的段落/空行/逐行版式逐字参照。）
 5. 每集要有清晰的开场钩子、中段冲突/反转、集尾悬念；镜头衔接要连贯，不要重复上一镜的相同画面。
 6. 输出前自检：逐镜 asset_refs 非空且 id 全部合法；资产清单里的每个 id 至少出现一次；prompt 里的 <Picture k>/<Subject k> 与 asset_refs 的顺序一一对应。
 7. 只输出 JSON。`
       const raw = extractJson((await callLlm({ system, user, json: true, temperature: 0.55, maxTokens: 12000 })).text)
       const shots = parseShots(JSON.stringify(raw))
+      const fmtProblems: string[] = []
+      for (const ep of shots.episodes) {
+        for (const sh of ep.shots) {
+          for (const pr of shotPromptProblems(sh.prompt, (sh.asset_refs?.length ?? 0) > 0)) fmtProblems.push(`${sh.id}：${pr}`)
+        }
+      }
+      if (fmtProblems.length) {
+        throw new Error(`分镜提示词未按强绑定格式输出（优先修复后重试）：${fmtProblems.slice(0, 3).join('；')}`)
+      }
       setState((s) => ({ ...s, shotsJson: JSON.stringify(shots, null, 2), stage: 'shots' }))
       const n = shots.episodes.reduce((a, e) => a + e.shots.length, 0)
       toast(`分镜已生成：${shots.episodes.length} 集 / ${n} 镜`, 'ok')
@@ -406,6 +460,15 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
       const outline = parseOutline(state.outlineJson)
       const assets = parseAssets(state.assetsJson)
       const shots = parseShots(state.shotsJson)
+      const fmtProblems: string[] = []
+      for (const ep of shots.episodes) {
+        for (const sh of ep.shots) {
+          for (const pr of shotPromptProblems(sh.prompt, (sh.asset_refs?.length ?? 0) > 0)) fmtProblems.push(`${sh.id}：${pr}`)
+        }
+      }
+      if (fmtProblems.length) {
+        throw new Error(`分镜提示词格式不合格（已阻止铺到画布）：${fmtProblems.slice(0, 4).join('；')}。请回到「④ 分镜提示词」按 shot-prompt-format.md 修正 JSON 或点「重新生成本阶段」`)
+      }
       const g = buildDramaGraphOp(state.brief, outline, assets, shots)
       checkGraphSize(g)
       setBusy(true)
@@ -432,14 +495,23 @@ ${JSON.stringify(assets.map((a) => ({ id: a.id, type: a.type, name: a.name })))}
     const secs = previewShots.episodes.map((e) => e.shots.reduce((a, s) => a + (s.seconds || 0), 0))
     let edges = 0
     let warns: string[] = []
+    const fmtWarns: string[] = []
+    for (const ep of previewShots.episodes) {
+      for (const sh of ep.shots) {
+        const ps = shotPromptProblems(sh.prompt, (sh.asset_refs?.length ?? 0) > 0)
+        if (ps.length) fmtWarns.push(`分镜 ${sh.id} 提示词格式：${ps[0]}`)
+      }
+    }
     if (previewOutline && previewAssets) {
       try {
         const g = buildDramaGraphOp(state.brief, previewOutline, previewAssets, previewShots)
         edges = g.edgeCount
-        warns = g.errors
+        warns = [...g.errors, ...fmtWarns]
       } catch (e) {
-        warns = [errorText(e)]
+        warns = [errorText(e), ...fmtWarns]
       }
+    } else {
+      warns = fmtWarns
     }
     return { eps: previewShots.episodes.length, shots, secs, edges, warns }
   }, [previewShots, previewOutline, previewAssets, state.brief])

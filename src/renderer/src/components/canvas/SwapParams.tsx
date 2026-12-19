@@ -3,6 +3,7 @@ import { useApp } from '../../lib/store'
 import { SAMPLER_OPTIONS, VIDEO_MPS } from '@shared/presets'
 import { useTelaScan } from '../../lib/telaModels'
 import { UPSCALERS } from './UpscaleParams'
+import { LoraPicker } from './LoraPicker'
 import { Thumb } from '../Thumb'
 import { Icon } from '../Icon'
 import { defaultVideoData } from '../ParamPanels'
@@ -226,24 +227,20 @@ export function SwapParams({
               ))}
             </select>
           </label>
-          <label className={LBL}>
+          <div className={LBL + ' min-w-0'}>
             加速 / 风格 LoRA
-            <select
-              className={SEL}
-              disabled={isRemake || isEdit}
+            <LoraPicker
               value={String(gen.lora ?? 'auto')}
-              onChange={(e) => set({ lora: e.target.value })}
-            >
-              <option value="auto">{isRemake || isEdit ? 'Remake 不用 LoRA' : '自动匹配推荐 LoRA'}</option>
-              {!isRemake && !isEdit
-                ? (scan?.available_loras ?? []).map((v) => (
-                    <option key={v} value={v}>
-                      {v}
-                    </option>
-                  ))
-                : null}
-            </select>
-          </label>
+              loras={isRemake || isEdit ? [] : (scan?.available_loras ?? [])}
+              details={scan?.available_loras_detail}
+              leadingOption={{
+                value: 'auto',
+                label: isRemake || isEdit ? 'Remake 不用 LoRA' : '自动匹配推荐 LoRA'
+              }}
+              disabled={isRemake || isEdit}
+              onChange={(v) => set({ lora: v })}
+            />
+          </div>
         </div>
         <div className="grid grid-cols-2 gap-1.5">
           <label className={LBL}>

@@ -137,6 +137,75 @@ export function characterPromptProblems(assets: DramaAsset[]): string[] {
   return bad
 }
 
+/** 场景 prompt 的固定标题与五个段首标记（严格顺序、各占一行） */
+export const SCENE_TITLE = '场景主图'
+export const SCENE_MARKS = ['【主场景】', '【光线】', '【地标】', '【材质】', '【画风】'] as const
+
+/** 把场景 prompt 规整为固定 6 行（场景主图 + 五个段首标记各一行）；缺标记/乱序原样返回（交给校验报错） */
+export function normalizeScenePrompt(prompt: string): string {
+  const s = String(prompt ?? '').replace(/\r\n?/g, '\n').trim()
+  const ti = s.indexOf(SCENE_TITLE)
+  if (ti < 0) return s
+  const pos = SCENE_MARKS.map((m) => s.indexOf(m, ti + SCENE_TITLE.length))
+  if (pos.some((i) => i < 0)) return s
+  for (let i = 1; i < pos.length; i += 1) if (pos[i] <= pos[i - 1]) return s
+  const out: string[] = [SCENE_TITLE]
+  for (let i = 0; i < SCENE_MARKS.length; i += 1) {
+    const start = pos[i] + SCENE_MARKS[i].length
+    const end = i + 1 < SCENE_MARKS.length ? pos[i + 1] : s.length
+    const content = s.slice(start, end).replace(/\s+/g, ' ').trim()
+    out.push(`${SCENE_MARKS[i]}${content}`)
+  }
+  return out.join('\n')
+}
+
+/** 严格校验场景提示词版式：返回不合格项说明（空数组＝全部合格） */
+export function scenePromptProblems(assets: DramaAsset[]): string[] {
+  const bad: string[] = []
+  for (const a of assets) {
+    if (a.type !== 'scene') continue
+    const label = `${a.id}「${a.name || ''}」`
+    const s = normalizeScenePrompt(String(a.prompt ?? ''))
+    const lines = s.split('\n').map((l) => l.trim()).filter(Boolean)
+    if (!lines.length || lines[0] !== SCENE_TITLE) {
+      bad.push(`${label} 第一行必须是「${SCENE_TITLE}」`)
+      continue
+    }
+    const positions: number[] = []
+    for (const mark of SCENE_MARKS) {
+      const idx = lines.findIndex((l) => l.startsWith(mark))
+      if (idx < 0) {
+        bad.push(`${label} 缺少段首 ${mark}`)
+        positions.push(-1)
+        continue
+      }
+      positions.push(idx)
+      const content = lines
+        .slice(idx)
+        .join('')
+        .slice(mark.length)
+        .trim()
+      // 只取当前段首行后面的正文；若正文换行写在下面一行，也要检查非空
+      const after = lines[idx].slice(mark.length).trim() || (idx + 1 < lines.length ? lines[idx + 1] : '')
+      if (!after.trim()) bad.push(`${label} 的 ${mark} 段没有内容`)
+      else if (!content) bad.push(`${label} 的 ${mark} 段没有内容`)
+    }
+    const okPos = positions.filter((i) => i >= 0)
+    for (let i = 1; i < okPos.length; i += 1) {
+      if (okPos[i] <= okPos[i - 1]) {
+        bad.push(`${label} 段序不对：必须依次为 ${SCENE_MARKS.join(' → ')}`)
+        break
+      }
+    }
+    if (lines.length !== 1 + SCENE_MARKS.length) bad.push(`${label} 必须恰好六行：场景主图 + 五个段首各一行（不要多余段落/空行）`)
+    if (lines.some((l) => /<Picture|<Subject/i.test(l))) bad.push(`${label} 不得出现 <Picture>/<Subject> 参考图标记`)
+    if (lines.length > 1 && lines.slice(1, 6).some((l) => l && !SCENE_MARKS.some((m) => l.startsWith(m)))) {
+      bad.push(`${label} 含有不属于固定五段的额外行`)
+    }
+  }
+  return [...new Set(bad)]
+}
+
 export function parseAssets(text: string): DramaAsset[] {
   const o = parseJsonObject(text, '资产')
   const list = Array.isArray(o.assets) ? o.assets : []
@@ -156,11 +225,222 @@ export function parseAssets(text: string): DramaAsset[] {
       type,
       name: String(a.name ?? '').trim() || id,
       aspect: String(a.aspect ?? '').trim() || undefined,
-      prompt: type === 'character' ? normalizeCharacterPrompt(prompt) : prompt
+      prompt: type === 'character' ? normalizeCharacterPrompt(prompt) : type === 'scene' ? normalizeScenePrompt(prompt) : prompt
     })
   }
   if (!out.length) throw new Error('资产清单为空或格式不对（需要 assets: [{id,type,aspect,prompt}]）')
   return out
+}
+
+export const SHOT_SECTIONS = [
+  'subject_definitions',
+  'summary',
+  'retention_analysis',
+  'detailed_description',
+  'overall_soundscape',
+  'non_diegetic_music'
+] as const
+
+const SHOT_HEADER_RE = /^(subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music)\s*:\s*(.*)$/i
+
+/**
+ * 把分镜提示词规整为强绑定版式：六段段首逐字小写独占一行、段与段之间恰好一个空行、段内逐行且不插空行。
+ * 若模型把 `summary: 内容` 写成一行，会拆成标题行 + 内容行；缺失的段不补，交给 shotPromptProblems 报错。
+ */
+export function normalizeShotPrompt(prompt: string): string {
+  const raw = String(prompt ?? '').replace(/\r\n?/g, '\n')
+  const out: string[] = []
+  for (const line of raw.split('\n')) {
+    const t = line.trim()
+    if (!t) continue
+    const m = SHOT_HEADER_RE.exec(t)
+    if (m) {
+      const key = m[1].toLowerCase()
+      const rest = m[2].trim()
+      if (out.length) out.push('')
+      out.push(`${key}:`)
+      if (rest) out.push(rest)
+    } else {
+      out.push(t)
+    }
+  }
+  return out.join('\n').trim()
+}
+
+interface ShotSectionBlock {
+  preamble: string[]
+  blocks: Array<{ name: string; lines: string[] }>
+  byName: Map<string, string[]>
+}
+
+function parseShotSections(normalized: string): ShotSectionBlock {
+  const preamble: string[] = []
+  const blocks: Array<{ name: string; lines: string[] }> = []
+  const byName = new Map<string, string[]>()
+  for (const line of normalized.split('\n')) {
+    const t = line.trim()
+    if (!t) continue
+    const m = /^([a-z_]+):$/.exec(t)
+    if (m && (SHOT_SECTIONS as readonly string[]).includes(m[1])) {
+      const lines: string[] = []
+      blocks.push({ name: m[1], lines })
+      if (!byName.has(m[1])) byName.set(m[1], lines)
+      continue
+    }
+    if (blocks.length) blocks[blocks.length - 1].lines.push(t)
+    else preamble.push(t)
+  }
+  return { preamble, blocks, byName }
+}
+
+const SHOT_TIME_RE = /^\d{1,2}:\d{2}\.\d{3}\s*[–\-~—]\s*\d{1,2}:\d{2}\.\d{3}$/
+
+/**
+ * 强校验分镜提示词的「Ref2VA 六段格式 / T2VA 文字约束版」。返回问题清单；空数组=合格。
+ * 对应内置规范：resources/skills/h3-canvas-pipeline/references/shot-prompt-format.md
+ */
+export function shotPromptProblems(prompt: string, hasRefs: boolean): string[] {
+  const raw = String(prompt ?? '')
+  if (!raw.trim()) return ['prompt 为空']
+  const norm = normalizeShotPrompt(raw)
+  const problems: string[] = []
+  const { preamble, blocks, byName } = parseShotSections(norm)
+  if (preamble.length) problems.push('六段之前出现多余文字/旧格式段首（提示词必须以 subject_definitions: 开头）')
+  for (const name of SHOT_SECTIONS) {
+    if (!byName.has(name)) problems.push(`缺少段首 ${name}:`)
+  }
+  const idxs = SHOT_SECTIONS.map((n) => blocks.findIndex((b) => b.name === n))
+  if (idxs.some((i) => i < 0)) return problems
+  for (let i = 1; i < idxs.length; i += 1) {
+    if (idxs[i] < idxs[i - 1]) problems.push('六段顺序不对，必须是 subject_definitions → summary → retention_analysis → detailed_description → overall_soundscape → non_diegetic_music')
+  }
+  if (blocks.length !== SHOT_SECTIONS.length) problems.push('只允许六个段首行，不要重复或新增其他段')
+  const sec = (name: string): string[] => byName.get(name) ?? []
+  for (const name of SHOT_SECTIONS) {
+    if (!byName.has(name)) continue
+    const lines = sec(name).filter((l) => l.trim())
+    if (!lines.length) problems.push(`${name}: 段内没有内容`)
+  }
+
+  const summary = sec('summary').join(' ')
+  const retention = sec('retention_analysis')
+  const detailed = sec('detailed_description')
+
+  // --- detailed_description 版式：风格总述行 → [Shot k] → 时间码 → 正文 ---
+  if (detailed.length) {
+    if (detailed[0].startsWith('[Shot')) problems.push('detailed_description 第一行缺少风格总述（须先写一行中文风格描述，再写 [Shot 1]）')
+    if (!detailed.some((l) => /^\[Shot\s+\d+\]$/.test(l))) problems.push('detailed_description 缺少独占一行的 [Shot 1] 标记')
+    if (!detailed.some((l) => SHOT_TIME_RE.test(l))) problems.push('detailed_description 缺少独立一行的时间码（如 00:00.000–00:03.000）')
+    const shotCount = detailed.filter((l) => /^\[Shot\s+\d+\]$/.test(l)).length
+    const timeCount = detailed.filter((l) => SHOT_TIME_RE.test(l)).length
+    if (shotCount && timeCount && timeCount < shotCount) problems.push('detailed_description 的每个 [Shot k] 后面都要跟一行时间码')
+  }
+
+  const all = norm
+  const subjectDefs = sec('subject_definitions')
+  const definedSubjects = new Map<number, { type: string; name: string }>()
+
+  if (hasRefs) {
+    // ---------- Ref2VA 六段式 ----------
+    if (subjectDefs.length === 0) problems.push('subject_definitions 至少要有 1 行 <Subject k> 是 <Picture k> 中的…')
+    const seen = new Set<number>()
+    subjectDefs.forEach((line, i) => {
+      const m = /^<Subject\s+(\d+)>\s*是\s*<Picture\s+(\d+)>\s*中的(角色|场景|道具)([^。]+)。(.*)$/.exec(line)
+      if (!m) {
+        problems.push(`subject_definitions 第 ${i + 1} 行不符合固定句式：<Subject k> 是 <Picture k> 中的角色/场景/道具<名称>。…`)
+        return
+      }
+      const sn = Number(m[1])
+      const pn = Number(m[2])
+      const type = m[3]
+      const name = m[4].trim()
+      const tail = m[5].trim()
+      if (sn !== pn) problems.push(`subject_definitions 第 ${i + 1} 行 <Subject ${sn}> 与 <Picture ${pn}> 编号不一致`)
+      if (!Number.isFinite(sn) || sn < 1) return
+      if (seen.has(sn)) problems.push(`subject_definitions 里 <Subject ${sn}> 重复`)
+      seen.add(sn)
+      definedSubjects.set(sn, { type, name })
+      if (type === '角色') {
+        if (!tail.includes('只锁这个角色的外貌和服装')) problems.push(`subject_definitions 第 ${i + 1} 行（角色）缺少固定句“只锁这个角色的外貌和服装。”`)
+      } else if (type === '场景') {
+        if (!tail.includes('这是这个分镜里用到的场景图') || !tail.includes('成片的空间和布景以这张图为准')) {
+          problems.push(`subject_definitions 第 ${i + 1} 行（场景）缺少固定句“这是这个分镜里用到的场景图，成片的空间和布景以这张图为准。”`)
+        }
+      } else if (type === '道具') {
+        if (!tail.includes('只锁这件道具的外形')) problems.push(`subject_definitions 第 ${i + 1} 行（道具）缺少固定句“只锁这件道具的外形。”`)
+      }
+    })
+    const nums = [...seen].sort((a, b) => a - b)
+    for (let i = 0; i < nums.length; i += 1) {
+      if (nums[i] !== i + 1) {
+        problems.push(`subject_definitions 的编号必须从 <Subject 1>/<Picture 1> 开始连续（当前：${nums.join(', ')}）`)
+        break
+      }
+    }
+    if (!/^\[reference generation\]\s*\S/.test(summary)) problems.push('summary 必须以 “[reference generation] ” 开头')
+    // 引用编号必须都有定义
+    for (const m of all.matchAll(/<Subject\s+(\d+)>/g)) {
+      if (!seen.has(Number(m[1]))) problems.push(`引用了未在 subject_definitions 定义的 <Subject ${m[1]}>`)
+    }
+    for (const m of all.matchAll(/<Picture\s+(\d+)>/g)) {
+      if (!seen.has(Number(m[1]))) problems.push(`引用了未在 subject_definitions 定义的 <Picture ${m[1]}>`)
+    }
+    // retention_analysis：每个 subject 一行，fully_preserved + 锁定为 <Picture k>
+    for (const n of nums) {
+      const lines = retention.filter((l) => new RegExp(`^<Subject\\s+${n}>`).test(l))
+      if (!lines.length) {
+        problems.push(`retention_analysis 缺少 <Subject ${n}> 的行`)
+        continue
+      }
+      const line = lines[0]
+      if (!/\(appears in \[Shot[^)]*\):\s*fully_preserved\s*-\s*.+锁定为\s*<Picture\s+\d+>。?$/.test(line)) {
+        problems.push(`retention_analysis 的 <Subject ${n}> 行不符合：“<Subject ${n}> (appears in [Shot 1]): fully_preserved - …锁定为 <Picture ${n}>。”`)
+      } else if (!new RegExp(`锁定为\\s*<Picture\\s+${n}>`).test(line)) {
+        problems.push(`retention_analysis 的 <Subject ${n}> 应锁定为 <Picture ${n}>`)
+      }
+    }
+  } else {
+    // ---------- T2VA：六段文字约束版 ----------
+    if (/<Picture/i.test(all)) problems.push('T2VA 文字约束版全文不得出现 <Picture（参考图片标记只属于 Ref2VA）')
+    if (subjectDefs.length === 0) problems.push('subject_definitions 至少要有 1 行 <Subject k> 是角色/场景/道具…，文字约束：…')
+    const seen = new Set<number>()
+    subjectDefs.forEach((line, i) => {
+      const m = /^<Subject\s+(\d+)>\s*是(角色|场景|道具)([^，,]+)[，,]\s*文字约束[：:]\s*(.+)$/.exec(line)
+      if (!m) {
+        problems.push(`subject_definitions 第 ${i + 1} 行不符合文字约束句式：<Subject k> 是角色/场景/道具<名称>，文字约束：<…>。`)
+        return
+      }
+      const n = Number(m[1])
+      if (!Number.isFinite(n) || n < 1) return
+      if (seen.has(n)) problems.push(`subject_definitions 里 <Subject ${n}> 重复`)
+      seen.add(n)
+      definedSubjects.set(n, { type: m[2], name: m[3].trim() })
+    })
+    const nums = [...seen].sort((a, b) => a - b)
+    for (let i = 0; i < nums.length; i += 1) {
+      if (nums[i] !== i + 1) {
+        problems.push(`subject_definitions 的编号必须从 <Subject 1> 开始连续（当前：${nums.join(', ')}）`)
+        break
+      }
+    }
+    if (!/^\[text generation\]\s*\S/.test(summary)) problems.push('T2VA 的 summary 必须以 “[text generation] ” 开头')
+    for (const m of all.matchAll(/<Subject\s+(\d+)>/g)) {
+      if (!seen.has(Number(m[1]))) problems.push(`引用了未在 subject_definitions 定义的 <Subject ${m[1]}>`)
+    }
+    for (const n of nums) {
+      const lines = retention.filter((l) => new RegExp(`^<Subject\\s+${n}>`).test(l))
+      if (!lines.length) {
+        problems.push(`retention_analysis 缺少 <Subject ${n}> 的行`)
+        continue
+      }
+      const line = lines[0]
+      if (!/\(appears in \[Shot[^)]*\):\s*fully_preserved\s*-\s*.+。?$/.test(line) || !line.includes('按文字约束保持')) {
+        problems.push(`retention_analysis 的 <Subject ${n}> 行应符合：“<Subject ${n}> (appears in [Shot 1]): fully_preserved - 按文字约束保持…。”`)
+      }
+    }
+  }
+
+  return [...new Set(problems)]
 }
 
 export function parseShots(text: string): DramaShots {
@@ -184,7 +464,7 @@ export function parseShots(text: string): DramaShots {
         title: String(s.title ?? '').trim() || `镜头 ${j + 1}`,
         seconds: Number.isFinite(sec) ? Math.max(1, Math.min(15, Math.round(sec))) : 5,
         asset_refs: Array.isArray(s.asset_refs) ? s.asset_refs.map((x) => String(x)).filter(Boolean) : [],
-        prompt
+        prompt: normalizeShotPrompt(prompt)
       })
     }
     if (!shots.length) throw new Error(`第 ${no} 集没有可用的分镜（每镜需要 prompt）`)

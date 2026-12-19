@@ -8,7 +8,7 @@
 #   - .venv 是第三方依赖环境（不属于 Studio 源码），沿用本机已装好的 venv；runtime\python 来自构建机
 param(
   [string]$StudioTag = 'v0.5.4',
-  [string]$EngineTag = 'v0.5.24',
+  [string]$EngineTag = 'v0.5.25',
   [string]$EngineAsset = 'tela-windows-x86_64-cu134.zip',
   [switch]$Installer
 )

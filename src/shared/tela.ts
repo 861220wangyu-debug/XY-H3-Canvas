@@ -502,6 +502,8 @@ export interface TelaScan {
   catalog: TelaModelEntry[]
   available_dit: string[]
   available_loras: string[]
+  /** 扫描到的 LoRA 详情：abs_path 用于在画布侧寻找同目录同名缩略图（.png/.jpg/.webp…） */
+  available_loras_detail?: Array<{ filename: string; abs_path?: string; role?: string; from_fallback?: boolean }>
   available_dwd_adapters: string[]
   available_text_encoders: string[]
   available_image_vaes: string[]
