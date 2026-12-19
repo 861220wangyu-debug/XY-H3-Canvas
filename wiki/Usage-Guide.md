@@ -3,11 +3,15 @@
 ## 1. Canvas at a glance
 
 - **Infinite canvas** — drag empty space to pan, Ctrl + mouse wheel to zoom at the pointer, pinch on a trackpad, marquee-select to pick multiple nodes.
-- **Left sidebar** — entry points for Nodes, Asset Plaza (official presets with previews), Asset Library (per-project archive of generated results) and All Features.
-- **Minimap** — bottom-left navigator; click anywhere to jump there. The selected node is highlighted.
+- **Left sidebar** — entry points for Nodes, Asset Plaza (official presets with previews), Asset Library (per-project archive of generated results) and All Features. Opening/closing a section slides out from and retracts into the rail.
+- **Bottom-left toolbar** — fit canvas, reset view, zoom percentage, minimap toggle (folded-map icon) and generation logs toggle (document/log icon). Hovering an icon shows its label; fit/reset move the viewport smoothly. The minimap is enlarged for easier navigation: click or drag anywhere in it to move there, with the selected node highlighted.
+- **Generation logs** — the log button expands a live log drawer upward above the toolbar and collapses smoothly when closed.
+- **Canvas Agent** — the particle orb at the bottom-right opens the conversational Agent; the panel expands from and collapses back to the orb center. Hovering the orb pushes particles outward from the pointer.
+- **Queue drawer** — the queue button opens a right-side drawer with running tasks, queued tasks, reorder/pause/clear controls and a collapsible **Storyboard Concat** section that expands upward and collapses downward.
 - **Node list / search** — `Ctrl+F` searches nodes by prompt and centers the match.
-- **Full-screen viewer** — open a node's result full-screen for detail inspection.
+- **Full-screen viewer** — open a node's result full-screen for detail inspection. Clicking node action buttons (full-screen, continue, edit, error badge) does not select the node; clicking the node card itself does.
 - **Groups** — `Ctrl+G` groups selected nodes; drag a group's title bar to move the whole group, double-click the title bar to rename, `Ctrl+Shift+G` ungroups.
+- **Motion** — buttons use spring press feedback, dropdowns/selects expand and collapse progressively, panels and dialogs scale-fade, and running nodes breathe with a progress ring; the system reduced-motion preference is respected.
 
 ## 2. Node types
 
@@ -26,7 +30,7 @@
 
 - Drag from a node's **output handle** (right) to another node's **input handle** (left). A line means data flow; a normal connection from a node that holds content is an **input reference**.
 - **Input references** — images, videos, audio and text that actually contain content are sent to the downstream request (reference images/video/audio/prompt context). If an upstream node is still empty, the line exists visually but is ignored for generation until the upstream produces content; once it does, the same line starts counting as a reference automatically.
-- **Lineage links** — connecting to a node that has no content yet creates a flow/lineage link. With the current release, an edge from a content-bearing upstream is treated as an input reference even if it was recorded as lineage when the upstream was empty (e.g., a Short-Drama Factory graph before asset images are generated).
+- **Lineage links** — connecting to a node that has no content yet creates a flow/lineage link. Now an edge from a content-bearing upstream is treated as an input reference even if it was recorded as lineage when the upstream was empty (e.g., a Short-Drama Factory graph before asset images are generated).
 - **Reference order matters** — For video prompts, upstream reference images are ordered by their incoming edge order (after explicit refs/mentions). `<Picture 1>`, `<Picture 2>`, … in the prompt must correspond to that order. `<Subject N>` definitions in Ref2VA prompts map to the same pictures.
 - A video node can also hold its own reference images / `@` mentions in its parameter panel; those are merged with upstream resources.
 - Use **multi-reference / `multiref`** mode for multiple images/videos/audio. If the mode is set to multiref (or the prompt contains `<Picture N>` / `<Subject N>`) but there are no usable references, H3-Canvas warns you before submitting: generate the upstream asset image nodes first.
@@ -52,10 +56,11 @@
 
 ### Video node
 
-- **Prompt**: describe the scene/action/camera. Ref2VA prompts typically use the six-section H3 format (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`); T2VA uses the three-section form (`integrated_multimodal_description`, `overall_soundscape`, `non_diegetic_music`).
+- **Prompt**: describe the scene/action/camera. Ref2VA prompts use a strict six-section format (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`); T2VA uses the same six-section layout in a text-constraint version with no `<Picture>` references. Short-Drama Factory shot prompts are validated against this format.
 - **Mode / sub-mode**: standard (T2VA), multiref/Ref2VA, FL2VA (first/last frame), shots, dub, extend, inpaint depending on the panel.
-- **Aspect ratio** (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`, `auto`) — changing it also reshapes the node frame to the chosen aspect.
+- **Aspect ratio** (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9`, `auto`) — changing it reshapes the node frame to the chosen aspect using the unified longest-side-340 rule (9:16 → 191×340, 16:9 → 340×191).
 - **Seconds** (1–15 per clip; longer prompts are windowed automatically up to engine limits), **megapixels** (`mp`), **sampler**, **steps**, **CFG**, **seed**, **batch count / seed mode**, **negative prompt**, **LoRA / LoRA strength**, **ref size mode**.
+- **LoRA picker**: the main LoRA row is always visible in the core section of the settings card; the expert parameters add a secondary LoRA (image/video nodes) and the swap node has its own LoRA entry. All of them open the same searchable dropdown; hovering a LoRA filename shows its same-folder thumbnail (`.png/.jpg/.jpeg/.webp/.avif/.gif` with the same base name). The dropdown fades/slides upward on open and fades/slides downward on close. Use the `×` control to clear, or choose the “none/auto” entry.
 - **Recipes**: Studio recipes inject their presets into a node; the recipe's `steps` / `sampler` / `cfg` etc. are shown in the panel and sent to the backend.
 - **Extras** (layered parameters): latent upscaler / second-pass settings (`latent_upscaler`, split sigma, refine steps 1–2), multi-LoRA, control structure, steering vectors, custom size, step cache (`reuse+taylor`, `liteca`), **Spectral** trajectory cache, strong guidance, etc. Some combinations are mutually exclusive — the backend rejects them (see Troubleshooting).
 
@@ -67,8 +72,8 @@
 
 ### Aspect ratio display
 
-- Changing the ratio now always reshapes the node frame using the selected aspect (e.g., 9:16 → a 259×460 frame) and discards the previous output's dimensions for layout purposes, so a new 9:16 render previews in a 9:16 frame instead of the old 16:9 box.
-- At generation start the node frame is checked against the actual aspect being submitted and corrected if needed. Graphs created by the Agent are also sized from each node's `tela.aspect`.
+- All media nodes (image, video, swap, upscale) use a unified **longest-side 340** frame: 9:16 → **191×340**, 16:9 → **340×191**, 1:1 → 340×340. Same-aspect nodes are the same visual size whether they are idle, generating or completed.
+- Changing the ratio reshapes the node frame immediately and discards old output pixel dimensions for layout. At generation start the frame is checked against the submitted aspect and corrected if needed; generating and ungenerated nodes follow the selected aspect, while completed nodes with real output dimensions use their actual pixel ratio. Copying/pasting and Agent-created graphs use the same rule.
 
 ### Copy, paste and duplication
 

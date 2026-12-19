@@ -12,11 +12,11 @@
 
 ## 2. Install and run (release package)
 
-1. Open the [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) page and download the latest **`H3-Canvas-v<version>-windows-x64.zip`** (currently **v1.3.1**).
+1. Open the [Releases](https://github.com/861220wangyu-debug/XY-H3-Canvas/releases/latest) page and download the latest Windows x64 archive (`H3-Canvas-…-windows-x64.zip`).
 2. Extract the archive to any folder. Prefer a data drive and avoid non-ASCII characters in the path (the Tela engine cannot read paths containing Chinese characters; H3-Canvas stages assets into ASCII-only directories before inference).
 3. Double-click **`H3-Canvas.exe`**.
 
-The zip already contains the local Tela runtime, CUDA runtime libraries, FFmpeg and a portable Python environment; you can copy the whole folder to another machine. **Model weights are not bundled.**
+The archive already contains the local Tela runtime, CUDA runtime libraries, FFmpeg and a portable Python environment; you can copy the whole folder to another machine. **Model weights are not bundled.** Release notes are published only on the Releases page and describe user-visible changes compared with the previous version.
 
 ### Where things are stored
 
@@ -32,10 +32,10 @@ The zip already contains the local Tela runtime, CUDA runtime libraries, FFmpeg 
 
 1. Open **Settings → Tela Backend**.
 2. Confirm the backend address and the model directory, then click **Connect and Save**.
-3. H3-Canvas starts or connects to the bundled Tela Studio service (current runtime: **Tela Studio v0.5.4 / tela v0.5.25**). Startup failures are reported with an exit code / short error summary and are also written to the canvas log.
+3. H3-Canvas starts or connects to the bundled Tela Studio service. If an old Studio process is stuck on the configured port and stops responding, the launcher restarts the local runtime automatically; if another unrelated program holds the port, the app reports which process is blocking it.
 4. Open **Settings → Model Manager** to browse the catalog, check install state/size, and download the checkpoints you need. Downloads use the built-in multi-threaded downloader with progress, cancellation and mirror fallback. You can also place your own weights in `tela\models`.
 
-Weights are large and are not included in the release zip.
+Weights are large and are not included in the release archive.
 
 ### 3.2 LLM endpoint (for AI features)
 
@@ -59,11 +59,11 @@ It installs a `sitecustomize.py` in the Tela venv (without modifying Studio sour
 
 1. On the start screen, create a new canvas or open an existing project.
 2. Use the left sidebar (**Nodes / Asset Plaza / Library / All Features**) or press `Tab` to add a node at the pointer: image, video, text, script, config hub, upscale, swap, compare, etc.
-3. Select a node and fill in its prompt and parameters in the settings card.
+3. Select a node and fill in its prompt and parameters in the settings card. The main LoRA selector is always visible in the core section; secondary LoRA options live under the expert parameters. Both open the same searchable picker with same-folder thumbnail previews when you hover a LoRA name.
 4. Connect upstream reference material by dragging from an output dot to an input dot (or use the node handles). See [Usage Guide](Usage-Guide.md) for wiring rules.
 5. Press **Run** on the node, or `Ctrl+Enter` with the node selected. The job enters the queue; progress, live preview, batch results and history stay in the node/queue panels.
 6. Drag a finished result into the next node as input to continue the pipeline.
-7. For a complete story-to-canvas workflow open the **Agent** bubble at the bottom-right and click **短剧工厂 (Short-Drama Factory)** — see [Canvas Agent & Short-Drama Factory](Canvas-Agent-and-Short-Drama-Factory.md).
+7. For a complete story-to-canvas workflow, open the particle orb at the bottom-right and click **短剧工厂 (Short-Drama Factory)** in the Agent header — see [Canvas Agent & Short-Drama Factory](Canvas-Agent-and-Short-Drama-Factory.md).
 
 ## 5. Build from source (developers)
 
@@ -85,7 +85,7 @@ Release packaging uses Windows PowerShell 5.1 and the official Studio/engine arc
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-The script verifies the official runtime checksums/manifest, assembles a clean `dist\H3-Canvas-win32-x64`, and creates `dist\H3-Canvas-v<version>-windows-x64.zip`. By default it skips the optional NSIS installer (pass `-Installer` to attempt it). The zip is the supported distribution artifact.
+The script verifies the official runtime checksums/manifest, assembles a clean `dist\H3-Canvas-win32-x64`, and creates `dist\H3-Canvas-…-windows-x64.zip`. By default it skips the optional NSIS installer (pass `-Installer` to attempt it). The zip is the supported distribution artifact.
 
 ## Next steps
 
