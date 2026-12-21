@@ -30,7 +30,7 @@ export interface DramaDurationPlan {
   episodes: number
   /** 每集分镜数量上限（用户输入） */
   shotsMax: number
-  /** 这次生成实际采用的每集镜头数（在 3..shotsMax 内按目标时长计算） */
+  /** 这次生成建议采用的每集镜头数（镜头语言阶段可在 5–15 秒/镜约束内微调） */
   shotsPerEpisode: number
   /** 平均每集目标秒数（explicitTotal 时可能带小数） */
   perEpisodeTarget: number
@@ -55,7 +55,7 @@ export interface DramaDurationPlan {
  * 成片时长与镜头预算的唯一口径：
  * - 不填 targetSeconds：按所选档位的「每集」目标 × 集数；若镜头数上限容不下 preferred，就压到上限（仍需 ≥ 档位下限）；
  * - 填了 targetSeconds：以成片总时长为先，平均分到各集（余数给前几集），不受档位区间硬限制但 UI 会提示偏离档位。
- * 每镜 1–15 秒；如果 每集镜头上限 × 15 秒仍达不到目标，视为不可行并给出可操作原因。
+ * 每镜 5–15 秒；如果每集镜头上限 × 15 秒仍达不到目标，或总时长不足以容纳最短镜头，视为不可行。
  */
 export function dramaDurationPlan(brief: DramaBrief): DramaDurationPlan {
   const episodes = Math.max(1, Math.min(20, Math.round(Number(brief.episodes) || 1)))
@@ -78,9 +78,9 @@ export function dramaDurationPlan(brief: DramaBrief): DramaDurationPlan {
     episodeBudgets = Array.from({ length: episodes }, (_, i) => base + (i < rem ? 1 : 0))
     perEpisodeTarget = totalTarget / episodes
     outsideTier = perEpisodeTarget < tier.min || perEpisodeTarget > tier.max
-    if (episodeBudgets.some((b) => b < 3 || b > capPerEp)) {
+    if (episodeBudgets.some((b) => b < 5 || b > capPerEp)) {
       feasible = false
-      problem = `成片总时长 ${totalTarget} 秒分到 ${episodes} 集后，每集约 ${Math.round(perEpisodeTarget)} 秒；但每集最多 ${shotsMax} 镜 × 15 秒 = ${capPerEp} 秒、最少 3 秒，无法排下。请调整成片总时长、集数或每集分镜数上限。`
+      problem = `成片总时长 ${totalTarget} 秒分到 ${episodes} 集后，每集约 ${Math.round(perEpisodeTarget)} 秒；但 H3 单镜为 5–15 秒，且每集最多 ${shotsMax} 镜 × 15 秒 = ${capPerEp} 秒，当前预算无法排下。请调整成片总时长、集数或每集分镜数上限。`
     }
   } else {
     perEpisodeTarget = Math.min(tier.preferred, capPerEp)
@@ -95,19 +95,25 @@ export function dramaDurationPlan(brief: DramaBrief): DramaDurationPlan {
   }
   const maxBudget = Math.max(...episodeBudgets)
   const minShotsNeeded = Math.ceil(maxBudget / 15)
-  let shotsPerEpisode = Math.min(shotsMax, Math.max(3, Math.ceil(perEpisodeTarget / 15), Math.round(perEpisodeTarget / 8)))
+  const maxShotsPossible = Math.floor(maxBudget / 5)
+  let shotsPerEpisode = Math.min(shotsMax, Math.max(minShotsNeeded, Math.round(perEpisodeTarget / 10)))
   if (minShotsNeeded > shotsMax) {
     feasible = false
     if (!problem) {
       problem = `每集目标 ${Math.round(perEpisodeTarget)} 秒至少需要 ${minShotsNeeded} 个镜头（每镜最多 15 秒），但「每集分镜数上限」只有 ${shotsMax}。请把上限提高到至少 ${minShotsNeeded}，或降低目标时长/集数。`
     }
   }
+  if (maxShotsPossible < 1) {
+    feasible = false
+    if (!problem) problem = '每集时长不足 5 秒，无法满足 H3 单镜最低 5 秒。'
+  }
   // 选出的镜头数必须能容纳最大一集（不能出现 n 镜 ×15 还不到预算）
   if (feasible && shotsPerEpisode * 15 < maxBudget) shotsPerEpisode = minShotsNeeded
+  if (feasible && shotsPerEpisode * 5 > maxBudget) shotsPerEpisode = Math.max(1, Math.floor(maxBudget / 10))
   return {
     episodes,
     shotsMax,
-    shotsPerEpisode: Math.min(shotsMax, Math.max(3, shotsPerEpisode)),
+    shotsPerEpisode: Math.min(shotsMax, Math.max(1, shotsPerEpisode)),
     perEpisodeTarget,
     episodeBudgets,
     totalTarget,
@@ -123,7 +129,7 @@ export function dramaDurationPlan(brief: DramaBrief): DramaDurationPlan {
   }
 }
 
-/** 校验生成/编辑后的分镜是否严格满足简报的集数、每集镜头数、每集秒数预算与总时长 */
+/** 校验生成/编辑后的分镜是否满足简报集数、每集秒数预算、总时长和 H3 单镜 5–15 秒限制。 */
 export function dramaShotsPlanProblems(shots: DramaShots, plan: DramaDurationPlan): string[] {
   const bad: string[] = []
   if (shots.episodes.length !== plan.episodes) bad.push(`集数应为 ${plan.episodes}，当前为 ${shots.episodes.length}`)
@@ -134,18 +140,22 @@ export function dramaShotsPlanProblems(shots: DramaShots, plan: DramaDurationPla
       bad.push(`缺少第 ${i + 1} 集`)
       continue
     }
+    const budget = plan.episodeBudgets[i] ?? 0
+    const minCount = Math.ceil(budget / 15)
+    const maxCount = Math.floor(budget / 5)
     const count = ep.shots.length
-    if (count !== plan.shotsPerEpisode) bad.push(`第 ${i + 1} 集镜头数应为 ${plan.shotsPerEpisode}，当前为 ${count}`)
+    if (count < minCount || count > maxCount) {
+      bad.push(`第 ${i + 1} 集镜头数应在 ${minCount}–${maxCount} 个之间（由每镜 5–15 秒和总时长 ${budget} 秒决定），当前为 ${count}`)
+    }
     let sum = 0
     ep.shots.forEach((s, j) => {
       const sec = s.seconds ?? 0
-      if (!Number.isInteger(sec) || sec < 1 || sec > 15) {
-        bad.push(`第 ${i + 1} 集第 ${j + 1} 镜 seconds 必须是 1–15 的整数（当前 ${sec}）`)
+      if (!Number.isInteger(sec) || sec < 5 || sec > 15) {
+        bad.push(`第 ${i + 1} 集第 ${j + 1} 镜 seconds 必须是 5–15 的整数（当前 ${sec}）`)
       }
       sum += sec
     })
     total += sum
-    const budget = plan.episodeBudgets[i] ?? 0
     if (sum !== budget) bad.push(`第 ${i + 1} 集时长合计应为 ${budget} 秒，当前为 ${sum} 秒`)
   }
   if (total !== plan.totalTarget) bad.push(`成片总时长应为 ${plan.totalTarget} 秒，当前为 ${total} 秒`)
@@ -191,6 +201,153 @@ export interface DramaShot {
 
 export interface DramaShots {
   episodes: Array<{ no: number; title?: string; shots: DramaShot[] }>
+}
+
+export interface DramaScriptEpisode {
+  no: number
+  title?: string
+  text: string
+}
+
+export interface DramaScript {
+  episodes: DramaScriptEpisode[]
+}
+
+export interface CinemaShot {
+  id: string
+  seconds: number
+  title?: string
+  shotSize?: string
+  camera?: string
+  composition?: string
+  focus?: string
+  blocking?: string
+  action?: string
+  dialogue?: string
+  transition?: string
+  continuity?: string
+}
+
+export interface CinemaEpisode {
+  no: number
+  title?: string
+  shots: CinemaShot[]
+}
+
+export interface DramaCinema {
+  episodes: CinemaEpisode[]
+}
+
+export const AESTHETIC_PASS_SCORE = 75
+export const AESTHETIC_DIM_FLOOR = 60
+
+export interface AestheticDimensions {
+  /** 视觉具体度：是否有可见主体、动作、环境、材质、光线，而非抽象形容词 */
+  visualSpecificity: number
+  /** 构图光影：景别、前后景、空间层次、光线和色彩是否能形成合格画面 */
+  compositionLight: number
+  /** 镜头动机：景别/运镜是否服务叙事，是否存在无意义炫技或不可执行运镜 */
+  cameraMotivation: number
+  /** 焦点调度：镜头焦点、说话者、人物位置和简单走位是否明确 */
+  focusBlocking: number
+  /** 时长可执行性：5–15 秒内动作/对白密度是否合理，是否塞了过多事件 */
+  actionFeasibility: number
+  /** 连贯一致性：与上下镜的动作、视线、站位、道具和角色外观是否承接 */
+  continuity: number
+  /** H3 可渲染性：参考主体、时间码、声音和强格式是否让模型可执行 */
+  renderability: number
+}
+
+export interface AestheticShotScore {
+  id: string
+  no?: number
+  total: number
+  dimensions: AestheticDimensions
+  hardVeto: boolean
+  pass: boolean
+  problems: string[]
+  rewriteDirectives: string[]
+}
+
+export interface AestheticEpisodeReport {
+  no: number
+  shots: AestheticShotScore[]
+}
+
+export interface DramaAestheticReport {
+  threshold: number
+  dimFloor: number
+  episodes: AestheticEpisodeReport[]
+}
+
+export function aestheticWeightedScore(d: AestheticDimensions): number {
+  const weights: Record<keyof AestheticDimensions, number> = {
+    visualSpecificity: 0.18,
+    compositionLight: 0.2,
+    cameraMotivation: 0.15,
+    focusBlocking: 0.17,
+    actionFeasibility: 0.15,
+    continuity: 0.1,
+    renderability: 0.05
+  }
+  const total = (Object.keys(weights) as Array<keyof AestheticDimensions>).reduce(
+    (sum, key) => sum + clampScore(d[key]) * weights[key],
+    0
+  )
+  return Math.round(total)
+}
+
+function clampScore(n: unknown): number {
+  const v = Number(n)
+  if (!Number.isFinite(v)) return 0
+  return Math.max(0, Math.min(100, Math.round(v)))
+}
+
+export function parseAestheticReport(text: string): DramaAestheticReport {
+  const o = parseJsonObject(text, '美学评审')
+  const epsRaw = Array.isArray(o.episodes) ? o.episodes : []
+  const episodes: AestheticEpisodeReport[] = []
+  for (const [i, epRaw] of epsRaw.entries()) {
+    if (!epRaw || typeof epRaw !== 'object') continue
+    const ep = epRaw as Record<string, unknown>
+    const shotsRaw = Array.isArray(ep.shots) ? ep.shots : []
+    const shots: AestheticShotScore[] = []
+    for (const [j, raw] of shotsRaw.entries()) {
+      if (!raw || typeof raw !== 'object') continue
+      const s = raw as Record<string, unknown>
+      const dRaw = (s.dimensions ?? s.scores ?? {}) as Record<string, unknown>
+      const dimensions: AestheticDimensions = {
+        visualSpecificity: clampScore(dRaw.visualSpecificity ?? dRaw.visual ?? dRaw.具体度),
+        compositionLight: clampScore(dRaw.compositionLight ?? dRaw.composition ?? dRaw.构图光影),
+        cameraMotivation: clampScore(dRaw.cameraMotivation ?? dRaw.camera ?? dRaw.运镜),
+        focusBlocking: clampScore(dRaw.focusBlocking ?? dRaw.focus ?? dRaw.焦点调度),
+        actionFeasibility: clampScore(dRaw.actionFeasibility ?? dRaw.action ?? dRaw.动作可行性),
+        continuity: clampScore(dRaw.continuity ?? dRaw.连贯),
+        renderability: clampScore(dRaw.renderability ?? dRaw.format ?? dRaw.可渲染性)
+      }
+      const total = aestheticWeightedScore(dimensions)
+      const hardVeto = Boolean(s.hardVeto ?? s.veto ?? false)
+      const problems = Array.isArray(s.problems) ? s.problems.map((x) => String(x)).filter(Boolean) : []
+      const rewriteDirectives = Array.isArray(s.rewriteDirectives)
+        ? s.rewriteDirectives.map((x) => String(x)).filter(Boolean)
+        : Array.isArray(s.directives)
+          ? s.directives.map((x) => String(x)).filter(Boolean)
+          : []
+      shots.push({
+        id: String(s.id ?? `e${Number(ep.no) || i + 1}s${String(j + 1).padStart(2, '0')}`),
+        no: Number.isFinite(Number(s.no)) ? Number(s.no) : undefined,
+        total,
+        dimensions,
+        hardVeto,
+        pass: !hardVeto && total >= AESTHETIC_PASS_SCORE && Object.values(dimensions).every((v) => v >= AESTHETIC_DIM_FLOOR),
+        problems,
+        rewriteDirectives
+      })
+    }
+    if (shots.length) episodes.push({ no: Number.isFinite(Number(ep.no)) ? Number(ep.no) : i + 1, shots })
+  }
+  if (!episodes.length) throw new Error('美学评审缺少 episodes[].shots')
+  return { threshold: AESTHETIC_PASS_SCORE, dimFloor: AESTHETIC_DIM_FLOOR, episodes }
 }
 
 export function errorText(e: unknown): string {
@@ -376,7 +533,7 @@ export const SHOT_SECTIONS = [
   'non_diegetic_music'
 ] as const
 
-const SHOT_HEADER_RE = /^(subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music)\s*:\s*(.*)$/i
+const SHOT_HEADER_RE = /^(subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music)\s*[:：]\s*(.*)$/i
 
 /**
  * 把分镜提示词规整为强绑定版式：六段段首逐字小写独占一行、段与段之间恰好一个空行、段内逐行且不插空行。
@@ -426,6 +583,55 @@ function parseShotSections(normalized: string): ShotSectionBlock {
     else preamble.push(t)
   }
   return { preamble, blocks, byName }
+}
+
+/** 提取某个六段字段正文；兼容字段内空行、冒号后空行和中文冒号。 */
+export function extractShotSection(prompt: string, name: (typeof SHOT_SECTIONS)[number]): string {
+  const { byName } = parseShotSections(normalizeShotPrompt(prompt))
+  return (byName.get(name) ?? []).join('\n')
+}
+
+/** 替换某个六段字段正文，并按 H3 规范重新拼回段间空行；未识别的原文不强行编造。 */
+export function replaceShotSection(prompt: string, name: (typeof SHOT_SECTIONS)[number], body: string): string {
+  const norm = normalizeShotPrompt(prompt)
+  const { blocks } = parseShotSections(norm)
+  const byName = new Map(blocks.map((b) => [b.name, b.lines]))
+  if (!byName.has(name)) return String(prompt ?? '').trim()
+  const ordered = SHOT_SECTIONS
+    .filter((key) => byName.has(key))
+    .map((key) => {
+      const lines = key === name ? String(body).split('\n').map((l) => l.trimEnd()).filter((l) => l.trim().length) : (byName.get(key) ?? [])
+      return `${key}:\n${lines.join('\n')}`
+    })
+  return ordered.join('\n\n').trim()
+}
+
+/** 短剧工厂统一不生成背景音乐：无论模型写了什么，都把 non_diegetic_music 规整为 N/A；缺段时补齐段首。 */
+export function withNoDiegeticMusic(prompt: string): string {
+  const norm = normalizeShotPrompt(prompt)
+  if (!norm.trim()) return norm
+  const hasMusic = new RegExp(`(^|\\n)${'non_diegetic_music'}\\s*[:：]`, 'i').test(norm)
+  if (!hasMusic) return `${norm}\n\nnon_diegetic_music:\nN/A`.trim()
+  return replaceShotSection(norm, 'non_diegetic_music', 'N/A')
+}
+
+/** 人物调度校验：允许镜首、入出画、家具参照物站位、静态姿势/对白，以及英文输出。 */
+export function shotBlockingProblems(prompt: string, hasCharacter: boolean): string[] {
+  if (!hasCharacter) return []
+  const detailed = extractShotSection(prompt, 'detailed_description')
+  if (!detailed.trim()) return [] // 缺段由六段格式校验负责，避免重复报错
+
+  const openingRe = /镜首|已在画内|未在画内|不在画内|入画|出画|画面[左右中前后]|站在|坐在|蹲在|跪在|躺在|靠在|立于|站于|位于|身处|走到|跑到|退到|移到|冲入|(?:沙发|桌|椅|门|窗|床|柜|树|礼物|茶几|书架|壁炉|墙|吧台|柜台)[^。\n]{0,8}(?:前|后|左|右|旁|边|侧)|(?:stands?|sits?|kneels?|lies?|leans?|is located|enters?|exits?|walks? in|frame\s+(?:left|right|center))/i
+  const actionRe = /走位|站位|面朝|看向|镜尾|走到|走至|跑到|退到|移到|移动到|出画|入画|转身|坐下|下蹲|蹲下|跳跃|靠近|握住|拿起|放下|拥抱|皱眉|微笑|神情|表情|眼神|呼吸|说[：:]|<d>|(?:walks?|runs?|moves?|turns?|sits?|kneels?|jumps?|enters?|exits?|stands?|faces?|holds?|picks?|says?)\b/i
+
+  const problems: string[] = []
+  if (!openingRe.test(detailed)) {
+    problems.push('detailed_description 缺少人物调度：必须写明镜首站位/家具参照物方位/是否已在画内，或未在画内时写明入画时间点和方向（例如“00:01.200 从画面左侧入画”）')
+  }
+  if (!actionRe.test(detailed)) {
+    problems.push('detailed_description 缺少动作节点：至少写清走位/姿势/朝向/道具交互/对白之一；若有位移，再补起点、终点与时间点')
+  }
+  return problems
 }
 
 const SHOT_TIME_RE = /^\d{1,2}:\d{2}\.\d{3}\s*[–\-~—]\s*\d{1,2}:\d{2}\.\d{3}$/
@@ -480,29 +686,44 @@ export function shotPromptProblems(prompt: string, hasRefs: boolean): string[] {
     if (subjectDefs.length === 0) problems.push('subject_definitions 至少要有 1 行 <Subject k> 是 <Picture k> 中的…')
     const seen = new Set<number>()
     subjectDefs.forEach((line, i) => {
-      const m = /^<Subject\s+(\d+)>\s*是\s*<Picture\s+(\d+)>\s*中的(角色|场景|道具)([^。]+)。(.*)$/.exec(line)
-      if (!m) {
+      let sn = 0
+      let pn = 0
+      let type = ''
+      let name = ''
+      let tail = ''
+      const zh = /^<Subject\s+(\d+)>\s*是\s*<Picture\s+(\d+)>\s*中的(角色|场景|道具)([^。]+)。(.*)$/.exec(line)
+      const en = !zh
+        ? /^<Subject\s+(\d+)>\s+is\s+(?:the\s+)?(character|scene|prop)\b(?:\s+of)?\s+([\s\S]+?)\s+in\s+<Picture\s+(\d+)>\s*[,.]?\s*(.*)$/i.exec(line)
+        : null
+      if (zh) {
+        sn = Number(zh[1]); pn = Number(zh[2]); type = zh[3]; name = zh[4].trim(); tail = zh[5].trim()
+      } else if (en) {
+        sn = Number(en[1]); pn = Number(en[4]); name = en[3].replace(/^the\s+/i, '').trim(); tail = en[5].trim()
+        type = en[2].toLowerCase() === 'character' ? '角色' : en[2].toLowerCase() === 'scene' ? '场景' : '道具'
+      }
+      if (!zh && !en) {
         problems.push(`subject_definitions 第 ${i + 1} 行不符合固定句式：<Subject k> 是 <Picture k> 中的角色/场景/道具<名称>。…`)
         return
       }
-      const sn = Number(m[1])
-      const pn = Number(m[2])
-      const type = m[3]
-      const name = m[4].trim()
-      const tail = m[5].trim()
       if (sn !== pn) problems.push(`subject_definitions 第 ${i + 1} 行 <Subject ${sn}> 与 <Picture ${pn}> 编号不一致`)
       if (!Number.isFinite(sn) || sn < 1) return
       if (seen.has(sn)) problems.push(`subject_definitions 里 <Subject ${sn}> 重复`)
       seen.add(sn)
       definedSubjects.set(sn, { type, name })
       if (type === '角色') {
-        if (!tail.includes('只锁这个角色的外貌和服装')) problems.push(`subject_definitions 第 ${i + 1} 行（角色）缺少固定句“只锁这个角色的外貌和服装。”`)
+        const zhOk = tail.includes('只锁这个角色的外貌和服装')
+        const enOk = /\bonly lock\b|locked to\s+(?:her|his|their|its)\s+specific\s+appearance|appearance,\s*face/i.test(tail)
+        if (!zhOk && !enOk) problems.push(`subject_definitions 第 ${i + 1} 行（角色）缺少“只锁外貌/服装”或英文 locked to appearance 锁定说明`)
       } else if (type === '场景') {
-        if (!tail.includes('这是这个分镜里用到的场景图') || !tail.includes('成片的空间和布景以这张图为准')) {
-          problems.push(`subject_definitions 第 ${i + 1} 行（场景）缺少固定句“这是这个分镜里用到的场景图，成片的空间和布景以这张图为准。”`)
+        const zhOk = tail.includes('这是这个分镜里用到的场景图') && tail.includes('成片的空间和布景以这张图为准')
+        const enOk = /spatial and set dressing reference|set dressing reference|scene reference|spatial reference|definitive spatial/i.test(tail)
+        if (!zhOk && !enOk) {
+          problems.push(`subject_definitions 第 ${i + 1} 行（场景）缺少场景空间/布景以参考图为准的说明`)
         }
       } else if (type === '道具') {
-        if (!tail.includes('只锁这件道具的外形')) problems.push(`subject_definitions 第 ${i + 1} 行（道具）缺少固定句“只锁这件道具的外形。”`)
+        const zhOk = tail.includes('只锁这件道具的外形')
+        const enOk = /locked to\s+its\s+specific\s+(?:exterior\s+)?(?:shape|appearance|form|design)|prop reference/i.test(tail)
+        if (!zhOk && !enOk) problems.push(`subject_definitions 第 ${i + 1} 行（道具）缺少“只锁外形”或英文 locked to shape/appearance 锁定说明`)
       }
     })
     const nums = [...seen].sort((a, b) => a - b)
@@ -528,10 +749,11 @@ export function shotPromptProblems(prompt: string, hasRefs: boolean): string[] {
         continue
       }
       const line = lines[0]
-      if (!/\(appears in \[Shot[^)]*\):\s*fully_preserved\s*-\s*.+锁定为\s*<Picture\s+\d+>。?$/.test(line)) {
-        problems.push(`retention_analysis 的 <Subject ${n}> 行不符合：“<Subject ${n}> (appears in [Shot 1]): fully_preserved - …锁定为 <Picture ${n}>。”`)
-      } else if (!new RegExp(`锁定为\\s*<Picture\\s+${n}>`).test(line)) {
-        problems.push(`retention_analysis 的 <Subject ${n}> 应锁定为 <Picture ${n}>`)
+      const prefixRe = new RegExp(`^<Subject\\s+${n}>\\s*\\(appears in \\[Shot[^)]*\\):\\s*fully_preserved\\s*-\\s*.+`, 'i')
+      const pictureRe = new RegExp(`<Picture\\s+${n}>`, 'i')
+      const lockRe = /锁定为|locked\s+(?:to|as)|matched\s+to|strictly matched|preserved\s+from|reference\s+image/i
+      if (!prefixRe.test(line) || !pictureRe.test(line) || !lockRe.test(line)) {
+        problems.push(`retention_analysis 的 <Subject ${n}> 行不符合：“<Subject ${n}> (appears in [Shot 1]): fully_preserved - …锁定为/locked to <Picture ${n}>。”`)
       }
     }
   } else {
@@ -540,16 +762,22 @@ export function shotPromptProblems(prompt: string, hasRefs: boolean): string[] {
     if (subjectDefs.length === 0) problems.push('subject_definitions 至少要有 1 行 <Subject k> 是角色/场景/道具…，文字约束：…')
     const seen = new Set<number>()
     subjectDefs.forEach((line, i) => {
-      const m = /^<Subject\s+(\d+)>\s*是(角色|场景|道具)([^，,]+)[，,]\s*文字约束[：:]\s*(.+)$/.exec(line)
-      if (!m) {
+      const zh = /^<Subject\s+(\d+)>\s*是(角色|场景|道具)([^，,]+)[，,]\s*文字约束[：:]\s*(.+)$/.exec(line)
+      const en = !zh
+        ? /^<Subject\s+(\d+)>\s+(?:is\s+)?(?:a\s+)?(character|scene|prop)\b(?:\s+of)?[，,:：]?\s*(.+)$/i.exec(line)
+        : null
+      if (!zh && !en) {
         problems.push(`subject_definitions 第 ${i + 1} 行不符合文字约束句式：<Subject k> 是角色/场景/道具<名称>，文字约束：<…>。`)
         return
       }
-      const n = Number(m[1])
+      const n = Number((zh ?? en)![1])
+      const rawType = (zh ?? en)![2]
+      const type = rawType === 'character' ? '角色' : rawType === 'scene' ? '场景' : rawType === 'prop' ? '道具' : rawType
+      const name = zh ? zh[3].trim() : (en?.[3] ?? '').trim()
       if (!Number.isFinite(n) || n < 1) return
       if (seen.has(n)) problems.push(`subject_definitions 里 <Subject ${n}> 重复`)
       seen.add(n)
-      definedSubjects.set(n, { type: m[2], name: m[3].trim() })
+      definedSubjects.set(n, { type, name })
     })
     const nums = [...seen].sort((a, b) => a - b)
     for (let i = 0; i < nums.length; i += 1) {
@@ -569,8 +797,11 @@ export function shotPromptProblems(prompt: string, hasRefs: boolean): string[] {
         continue
       }
       const line = lines[0]
-      if (!/\(appears in \[Shot[^)]*\):\s*fully_preserved\s*-\s*.+。?$/.test(line) || !line.includes('按文字约束保持')) {
-        problems.push(`retention_analysis 的 <Subject ${n}> 行应符合：“<Subject ${n}> (appears in [Shot 1]): fully_preserved - 按文字约束保持…。”`)
+      const prefixOk = /\(appears in \[Shot[^)]*\):\s*fully_preserved\s*-\s*.+/i.test(line)
+      const constraintOk = line.includes('按文字约束保持')
+        || /text constraint|according to (?:the )?text|consistent with (?:the )?(?:text )?description|preserve(?:d)? (?:identity|appearance|features)/i.test(line)
+      if (!prefixOk || !constraintOk) {
+        problems.push(`retention_analysis 的 <Subject ${n}> 行应符合：“<Subject ${n}> (appears in [Shot 1]): fully_preserved - 按文字约束保持/英文等价描述…。”`)
       }
     }
   }
@@ -609,6 +840,61 @@ export function parseShots(text: string): DramaShots {
   return { episodes: out }
 }
 
+export function parseScript(text: string): DramaScript {
+  const trimmed = text.trim()
+  // 剧本阶段允许直接粘贴纯文本；只有看起来像 JSON 却解析失败时才报 JSON 错误。
+  if (trimmed && !trimmed.startsWith('{')) {
+    return { episodes: [{ no: 1, title: '第 1 集', text: trimmed }] }
+  }
+  const o = parseJsonObject(text, '剧本')
+  const eps = Array.isArray(o.episodes) ? o.episodes : []
+  const episodes: DramaScriptEpisode[] = eps.map((raw, i) => {
+    const e = (raw ?? {}) as Record<string, unknown>
+    return {
+      no: Number.isFinite(Number(e.no)) ? Number(e.no) : i + 1,
+      title: String(e.title ?? '').trim() || undefined,
+      text: String(e.text ?? e.script ?? e.content ?? '').trim()
+    }
+  }).filter((e) => e.text)
+  if (!episodes.length) throw new Error('剧本缺少 episodes[].text')
+  return { episodes }
+}
+
+export function parseCinema(text: string): DramaCinema {
+  const o = parseJsonObject(text, '镜头语言')
+  const eps = Array.isArray(o.episodes) ? o.episodes : []
+  const episodes: CinemaEpisode[] = []
+  for (const [i, raw] of eps.entries()) {
+    if (!raw || typeof raw !== 'object') continue
+    const e = raw as Record<string, unknown>
+    const shotsRaw = Array.isArray(e.shots) ? e.shots : []
+    const shots: CinemaShot[] = []
+    for (const [j, sraw] of shotsRaw.entries()) {
+      if (!sraw || typeof sraw !== 'object') continue
+      const s = sraw as Record<string, unknown>
+      const id = String(s.id ?? '').trim() || `e${Number(e.no) || i + 1}s${String(j + 1).padStart(2, '0')}`
+      const sec = Number(s.seconds)
+      shots.push({
+        id,
+        seconds: Number.isFinite(sec) ? Math.round(sec) : 0,
+        title: String(s.title ?? '').trim() || undefined,
+        shotSize: String(s.shotSize ?? s.景别 ?? '').trim() || undefined,
+        camera: String(s.camera ?? s.运镜 ?? '').trim() || undefined,
+        composition: String(s.composition ?? s.构图 ?? '').trim() || undefined,
+        focus: String(s.focus ?? s.焦点 ?? '').trim() || undefined,
+        blocking: String(s.blocking ?? s.站位 ?? '').trim() || undefined,
+        action: String(s.action ?? s.动作 ?? '').trim() || undefined,
+        dialogue: String(s.dialogue ?? s.台词 ?? '').trim() || undefined,
+        transition: String(s.transition ?? s.衔接 ?? '').trim() || undefined,
+        continuity: String(s.continuity ?? s.连续性 ?? '').trim() || undefined
+      })
+    }
+    if (shots.length) episodes.push({ no: Number.isFinite(Number(e.no)) ? Number(e.no) : i + 1, title: String(e.title ?? '').trim() || undefined, shots })
+  }
+  if (!episodes.length) throw new Error('镜头语言缺少 episodes[].shots')
+  return { episodes }
+}
+
 const clampTitle = (s: string, n: number): string => [...String(s ?? '').trim()].slice(0, n).join('')
 const safeKey = (s: string): string => String(s ?? '').replace(/[^a-zA-Z0-9_]/g, '_').replace(/^_+|_+$/g, '') || 'x'
 
@@ -620,6 +906,7 @@ export interface DramaGraphResult {
   nodeCount: number
   edgeCount: number
   errors: string[]
+  warnings: string[]
 }
 
 /**
@@ -633,6 +920,7 @@ export function buildDramaGraphOp(brief: DramaBrief, outline: DramaOutline, asse
   const nodes: GraphNodeSpec[] = []
   const edges: GraphEdgeSpec[] = []
   const errors: string[] = []
+  const warnings: string[] = []
   const usedKeys = new Set<string>()
   const uniq = (base: string): string => {
     let k = base.slice(0, 24)
@@ -702,13 +990,14 @@ export function buildDramaGraphOp(brief: DramaBrief, outline: DramaOutline, asse
   }
   for (const a of assets) {
     if (usedAssets.has(String(a.id))) continue
-    errors.push(`资产 ${a.id}「${a.name || ''}」(${TYPE_LABEL[a.type] || a.type}) 没有被任何分镜的 asset_refs 引用 → 图片节点没有连线（孤立节点）；请在某个分镜的 asset_refs 里引用它，或从资产清单里删掉它`)
+    warnings.push(`资产 ${a.id}「${a.name || ''}」(${TYPE_LABEL[a.type] || a.type}) 没有被任何分镜引用；铺画布时仍会创建资产图节点，但不会连到分镜。可在分镜页补排剧情、手动补 asset_refs，或从资产清单删除。`)
   }
   return {
     op: { op: 'create_graph', nodes, edges, layout: 'flow' },
     nodeCount: nodes.length,
     edgeCount: edges.length,
-    errors: [...new Set(errors)]
+    errors: [...new Set(errors)],
+    warnings: [...new Set(warnings)]
   }
 }
 

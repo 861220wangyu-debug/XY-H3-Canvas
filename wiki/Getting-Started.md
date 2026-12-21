@@ -70,8 +70,8 @@ It installs a `sitecustomize.py` in the Tela venv (without modifying Studio sour
 Open **Settings → 版本更新 (Updates)** and use the **H3-Canvas 画布本体 (H3-Canvas app)** update card:
 
 1. Click the check button. The zip distribution compares its installed version with the latest GitHub Release; source checkouts compare the local commit with `main`.
-2. When a newer release exists, click **Update and restart**. In the zip distribution the canvas downloads the new archive in-app (a progress bar shows download progress), verifies that it is a zip, exits, replaces the program files, and relaunches automatically. Projects and settings in `%APPDATA%\H3-Canvas` are untouched; existing extras such as user models under `tela\models` are preserved.
-3. A backup of the previous `app.asar` and executable is stored under `%APPDATA%\H3-Canvas\updates\backup-before-<version>`. The update log is `%APPDATA%\H3-Canvas\app-update.log`.
+2. When a newer release exists, click **Update and restart**. In the zip distribution the canvas downloads the new archive in-app (a progress bar shows download progress), verifies that it is a zip, exits, cleanly replaces the program files (stale files from the previous version are discarded), and relaunches automatically. No backup of the previous version is kept and there is no rollback.
+3. User data is preserved: projects, settings, assets and logs under `%APPDATA%\H3-Canvas`; user models under `tela\models`; generated outputs under `tela\outputs`; and `tela\studio_config.json`. The update log is `%APPDATA%\H3-Canvas\app-update.log`.
 4. In source mode the same button pulls `main`, rebuilds with electron-vite and restarts the app.
 5. Release notes are published only on the version download page (Releases) and list only user-visible changes compared with the previous version.
 

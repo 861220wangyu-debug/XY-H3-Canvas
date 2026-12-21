@@ -38,7 +38,7 @@ export interface TelaVideoRequest {
   audio_file?: string
   audio_mode?: 'generate' | 'forced' | 'custom_file' | 'none'
   /** 分镜多段（shots）：每镜独立提示词与时长，Tela 按顺序接龙 */
-  shots?: Array<{ prompt: string; seconds?: number; frames?: number; seed?: number; cfg?: number; chain?: boolean }>
+  shots?: Array<{ prompt: string; seconds?: number; frames?: number; seed?: number; cfg?: number; chain?: boolean; ref?: string[] }>
   shots_follow_first?: boolean
   /** 局部重绘（inpaint）：原图 + 遮罩 */
   canvas_path?: string

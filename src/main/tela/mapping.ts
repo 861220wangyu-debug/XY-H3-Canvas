@@ -4,6 +4,8 @@ import type { NodeGen } from '@shared/types'
 export interface RefBundle {
   images: string[]
   audio?: string
+  /** 多条参考音频（multiref / shots 时并入 ref_items，对应 <Audio 1..N>） */
+  audios?: string[]
   video?: string
   /** 续拍首帧软锁（已上传到 Tela 的路径）：多参考路线没有 first_frame 字段，走 extra_args 追加 */
   firstFrame?: string
@@ -289,6 +291,24 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
       delete out.lora2_strength
     }
   }
+  // 多分镜面板允许保留空行用于继续编辑；提交前统一丢掉空文件名并归一强度。
+  if (Array.isArray(out.extra_loras)) {
+    const extras = out.extra_loras
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+      .map((item) => {
+        const file = typeof item.file === 'string' ? item.file.trim() : ''
+        if (!file) return null
+        const strength = Number(item.strength)
+        return {
+          file,
+          strength: Number.isFinite(strength) ? Math.max(0, Math.min(2, strength)) : 1,
+          ...(typeof item.mode === 'string' && item.mode.trim() ? { mode: item.mode.trim() } : {})
+        }
+      })
+      .filter((item): item is { file: string; strength: number; mode?: string } => !!item)
+    if (extras.length) out.extra_loras = extras
+    else delete out.extra_loras
+  }
   return out
 }
 
@@ -319,6 +339,10 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     body.last_frame = refImages[1] ?? ''
   } else if (submode === 'dub' || submode === 'extend') {
     // 配音 / 续写只吃一片底片：参考图一律不派发，否则引擎会把它当首帧把原片画面改写掉
+  } else if (submode === 'shots') {
+    // 多分镜（Storyboard）：保留 shots 子模式，全局参考图仍走 ref_items；不能因为参考图 >1 被改写成 multiref
+    body.ref_items = refImages.slice(0, 9)
+    if (refImages[0]) body.ref_image = refImages[0]
   } else if (submode === 'multiref' || images.length > 1) {
     submode = 'multiref'
     body.ref_items = refImages.slice(0, 9)
@@ -355,8 +379,12 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     if (gen.extendNoAudio) body.extend_no_audio = true
     if (gen.extendSoft) body.extend_soft = true
   }
+  if (Array.isArray(refs.audios) && refs.audios.length && (submode === 'multiref' || submode === 'shots')) {
+    // 多条参考音频（<Audio 1..N>）：Studio 的 multiref / shots 解析 ref_items 里的音频路径
+    body.ref_items = [...(body.ref_items ?? []), ...refs.audios.filter(Boolean)].slice(0, 25)
+  }
   if (refs.video && submode !== 'dub' && submode !== 'extend') {
-    // 上游视频作为参考素材：多参考（multiref）和文生（standard）都要带，否则连进来的视频被静默丢掉
+    // 上游视频作为参考素材：多参考（multiref）、多分镜（shots）和文生（standard）都要带，否则连进来的视频被静默丢掉
     body.ref_items = [...(body.ref_items ?? []), refs.video]
   }
   // 分镜多段：Tela 的 shots 是 [{prompt, seconds}]；不给数据时后端会直接报「至少需要 1 个分镜」，
@@ -372,7 +400,12 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     // 「检测切镜」写入的 shotsPlan 带真实镜头长度；没有就用均分
     const plan = Array.isArray(gen.shotsPlan) && gen.shotsPlan.length ? gen.shotsPlan : null
     const all = plan
-      ? plan.map((s, i) => ({ prompt: base[i] ?? base[0], seconds: Math.max(1, Number(s.seconds) || per) }))
+      ? plan.map((s, i) => ({
+          prompt: (typeof s.prompt === 'string' && s.prompt.trim()) || base[i] || base[0],
+          seconds: Math.max(1, Number(s.seconds) || per),
+          ...(typeof s.chain === 'boolean' ? { chain: s.chain } : {}),
+          ...(Array.isArray(s.ref) && s.ref.length ? { ref: s.ref } : {})
+        }))
       : base.map((p) => ({ prompt: p, seconds: Math.max(1, per) }))
     // 单镜重抽：只把选中的那一镜交给后端（同一条底层链路，不改子模式，避免被当成新序列）
     const only = Number(gen.shotOnly ?? 0)

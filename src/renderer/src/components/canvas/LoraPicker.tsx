@@ -77,6 +77,7 @@ export function LoraPicker({
   details,
   noneLabel = '不使用 LoRA（不挂载）',
   leadingOption,
+  extraOption,
   disabled = false,
   onChange
 }: {
@@ -87,6 +88,8 @@ export function LoraPicker({
   noneLabel?: string
   /** 替换第一项（例如换人节点的“自动匹配推荐 LoRA”/“Remake 不用 LoRA”）；不传时第一项为空值 noneLabel */
   leadingOption?: { value: string; label: string }
+  /** 在首项之后追加一个额外选项（如主 LoRA 同时需要“自动匹配”和“不使用”） */
+  extraOption?: { value: string; label: string }
   disabled?: boolean
   onChange: (v: string) => void
 }): JSX.Element {
@@ -113,6 +116,7 @@ export function LoraPicker({
 
   const labelOf = (v: string): string => {
     if (leadingOption && v === leadingOption.value) return leadingOption.label
+    if (extraOption && v === extraOption.value) return extraOption.label
     return v && !loras.includes(v) ? (LORA_LABELS[v] ?? `${v}（配方）`) : v
   }
 
@@ -121,12 +125,13 @@ export function LoraPicker({
     const out: Array<{ value: string; label: string }> = [
       leadingOption ? { value: leadValue, label: leadLabel } : { value: '', label: noneLabel }
     ]
-    if (value && value !== leadValue && !loras.includes(value)) {
+    if (extraOption && !out.some((e) => e.value === extraOption.value)) out.push({ value: extraOption.value, label: extraOption.label })
+    if (value && value !== leadValue && value !== extraOption?.value && !loras.includes(value)) {
       out.push({ value, label: LORA_LABELS[value] ?? `${value}（配方）` })
     }
     for (const v of loras) out.push({ value: v, label: v })
     return out
-  }, [loras, value, noneLabel, leadValue, leadLabel, leadingOption])
+  }, [loras, value, noneLabel, leadValue, leadLabel, leadingOption, extraOption])
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase()

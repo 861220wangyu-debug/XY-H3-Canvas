@@ -21,6 +21,8 @@ export interface MentionCandidate {
   label: string
   /** 素材本地路径（image/video 用），audio/text 为空 */
   path?: string
+  /** H3 模式：chip 对应的固定引用标签，如 <Picture 1> / <Audio 1> */
+  tag?: string
   /** 是否已连线到本节点（决定下拉分组） */
   connected: boolean
 }
@@ -30,6 +32,8 @@ export interface MentionChip {
   type: MentionType
   label: string
   path?: string
+  /** H3 模式：固定引用标签，如 <Picture 1> / <Audio 1> */
+  tag?: string
 }
 
 const TYPE_META: Record<MentionType, { label: string; icon: string; ph: string }> = {
@@ -42,7 +46,7 @@ const TYPE_META: Record<MentionType, { label: string; icon: string; ph: string }
 const PLACEHOLDER_RE = /\{\{(Image|Video|Audio|Mixed)\s+(\d+)\}\}/g
 
 /** chip 序列化 → 占位符提示词（LibTV mentionUtils 语义：占位符序号 = chip 在文本中的出现顺序） */
-export function serializePrompt(root: HTMLElement | null): { text: string; chips: MentionChip[] } {
+export function serializePrompt(root: HTMLElement | null, chipMode: 'placeholder' | 'h3' = 'placeholder'): { text: string; chips: MentionChip[] } {
   const chips: MentionChip[] = []
   if (!root) return { text: '', chips }
   const walk = (node: Node): void => {
@@ -56,6 +60,7 @@ export function serializePrompt(root: HTMLElement | null): { text: string; chips
           label: el.dataset.mentionLabel ?? ''
         }
         if (el.dataset.mentionPath) chip.path = el.dataset.mentionPath
+        if (el.dataset.mentionTag) chip.tag = el.dataset.mentionTag
         chips.push(chip)
         return
       }
@@ -63,9 +68,14 @@ export function serializePrompt(root: HTMLElement | null): { text: string; chips
     })
   }
   walk(root)
-  // 逐字对账：占位符按 chip 的出现顺序编号
+  // 逐字对账：占位符按 chip 的出现顺序编号；H3 模式输出固定标签（<Picture N> / <Audio N>）
   let idx = 0
-  const text = serializeText(root, () => `${TYPE_META[chips[idx]?.type ?? 'image'].ph} ${idx++}`)
+  const text = serializeText(root, () => {
+    const chip = chips[idx]
+    idx += 1
+    if (chipMode === 'h3') return chip?.tag || ''
+    return `${TYPE_META[chip?.type ?? 'image'].ph} ${idx - 1}`
+  })
   return { text, chips }
 }
 
@@ -91,8 +101,28 @@ function serializeText(node: Node, ph: () => string): string {
 }
 
 /** 从已存提示词+chips 还原编辑器 DOM（载入历史节点用） */
-export function buildEditorContent(prompt: string, chips: MentionChip[]): Array<HTMLSpanElement | string> {
+export function buildEditorContent(prompt: string, chips: MentionChip[], chipMode: 'placeholder' | 'h3' = 'placeholder'): Array<HTMLSpanElement | string> {
   const parts: Array<HTMLSpanElement | string> = []
+  if (chipMode === 'h3') {
+    // H3 提示词里的 <Picture N> / <Audio N> 直接显示为带缩略图的行内 chip；未添加的编号保持原文本
+    let last = 0
+    let chipIdx = 0
+    for (const m of prompt.matchAll(/<(?:Picture|Audio)\s+\d+>/g)) {
+      const start = m.index ?? 0
+      if (start > last) parts.push(prompt.slice(last, start))
+      const tag = m[0]
+      const chip = chips.find((c) => c.tag === tag)
+      if (chip) {
+        parts.push(makeChip({ ...chip, tag, index: chipIdx }))
+        chipIdx += 1
+      } else {
+        parts.push(tag)
+      }
+      last = start + tag.length
+    }
+    if (last < prompt.length) parts.push(prompt.slice(last))
+    return parts
+  }
   let last = 0
   let chipIdx = 0
   for (const m of prompt.matchAll(PLACEHOLDER_RE)) {
@@ -194,7 +224,9 @@ function makeChip(chip: MentionChip & { index: number }): HTMLSpanElement {
   el.dataset.mentionLabel = chip.label
   el.dataset.mentionIndex = String(chip.index)
   if (chip.path) el.dataset.mentionPath = chip.path
+  if (chip.tag) el.dataset.mentionTag = chip.tag
   el.dataset.draggableMention = 'true'
+  if (chip.tag) el.title = `${chip.tag} ${chip.label}`
   if (chip.type === 'audio') {
     const note = document.createElement('span')
     note.className = 'flex h-4 w-4 items-center justify-center rounded bg-violet-500/80 text-[9px] text-white'
@@ -213,8 +245,8 @@ function makeChip(chip: MentionChip & { index: number }): HTMLSpanElement {
     el.appendChild(ic)
   }
   const name = document.createElement('span')
-  name.className = 'max-w-[110px] truncate pr-1'
-  name.textContent = chip.label
+  name.className = 'max-w-[150px] truncate pr-1'
+  name.textContent = chip.tag ? `${chip.tag} ${chip.label}` : chip.label
   el.appendChild(name)
   return el
 }
@@ -230,7 +262,10 @@ export function PromptEditor({
   minRows = 2,
   maxRows = 5,
   onEdit,
-  fill = false
+  fill = false,
+  chipMode = 'placeholder',
+  connectedLabel = '已引用',
+  emptyHint = '暂无可引用资产，请连入后操作'
 }: {
   /** 已序列化提示词（含 {{...}} 占位符） */
   value: string
@@ -247,6 +282,10 @@ export function PromptEditor({
   onEdit?: () => void
   /** 撑满父容器高度（叠层大编辑器里用），忽略 minRows/maxRows */
   fill?: boolean
+  /** placeholder = 画布现有 {{Image N}} 序列化；h3 = Workbench 固定引用标签 <Picture N> / <Audio N> 行内缩略图 chip */
+  chipMode?: 'placeholder' | 'h3'
+  connectedLabel?: string
+  emptyHint?: string
 }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
@@ -295,20 +334,20 @@ export function PromptEditor({
     const el = ref.current
     if (!el) return
     if (restoring.current) return
-    const { text } = serializePrompt(el)
+    const { text } = serializePrompt(el, chipMode)
     if (text === value) return
     // 上层 value 落后于输入（防抖窗口内）：DOM 已经是更新的内容，别用旧值把 DOM 重刷掉（会丢光标）
     if (el === document.activeElement && text === lastSent.current) return
     restoring.current = true
     el.innerHTML = ''
-    buildEditorContent(value, chips).forEach((p) => {
+    buildEditorContent(value, chips, chipMode).forEach((p) => {
       if (typeof p === 'string') appendTextWithBreaks(el, p)
       else el.appendChild(p)
     })
     if (!value) el.appendChild(document.createElement('br'))
     restoring.current = false
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value])
+  }, [value, chips, chipMode])
 
   // 已连线候选 = connected；@ 触发
   /** 一次最多渲染多少条候选：素材库里可能有几百个文件，全量挂缩略图/视频会让下拉打开就卡住 */
@@ -340,7 +379,7 @@ export function PromptEditor({
 
   /** 序列化当前 DOM；immediate=true 立即回写（插入 chip / 换行 / 粘贴 / 失焦），否则防抖 160ms */
   const syncOut = (immediate = false): void => {
-    const { text, chips: cs } = serializePrompt(ref.current)
+    const { text, chips: cs } = serializePrompt(ref.current, chipMode)
     if (text === lastSent.current && pending.current === null) return
     pending.current = { text, chips: cs }
     if (immediate) flush()
@@ -379,7 +418,7 @@ export function PromptEditor({
         range.collapse(true)
       }
     }
-    const idx = serializePrompt(el).chips.length
+    const idx = serializePrompt(el, chipMode).chips.length
     const chipEl = makeChip({ ...c, index: idx })
     range.insertNode(chipEl)
     // chip 后补一个空格并把光标放其后
@@ -521,7 +560,7 @@ export function PromptEditor({
           style={anchor.up ? { left: anchor.left, bottom: anchor.offset } : { left: anchor.left, top: anchor.offset }}
           className="fade-up absolute z-[75] max-h-[240px] w-[240px] overflow-auto rounded-xl border border-white/10 bg-[#202020] p-1 shadow-2xl"
         >
-          {grouped.connected.length > 0 && <div className="px-2 pb-1 pt-1 text-[10.5px] text-white/30">已引用</div>}
+          {grouped.connected.length > 0 && <div className="px-2 pb-1 pt-1 text-[10.5px] text-white/30">{connectedLabel}</div>}
           {grouped.connected.map((c, i) => (
             <AtItem key={c.nodeId + i} c={c} active={sel === i} thumb={i < 12} onPick={() => insertChip(c)} onHover={() => setSel(i)} />
           ))}
@@ -539,7 +578,7 @@ export function PromptEditor({
           {grouped.hidden > 0 && (
             <div className="px-2 py-1.5 text-center text-[10.5px] text-white/30">还有 {grouped.hidden} 个 · 输入关键词继续筛选</div>
           )}
-          {!flat.length && <div className="px-2 py-4 text-center text-[11.5px] text-white/35">暂无可引用资产，请连入后操作</div>}
+          {!flat.length && <div className="px-2 py-4 text-center text-[11.5px] text-white/35">{emptyHint}</div>}
           <div className="border-t border-white/[0.06] px-2 py-1.5 text-[10px] text-white/25">↑↓ 选择 · Enter/Tab 插入 · Shift+Tab 全部</div>
         </div>
       )}

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult, type TelaNotice } from '@shared/ipc'
+import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs, type TelaLastFrameResult, type TelaTailFramesResult, type TelaNotice } from '@shared/ipc'
 import type {
   Asset,
   AppConfig,
@@ -129,6 +129,9 @@ const api = {
     /** 抽视频最后一帧（落项目资产），用于「尾帧续拍」 */
     lastFrame: (args: { projectId: string; videoPath: string }): Promise<TelaLastFrameResult> =>
       ipcRenderer.invoke(IPC.telaLastFrame, args),
+    /** 抽取上一镜最后 22/5 帧为裁剪片段，作为 Tela 原生 --extend 抽帧续接的输入 clip */
+    tailFrames: (args: { projectId: string; videoPath: string; frames: 5 | 22 }): Promise<TelaTailFramesResult> =>
+      ipcRenderer.invoke(IPC.telaTailFrames, args),
     /** 保存局部重绘遮罩（dataURL → 项目内 PNG），返回绝对路径 */
     saveMask: (args: { projectId: string; dataUrl: string }): Promise<{ ok: boolean; path: string }> =>
       ipcRenderer.invoke(IPC.telaSaveMask, args),
@@ -187,6 +190,42 @@ const api = {
       return () => ipcRenderer.removeListener(IPC.telaEvent, handler)
     }
   },
+  director: {
+    /** 白模预演视频导出：renderer 用 MediaRecorder 录下 WebGL 画布为 WebM，主进程转码 MP4 并写入项目资产 */
+    exportPreviz: (args: { projectId: string; fileName?: string; webmBase64: string }): Promise<{ ok: boolean; path?: string; assetId?: string; error?: string }> =>
+      ipcRenderer.invoke(IPC.directorExport, args),
+    /** 保存导入/转换后的 360 全景图到项目素材库 */
+    savePanorama: (args: { projectId: string; fileName?: string; dataUrl: string }): Promise<{ ok: boolean; path?: string; assetId?: string; error?: string }> =>
+      ipcRenderer.invoke(IPC.directorSavePanorama, args)
+  },
+  truman: {
+    loadScene: (projectId: string, shotId: string): Promise<{ ok: boolean; document?: unknown; error?: string }> =>
+      ipcRenderer.invoke(IPC.trumanLoadScene, projectId, shotId),
+    saveScene: (
+      projectId: string,
+      shotId: string,
+      args: import('@shared/ipc').TrumanSaveSceneArgs
+    ): Promise<{ ok: boolean; fileCount?: number; error?: string }> =>
+      ipcRenderer.invoke(IPC.trumanSaveScene, projectId, shotId, args),
+    saveSceneSync: (
+      projectId: string,
+      shotId: string,
+      args: import('@shared/ipc').TrumanSaveSceneArgs
+    ): { ok: boolean; error?: string } =>
+      ipcRenderer.sendSync(IPC.trumanSaveSceneSync, projectId, shotId, args),
+    readAsset: (
+      projectId: string,
+      shotId: string,
+      relativePath: string
+    ): Promise<{ ok: boolean; data?: Uint8Array; error?: string }> =>
+      ipcRenderer.invoke(IPC.trumanReadAsset, projectId, shotId, relativePath),
+    exportBundle: (
+      projectId: string,
+      shotId: string,
+      args: import('@shared/ipc').TrumanExportBundleArgs
+    ): Promise<import('@shared/ipc').TrumanExportResult & { error?: string }> =>
+      ipcRenderer.invoke(IPC.trumanExportBundle, projectId, shotId, args)
+  },
   project: {
     list: (): Promise<Project[]> => ipcRenderer.invoke(IPC.projectList),
     create: (name: string): Promise<Project> => ipcRenderer.invoke(IPC.projectCreate, name),
@@ -226,8 +265,11 @@ const api = {
   system: {
     open: (target: string): Promise<boolean> => ipcRenderer.invoke(IPC.shellOpen, target),
     showItem: (target: string): Promise<boolean> => ipcRenderer.invoke(IPC.shellShowItem, target),
-    openFile: (opts?: { filters?: { name: string; extensions: string[] }[]; multi?: boolean }): Promise<string[]> =>
+    openFile: (opts?: { filters?: { name: string; extensions: string[] }[]; multi?: boolean; defaultPath?: string }): Promise<string[]> =>
       ipcRenderer.invoke(IPC.dialogOpenFile, opts ?? {}),
+    /** 短剧工厂分镜 JSON 默认目录（文档\\H3-Canvas\\storyboards，自动创建） */
+    storyboardDir: (): Promise<string> => ipcRenderer.invoke(IPC.storyboardDir),
+    writeText: (filePath: string, text: string): Promise<boolean> => ipcRenderer.invoke(IPC.fileWriteText, filePath, text),
     saveFile: (opts?: { defaultPath?: string; filters?: { name: string; extensions: string[] }[] }): Promise<string | null> =>
       ipcRenderer.invoke(IPC.dialogSaveFile, opts ?? {}),
     pickDirectory: (): Promise<string | null> => ipcRenderer.invoke(IPC.dialogDirectory),

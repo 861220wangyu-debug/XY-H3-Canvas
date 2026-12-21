@@ -209,7 +209,7 @@ export interface NodeGen {
   /** 分镜只重跑第 N 镜（0 = 全部） */
   shotOnly?: number
   /** 分镜计划（秒/镜），由「检测切镜」写入；提示词仍按 || 逐镜拆分 */
-  shotsPlan?: Array<{ seconds: number }>
+  shotsPlan?: Array<{ seconds: number; prompt?: string; chain?: boolean; ref?: string[] }>
   /**
    * 首帧软锁（续拍用）：把这张图的绝对路径以 `--first-frame` 追加到 CLI。
    * Ref2VA / 多参考路线没有原生 first_frame 字段，只能这样把「上一镜尾帧」送进去，

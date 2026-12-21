@@ -197,7 +197,8 @@ export function TelaParams({
       .catch(() => setRecipes([]))
   }, [backend, isVideo])
 
-  const submodes = isVideo ? VIDEO_SUBMODES : IMAGE_SUBMODES
+  // 多分镜统一走「首页 → 多分镜工作台」；旧 shots 入口隐藏，历史节点仍可按原 submode 显示/读取
+  const submodes = isVideo ? VIDEO_SUBMODES.filter((s) => s.id !== 'shots' || gen.submode === 'shots') : IMAGE_SUBMODES
   const mps = isVideo ? VIDEO_MPS : IMAGE_MPS
   /**
    * 像素档兜底：图片只有 4mp/8mp/16mp（后端 IMAGE_SIZE_MAP 就这么三档），

@@ -16,7 +16,15 @@ import {
   protocol,
   shell
 } from 'electron'
-import { IPC, type ChatEvent, type ComfyEvent, type TelaEvent, type TelaGenerateArgs } from '@shared/ipc'
+import {
+  IPC,
+  type ChatEvent,
+  type ComfyEvent,
+  type TelaEvent,
+  type TelaGenerateArgs,
+  type TrumanExportBundleArgs,
+  type TrumanSaveSceneArgs
+} from '@shared/ipc'
 import type { Asset, AppConfig, ChatRequest, GenerationImageRequest, LlmCompleteArgs, Provider } from '@shared/types'
 import type { TelaSettingsBody } from '@shared/tela'
 import { Store } from './store'
@@ -215,6 +223,43 @@ function createWindow(): void {
     void shell.openExternal(url)
     return { action: 'deny' }
   })
+}
+
+const TRUMAN_ID_RE = /^[A-Za-z0-9_-]{1,120}$/
+
+function trumanShotDir(projectId: string, shotId: string): string {
+  if (!TRUMAN_ID_RE.test(projectId) || !TRUMAN_ID_RE.test(shotId)) {
+    throw new Error('非法的 H3 项目或镜头 id')
+  }
+  const dir = path.join(repo.projectDir(projectId), 'truman', shotId)
+  fs.mkdirSync(path.join(dir, 'assets'), { recursive: true })
+  return dir
+}
+
+function writeTrumanSceneDocument(projectId: string, shotId: string, document: unknown): void {
+  if (!document || typeof document !== 'object') throw new Error('场景数据为空')
+  const dir = trumanShotDir(projectId, shotId)
+  const sceneFile = path.join(dir, 'scene.json')
+  if (fs.existsSync(sceneFile)) fs.copyFileSync(sceneFile, `${sceneFile}.bak`)
+  fs.writeFileSync(sceneFile, JSON.stringify(document, null, 2), 'utf8')
+}
+
+function safeRelativePath(root: string, relativePath: string, assetsOnly = false): string {
+  const normalized = path.normalize(String(relativePath || '').replace(/\\/g, '/'))
+  if (!normalized || normalized === '.' || path.isAbsolute(normalized) || normalized === '..' || normalized.startsWith(`..${path.sep}`)) {
+    throw new Error('非法的 TrumanMap 文件路径')
+  }
+  if (assetsOnly && !normalized.startsWith(`assets${path.sep}`)) {
+    throw new Error('TrumanMap 模型必须位于 assets/ 目录')
+  }
+  const abs = path.resolve(root, normalized)
+  if (abs !== root && !abs.startsWith(`${root}${path.sep}`)) throw new Error('TrumanMap 文件路径越界')
+  return abs
+}
+
+function ipcBuffer(data: ArrayBuffer | Uint8Array): Buffer {
+  if (data instanceof Uint8Array) return Buffer.from(data)
+  return Buffer.from(new Uint8Array(data))
 }
 
 function registerIpc(): void {
@@ -744,6 +789,40 @@ function registerIpc(): void {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+  /** 抽取上一镜最后 22/5 帧为裁剪片段（只作为 Tela 原生 --extend 的输入 clip，不再作为普通参考视频混入首尾帧模式） */
+  ipcMain.handle(IPC.telaTailFrames, async (_e, args: { projectId: string; videoPath: string; frames: 5 | 22 }) => {
+    const frames = args.frames === 5 ? 5 : 22
+    const ff = await resolveFfmpeg()
+    const tmpDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'twy_tail_'))
+    const out = path.join(tmpDir, `tail_${frames}f.mp4`)
+    const run = (argv: string[]): Promise<number> =>
+      new Promise<number>((resolve) => {
+        const p = spawn(ff, argv, { windowsHide: true })
+        p.on('error', () => resolve(-1))
+        p.on('close', (code) => resolve(code ?? -1))
+      })
+    const base = ['-y', '-hide_banner', '-loglevel', 'error']
+    const vf = `reverse,trim=end_frame=${frames},reverse`
+    const tailArgs = ['-i', args.videoPath, '-vf', vf, '-frames:v', String(frames), '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', out]
+    try {
+      const seekSec = (frames / 24 + 1.5).toFixed(2)
+      let code = await run([...base, '-sseof', `-${seekSec}`, ...tailArgs])
+      if (code !== 0 || !fs.existsSync(out) || fs.statSync(out).size < 200) code = await run([...base, ...tailArgs])
+      if (code !== 0 || !fs.existsSync(out)) throw new Error('尾段视频裁剪失败：FFmpeg 不可用或该文件不含视频轨')
+      const buf = fs.readFileSync(out)
+      const asset = repo.saveBuffer(args.projectId, buf, '.mp4', {
+        kind: 'video',
+        source: 'canvas',
+        fileNameHint: `tail_${frames}f.mp4`,
+        meta: { chainTailFrames: frames }
+      })
+      return { ok: true, path: asset.filePath, assetId: asset.id, frames }
+    } catch (e) {
+      return { ok: false, path: '', frames, error: e instanceof Error ? e.message : String(e) }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
   ipcMain.handle(IPC.telaLogsFull, async () => telaClient.logsFull())
   ipcMain.handle(IPC.telaLogsStart, async () => {
     telaService.startLogs()
@@ -926,13 +1005,177 @@ function registerIpc(): void {
     shell.showItemInFolder(target)
     return true
   })
-  ipcMain.handle(IPC.dialogOpenFile, async (_e, opts: { filters?: Electron.FileFilter[]; multi?: boolean }) => {
+  ipcMain.handle(IPC.dialogOpenFile, async (_e, opts: { filters?: Electron.FileFilter[]; multi?: boolean; defaultPath?: string }) => {
     const res = await dialog.showOpenDialog(win!, {
       properties: opts?.multi ? ['openFile', 'multiSelections'] : ['openFile'],
-      filters: opts?.filters
+      filters: opts?.filters,
+      ...(opts?.defaultPath ? { defaultPath: opts.defaultPath } : {})
     })
     return res.canceled ? [] : res.filePaths
   })
+  /** 短剧工厂分镜 JSON 的默认导出 / 导入目录：文档\H3-Canvas\storyboards */
+  ipcMain.handle(IPC.storyboardDir, () => {
+    const dir = path.join(app.getPath('documents'), 'H3-Canvas', 'storyboards')
+    fs.mkdirSync(dir, { recursive: true })
+    return dir
+  })
+  ipcMain.handle(IPC.fileWriteText, async (_e, filePath: string, text: string) => {
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true })
+    await fs.promises.writeFile(filePath, String(text ?? ''), 'utf8')
+    return true
+  })
+  /** 3D 导演台 360 全景图保存：dataURL PNG → 项目素材库 */
+  ipcMain.handle(IPC.directorSavePanorama, async (_e, args: { projectId: string; fileName?: string; dataUrl: string }) => {
+    try {
+      if (!args?.projectId) return { ok: false, error: '缺少项目 id' }
+      const raw = String(args.dataUrl || '')
+      const comma = raw.indexOf(',')
+      const base64 = comma >= 0 ? raw.slice(comma + 1) : raw
+      const buf = Buffer.from(base64, 'base64')
+      if (!buf.length) return { ok: false, error: '全景图为空' }
+      const asset = repo.saveBuffer(args.projectId, buf, '.png', {
+        kind: 'image',
+        source: 'canvas',
+        fileNameHint: args.fileName || `panorama_${Date.now()}.png`,
+        meta: { directorPanorama: true }
+      })
+      return { ok: true, path: asset.filePath, assetId: asset.id }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+  /** 3D 白模预演导出：WebM(base64) → ffmpeg 转 MP4 → 存入项目素材库 */
+  ipcMain.handle(IPC.directorExport, async (_e, args: { projectId: string; fileName?: string; webmBase64: string }) => {
+    if (!args?.projectId) return { ok: false, error: '缺少项目 id' }
+    const tmp = fs.mkdtempSync(path.join(app.getPath('temp'), 'h3previz_'))
+    try {
+      const webm = path.join(tmp, 'previz.webm')
+      fs.writeFileSync(webm, Buffer.from(String(args.webmBase64 || ''), 'base64'))
+      const mp4 = path.join(tmp, 'previz.mp4')
+      const ff = await resolveFfmpeg()
+      const code = await new Promise<number>((resolve) => {
+        const p = spawn(
+          ff,
+          ['-y', '-hide_banner', '-loglevel', 'error', '-i', webm, '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-r', '24', mp4],
+          { windowsHide: true }
+        )
+        p.on('error', () => resolve(-1))
+        p.on('close', (c) => resolve(c ?? -1))
+      })
+      if (code !== 0 || !fs.existsSync(mp4)) return { ok: false, error: `ffmpeg 转码失败 (${code})` }
+      const asset = repo.saveBuffer(args.projectId, fs.readFileSync(mp4), '.mp4', {
+        kind: 'video',
+        source: 'canvas',
+        fileNameHint: args.fileName || `previs_${Date.now()}.mp4`,
+        meta: { directorPreviz: true }
+      })
+      return { ok: true, path: asset.filePath, assetId: asset.id }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    } finally {
+      try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
+  // ---------- TrumanMap 分镜预演台 ----------
+  ipcMain.handle(IPC.trumanLoadScene, async (_e, projectId: string, shotId: string) => {
+    try {
+      const dir = trumanShotDir(projectId, shotId)
+      const file = path.join(dir, 'scene.json')
+      if (!fs.existsSync(file)) return { ok: true, document: null }
+      return { ok: true, document: JSON.parse(fs.readFileSync(file, 'utf8')) }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e), document: null }
+    }
+  })
+
+  ipcMain.handle(
+    IPC.trumanSaveScene,
+    async (_e, projectId: string, shotId: string, args: TrumanSaveSceneArgs) => {
+      try {
+        const dir = trumanShotDir(projectId, shotId)
+        writeTrumanSceneDocument(projectId, shotId, args.document)
+
+        let fileCount = 0
+        for (const item of args.files ?? []) {
+          if (!item?.path || !item.data) continue
+          if (!/\.glb$/i.test(item.path)) throw new Error('TrumanMap 持久化模型仅支持 GLB')
+          const abs = safeRelativePath(dir, item.path, true)
+          fs.mkdirSync(path.dirname(abs), { recursive: true })
+          fs.writeFileSync(abs, ipcBuffer(item.data))
+          fileCount += 1
+        }
+        repo.updateProject(projectId, {})
+        return { ok: true, fileCount }
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  ipcMain.on(IPC.trumanSaveSceneSync, (event, projectId: string, shotId: string, args: TrumanSaveSceneArgs) => {
+    try {
+      writeTrumanSceneDocument(projectId, shotId, args.document)
+      event.returnValue = { ok: true }
+    } catch (e) {
+      event.returnValue = { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+
+  ipcMain.handle(IPC.trumanReadAsset, async (_e, projectId: string, shotId: string, relativePath: string) => {
+    try {
+      const dir = trumanShotDir(projectId, shotId)
+      const abs = safeRelativePath(dir, relativePath, true)
+      if (!/\.glb$/i.test(abs) || !fs.existsSync(abs)) throw new Error('模型文件不存在')
+      const data = fs.readFileSync(abs)
+      return { ok: true, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })
+
+  ipcMain.handle(
+    IPC.trumanExportBundle,
+    async (_e, projectId: string, shotId: string, args: TrumanExportBundleArgs) => {
+      try {
+        if (!Array.isArray(args?.files) || args.files.length === 0) throw new Error('没有可导出的文件')
+        const dir = trumanShotDir(projectId, shotId)
+        const exportDir = path.join(dir, 'exports', String(Date.now()))
+        fs.mkdirSync(exportDir, { recursive: true })
+
+        let videoPath: string | undefined
+        let assetId: string | undefined
+        let fileCount = 0
+        let videoSaved = false
+
+        for (const item of args.files) {
+          if (!item?.path || !item.data) continue
+          const abs = safeRelativePath(exportDir, item.path, false)
+          fs.mkdirSync(path.dirname(abs), { recursive: true })
+          const buffer = ipcBuffer(item.data)
+
+          if (!videoSaved && /\.mp4$/i.test(item.path)) {
+            const asset = repo.saveBuffer(projectId, buffer, '.mp4', {
+              kind: 'video',
+              source: 'canvas',
+              fileNameHint: `truman_${shotId}_${Date.now()}.mp4`,
+              meta: { trumanPreviz: true, shotId }
+            })
+            videoPath = asset.filePath
+            assetId = asset.id
+            videoSaved = true
+          } else {
+            fs.writeFileSync(abs, buffer)
+          }
+          fileCount += 1
+        }
+
+        return { ok: true, folder: exportDir, videoPath, assetId, fileCount }
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
   ipcMain.handle(IPC.dialogSaveFile, async (_e, opts: { defaultPath?: string; filters?: Electron.FileFilter[] }) => {
     const res = await dialog.showSaveDialog(win!, { defaultPath: opts?.defaultPath, filters: opts?.filters })
     return res.canceled ? null : res.filePath

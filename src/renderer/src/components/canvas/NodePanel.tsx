@@ -223,7 +223,8 @@ export function TextOverlay({
   onChange,
   onClose,
   candidates,
-  chips
+  chips,
+  chipMode = 'placeholder'
 }: {
   title: string
   value: string
@@ -231,6 +232,8 @@ export function TextOverlay({
   onClose: () => void
   candidates?: MentionCandidate[]
   chips?: MentionChip[]
+  /** placeholder = 画布 {{Image N}}；h3 = 多分镜工作台的 <Picture N> / <Audio N> 行内缩略图 */
+  chipMode?: 'placeholder' | 'h3'
 }): JSX.Element {
   const [closing, setClosing] = useState(false)
   const closeTimer = useRef<number | undefined>(undefined)
@@ -277,6 +280,7 @@ export function TextOverlay({
           <div className="min-h-0 flex-1 px-3 py-2">
             <PromptEditor
               fill
+              chipMode={chipMode}
               value={value}
               chips={chips ?? []}
               candidates={candidates!}
@@ -1362,15 +1366,17 @@ function NodeTools({
     <div className="space-y-1 rounded-lg border border-white/8 bg-black/20 px-2 py-1.5">
       <div className="flex items-center gap-1.5">
         <span className="text-[10.5px] text-white/45">视频工具</span>
-        <button
-          className="ml-auto flex h-6 items-center gap-1 rounded-md bg-white/8 px-2 text-[10.5px] text-white/75 hover:bg-white/14 disabled:opacity-40"
-          disabled={busy !== ''}
-          onClick={() => void detect()}
-          title="按画面变化找切点，一键写成逐镜分镜"
-        >
-          <Icon name="wand" size={10} />
-          {busy === 'cuts' ? '检测中…' : '检测切镜'}
-        </button>
+        {gen.submode === 'shots' ? (
+          <button
+            className="ml-auto flex h-6 items-center gap-1 rounded-md bg-white/8 px-2 text-[10.5px] text-white/75 hover:bg-white/14 disabled:opacity-40"
+            disabled={busy !== ''}
+            onClick={() => void detect()}
+            title="按画面变化找切点，一键写成逐镜分镜"
+          >
+            <Icon name="wand" size={10} />
+            {busy === 'cuts' ? '检测中…' : '检测切镜'}
+          </button>
+        ) : null}
         <button
           className="flex h-6 items-center gap-1 rounded-md bg-white/8 px-2 text-[10.5px] text-white/75 hover:bg-white/14 disabled:opacity-40"
           disabled={busy !== ''}

@@ -25,10 +25,14 @@ export class TelaService {
   private timers = new Map<string, NodeJS.Timeout>()
   private streamOff: (() => void) | null = null
   private lastPreviewAt = 0
+  /** 与「设置 → 实时预览解码」同一份 Studio 配置（/api/status 的 config.preview_mode），不另设工作台预览档位 */
+  private previewMode = 'auto'
   private kittyParts: string[] = []
   private kittyBytes = 0
   /** 哪个节点已经收到过 kitty 真帧：该任务不再用 HUD 字符画兜底，避免 160×8 的进度条纹覆盖真画面 */
   private kittySeenFor = ''
+  /** 当前任务预览画质护栏：只允许清晰度不下降；kitty 真帧出现后禁止回退到 ANSI HUD 字符画 */
+  private previewQuality = { jobId: '', nodeId: '', area: 0, kitty: false }
   private logSubs = 0
   /** 任务未指定画幅时，用首帧比例锁定预览取景 */
   private ratioLock: number | undefined
@@ -83,10 +87,10 @@ export class TelaService {
         this.emit({ jobId: '', nodeId: '', type: 'logline', line })
       }
 
-      // 后端 --preview on:fps=12，这里按 ~8fps 出帧：既跟得上 TAEH3 刷新，也不给主进程堆无用的重绘
+      // 跟随 Studio 保存的 preview_mode 控制转帧节流：24fps 档不再被旧的 8fps 上限压慢
       const now = Date.now()
       if (frame) {
-        if (now - this.lastPreviewAt < 120) return
+        if (now - this.lastPreviewAt < this.previewMinInterval()) return
         this.lastPreviewAt = now
         this.kittySeenFor = this.activeNodeId()
         this.emitPreview(frame, true)
@@ -109,7 +113,7 @@ export class TelaService {
         if (typeof l === 'string' && l.includes('\x1b_G')) {
           const f = kittyToPng(l)
           if (f) {
-            if (now - this.lastPreviewAt < 120) return
+            if (now - this.lastPreviewAt < this.previewMinInterval()) return
             this.lastPreviewAt = now
             this.emitPreview(f, true)
             return
@@ -117,7 +121,7 @@ export class TelaService {
           break
         }
       }
-      if (now - this.lastPreviewAt < 120) return
+      if (now - this.lastPreviewAt < this.previewMinInterval()) return
       this.lastPreviewAt = now
       const ratio = this.previewRatio()
       const img = hudToPng(lines as string[], ratio)
@@ -130,13 +134,31 @@ export class TelaService {
     })
   }
 
+  /** 由 Studio 的 preview_mode 推导最小转帧间隔：24fps ≈ 41.7ms，12fps ≈ 83.3ms；linear/off 维持较慢刷新 */
+  private previewMinInterval(): number {
+    const pm = String(this.previewMode || 'auto').toLowerCase()
+    if (pm === 'taeh3_24') return 38
+    if (pm === 'taeh3_12' || pm === 'auto') return 82
+    return 110
+  }
+
   /** 把一帧图挂到当前在跑的节点上 */
-  private emitPreview(img: HudImage, fromKitty = false): void {    const nodeId = this.activeNodeId()
-    if (!nodeId) return
+  private emitPreview(img: HudImage, fromKitty = false): void {
+    const job = this.previewJob
+    const nodeId = job?.nodeId ?? ''
+    if (!job || !nodeId) return
     // 字符画兜底帧中段常是一块动态范围极窄的棋盘，原样发出去就是「有预览标签、画面全黑」。
     // kitty 真帧不走这条：它是引擎解出的真实画面，暗场景本来就窄，丢了反而没预览。
-    // boosted：hudToPng 已把暗部逐通道做自动色阶（潜空间线性投影 / 4MP 无逐步 TAE 的帧），放行当早期预览。
     if (img.blank && !fromKitty && !img.boosted) return
+    const q = this.previewQuality
+    if (q.jobId !== job.id || q.nodeId !== nodeId) this.previewQuality = { jobId: job.id, nodeId, area: 0, kitty: false }
+    const best = this.previewQuality
+    const area = img.width * img.height
+    // 同一任务后段偶尔会混入低清 ANSI HUD / 占位帧；已经显示过清晰 kitty 真帧或更大画幅后直接丢弃
+    if (best.kitty && !fromKitty) return
+    if (best.area > 0 && area < best.area * 0.95) return
+    if (fromKitty) best.kitty = true
+    best.area = Math.max(best.area, area)
     this.emit({
       jobId: '',
       nodeId,
@@ -209,6 +231,8 @@ export class TelaService {
   async status(): Promise<BackendStatus> {
     try {
       const s = await this.client.status()
+      // 与设置页同一份 preview_mode（taeh3_24 / taeh3_12 / auto / linear / off），供实时流转帧节流使用
+      this.previewMode = String(s.config?.['preview_mode'] ?? 'auto').toLowerCase()
       const gpu = s.env?.gpus?.[0]
       const detail = [
         s.env?.tela_exe_ok === false ? '未找到 tela.exe' : null,
@@ -356,6 +380,44 @@ export class TelaService {
       }
       bundle.images = uploaded
     }
+    // 故事板 per-shot 额外参考图（shots[].ref）：与全局参考图一样落到 Tela 能读的上传路径
+    if (Array.isArray(gen.shotsPlan)) {
+      for (const sh of gen.shotsPlan) {
+        if (!Array.isArray(sh.ref) || !sh.ref.length) continue
+        const uploadedShot: string[] = []
+        for (const p of sh.ref.slice(0, 9)) {
+          if (!cfg.autoUploadRefs && !needsUpload(p)) {
+            uploadedShot.push(p)
+            continue
+          }
+          try {
+            const up = await this.client.upload(p)
+            uploadedShot.push(up.path || p)
+          } catch {
+            uploadedShot.push(p)
+          }
+        }
+        sh.ref = uploadedShot
+      }
+    }
+    // 多条参考音频（Storyboard 全局音色 <Audio 1..N>）：与图片一样，非自动上传时保留可直接读取的 ASCII 路径
+    const audioFiles = (args.audioFiles ?? []).filter(Boolean)
+    if (audioFiles.length > 0) {
+      const uploadedAudios: string[] = []
+      for (const p of audioFiles.slice(0, 16)) {
+        if (!cfg.autoUploadRefs && !needsUpload(p)) {
+          uploadedAudios.push(p)
+          continue
+        }
+        try {
+          const up = await this.client.upload(p)
+          uploadedAudios.push(up.path || p)
+        } catch {
+          uploadedAudios.push(p)
+        }
+      }
+      bundle.audios = uploadedAudios
+    }
     // 音轨与参考视频没有「本地直读」这条路：中文路径必然失败，统一上传
     for (const key of ['audio', 'video'] as const) {
       const src = key === 'audio' ? args.audioFile : args.videoFile
@@ -371,7 +433,7 @@ export class TelaService {
         bundle[key] = src
       }
     }
-    // 续拍首帧软锁：多参考路线靠 extra_args 里的 --first-frame 生效，同样必须落到 Tela 能读的路径
+    // 续拍首帧软锁（仅首尾帧锁定模式）：多参考路线靠 extra_args 里的 --first-frame 生效，同样必须落到 Tela 能读的路径
     const ff = (gen.softFirstFrame ?? '').trim()
     if (ff) {
       if (!cfg.autoUploadRefs && !needsUpload(ff)) {
@@ -491,6 +553,13 @@ export class TelaService {
             // 队列刚切换到历史时可能有一瞬间两边都查不到：连续 3 次确认再判丢失。
             missingTicks += 1
             if (missingTicks >= 3) {
+              // 后端队列/历史被清理时，如果本任务其实已落过成片，按成功处理，不制造假失败
+              const latest = this.repo.listJobs().find((x) => x.id === job.id)
+              if (latest?.resultPaths?.length || latest?.assetIds?.length) {
+                this.repo.updateJob(job.id, { status: 'succeeded', progress: { value: 1, max: 1 }, error: undefined })
+                this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'succeeded', progress: 1, assetPaths: latest.resultPaths || [], elapsedSec: typeof latest.elapsedSec === 'number' ? latest.elapsedSec : undefined })
+                return
+              }
               const msg = 'Tela 队列与历史中连续 3 次找不到该任务（可能被手动删除、后端重启或历史已清理）'
               this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [msg] })
               this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
@@ -615,6 +684,12 @@ export class TelaService {
 
     for (const job of active) {
       const rid = job.remoteId
+      // 已有成功产物记录（例如关窗前已完成并落盘）：直接恢复成成功状态，不能再被“找不到任务”覆盖成失败
+      if (job.resultPaths?.length || job.assetIds?.length) {
+        this.repo.updateJob(job.id, { status: 'succeeded', progress: { value: 1, max: 1 }, error: undefined })
+        this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'succeeded', progress: 1, assetPaths: job.resultPaths || [], elapsedSec: typeof job.elapsedSec === 'number' ? job.elapsedSec : undefined })
+        continue
+      }
       // 没拿到远端 id（提交中途被打断）→ 直接失败
       if (!rid) {
         this.repo.updateJob(job.id, { status: 'failed', error: '应用重启时任务中断（未进入后端队列）' })
@@ -634,6 +709,12 @@ export class TelaService {
           try {
             asset = await this.collect(job, task, job.projectId)
           } catch (e) {
+            // 历史里任务已 done 但远端产物地址暂不可取：已有本地落盘结果则保持成功，不把已完成任务判死
+            if (job.resultPaths?.length || job.assetIds?.length) {
+              this.repo.updateJob(job.id, { status: 'succeeded', progress: { value: 1, max: 1 }, error: undefined })
+              this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'succeeded', progress: 1, assetPaths: job.resultPaths || [], elapsedSec: typeof job.elapsedSec === 'number' ? job.elapsedSec : undefined })
+              continue
+            }
             this.fail(job, e)
             continue
           }

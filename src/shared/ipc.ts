@@ -62,6 +62,7 @@ export const IPC = {
   telaQueueClear: 'tela:queueClear',
   /** 从视频抽最后一帧（ffmpeg 本地抽取，落项目资产） */
   telaLastFrame: 'tela:lastFrame',
+  telaTailFrames: 'tela:tailFrames',
   /** 硬切镜检测 / 看片写词 / 分镜无损拼接（Tela v0.4.12+ 的辅助接口） */
   telaDetectCuts: 'tela:detectCuts',
   telaWatchPrompt: 'tela:watchPrompt',
@@ -119,7 +120,18 @@ export const IPC = {
   windowControl: 'window:control',
   editorExport: 'editor:export',
   fileProbe: 'file:probe',
-  fileReadText: 'file:readText'
+  fileReadText: 'file:readText',
+  fileWriteText: 'file:writeText',
+  storyboardDir: 'file:storyboardDir',
+  directorExport: 'director:exportPreviz',
+  directorSavePanorama: 'director:savePanorama',
+
+  // TrumanMap 白模预演台（按分镜持久化场景 / GLB / 导出包）
+  trumanLoadScene: 'truman:loadScene',
+  trumanSaveScene: 'truman:saveScene',
+  trumanSaveSceneSync: 'truman:saveSceneSync',
+  trumanReadAsset: 'truman:readAsset',
+  trumanExportBundle: 'truman:exportBundle'
 } as const
 
 export interface ChatEvent {
@@ -172,6 +184,8 @@ export interface TelaGenerateArgs {
   prompt: string
   params: Record<string, unknown>
   refs?: string[]
+  /** 多条参考音频（如 Storyboard 的全局音色 <Audio 1..N>） */
+  audioFiles?: string[]
   audioFile?: string
   videoFile?: string
   /** 局部重绘：原图与遮罩（本地绝对路径，提交前由主进程上传到 Tela） */
@@ -188,9 +202,47 @@ export interface TelaLastFrameResult {
   width?: number
   height?: number
 }
+/** 抽取上一镜最后 N 帧为裁剪片段，作为 Tela --extend 抽帧续接的输入 clip */
+export interface TelaTailFramesResult {
+  ok: boolean
+  path: string
+  assetId?: string
+  frames?: number
+  error?: string
+}
 
 /** 保存局部重绘遮罩：dataURL 落成项目内的 PNG，返回绝对路径 */
 export interface TelaSaveMaskResult {
   ok: boolean
   path: string
+}
+
+export interface TrumanSceneFile {
+  /** 相对分镜预演目录的路径，模型只允许 assets/ 下的 GLB */
+  path: string
+  data: ArrayBuffer | Uint8Array
+}
+
+export interface TrumanExportFile {
+  /** 导出包内相对路径，可包含子目录 */
+  path: string
+  data: ArrayBuffer | Uint8Array
+}
+
+export interface TrumanSaveSceneArgs {
+  document: unknown
+  files?: TrumanSceneFile[]
+}
+
+export interface TrumanExportBundleArgs {
+  folder?: string
+  files: TrumanExportFile[]
+}
+
+export interface TrumanExportResult {
+  ok: boolean
+  folder: string
+  videoPath?: string
+  assetId?: string
+  fileCount: number
 }

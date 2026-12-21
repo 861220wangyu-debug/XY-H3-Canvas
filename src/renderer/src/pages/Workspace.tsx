@@ -232,10 +232,12 @@ const RAIL: Array<{ id: 'nodes' | 'assets' | 'library' | 'all'; icon: string; la
 
 export default function Workspace({
   onExit,
-  onSettings
+  onSettings,
+  onOpenWorkbench
 }: {
   onExit: () => void
   onSettings: () => void
+  onOpenWorkbench?: () => void
 }): JSX.Element {
   const config = useApp((s) => s.config)
   const tela = useApp((s) => s.tela)
@@ -3055,6 +3057,16 @@ export default function Workspace({
       {/* 左栏 */}
       <div className="flex w-[60px] shrink-0 flex-col border-r border-white/[0.05] bg-gradient-to-b from-[#10121a] to-[#0a0c11] px-2 pb-3">
         <div className="mt-1 flex flex-col">
+          {onOpenWorkbench ? (
+            <button
+              onClick={onOpenWorkbench}
+              title="打开多分镜工作台（时间轴 · 分集 · 提示词）"
+              className="flex h-[56px] w-11 flex-col items-center justify-center gap-1 rounded-2xl text-[9px] text-[#a6f4e2]/85 transition-all duration-200 hover:bg-gradient-to-br hover:from-[#8b6cff]/25 hover:to-[#35e6c2]/15 hover:text-white"
+            >
+              <Icon name="film" size={18} />
+              <span className="whitespace-nowrap">多分镜</span>
+            </button>
+          ) : null}
           {RAIL.filter((t) => t.id !== 'all').map((t) => (
             <button
               key={t.id}

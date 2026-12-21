@@ -33,9 +33,11 @@ function NavRow({
 
 export default function Home({
   onOpenCanvas,
+  onOpenWorkbench,
   onOpenSettings
 }: {
   onOpenCanvas: () => void
+  onOpenWorkbench: () => void
   onOpenSettings: () => void
 }): JSX.Element {
   const projects = useApp((s) => s.projects)
@@ -55,6 +57,7 @@ export default function Home({
   const [renaming, setRenaming] = useState<Project | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [idea, setIdea] = useState('')
+  const [wbPicker, setWbPicker] = useState(false)
 
   useEffect(() => {
     void refreshProjects()
@@ -159,7 +162,7 @@ export default function Home({
               <span className="text-[15px] font-semibold tracking-[0.02em] text-white/92">H3-Canvas</span>
               <span className="text-[11px] text-white/25">无限画布 · 本地 Tela 引擎</span>
             </div>
-            <div className="grid grid-cols-[1fr_279px] gap-3">
+            <div className="grid grid-cols-[1fr_279px_279px] gap-3">
               <button
                 onClick={() => setCreating(true)}
                 className="group flex h-[160px] flex-col items-center justify-center rounded-[20px] border border-white/16 bg-white/[0.09] transition-colors hover:bg-white/[0.13]"
@@ -177,6 +180,17 @@ export default function Home({
                   <Icon name="folder" size={20} />
                 </span>
                 <span className="text-[16px] font-medium text-[#f7f7f7]">导入本地文件创作</span>
+              </button>
+              <button
+                onClick={() => setWbPicker(true)}
+                className="group relative flex h-[160px] flex-col items-center justify-center overflow-hidden rounded-[20px] border border-[#8b6cff]/35 bg-gradient-to-br from-[#7c5cff]/20 via-[#151a2b] to-[#35e6c2]/10 transition-all hover:border-[#35e6c2]/55 hover:from-[#7c5cff]/30 hover:to-[#35e6c2]/15"
+                title="先选择项目，再进入多分镜工作台：时间轴组合分镜、分集编辑提示词、整集生成或逐镜拼接"
+              >
+                <span className="mb-2 flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-[#7c5cff] to-[#35e6c2] text-[#0b0d12] shadow-[0_8px_24px_rgba(124,92,255,.28)]">
+                  <Icon name="film" size={20} />
+                </span>
+                <span className="text-[16px] font-medium text-[#f7f7f7]">多分镜工作台</span>
+                <span className="mt-1 text-[10.5px] text-white/40">时间轴组合 · 分集编辑 · 一键出片</span>
               </button>
             </div>
 
@@ -328,6 +342,45 @@ export default function Home({
           toast('已删除', 'ok')
         }}
       />
+
+      <Modal
+        open={wbPicker}
+        onClose={() => setWbPicker(false)}
+        title="选择项目进入多分镜工作台"
+        width={560}
+        footer={<Button onClick={() => setWbPicker(false)}>取消</Button>}
+      >
+        <div className="space-y-2">
+          <div className="text-[11.5px] leading-relaxed text-white/40">先指定一个项目，再进入它的多分镜工作台；从工作台点「返回」会回到这个项目的画布。</div>
+          {projects.length === 0 ? (
+            <div className="rounded-xl border border-white/8 bg-white/[0.03] px-4 py-8 text-center text-[12px] text-white/35">还没有项目，请先回到首页新建一个画布项目。</div>
+          ) : (
+            <div className="scroll-area max-h-[360px] space-y-1.5 overflow-y-auto pr-1">
+              {projects.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    void (async () => {
+                      await selectProject(p.id)
+                      setWbPicker(false)
+                      onOpenWorkbench()
+                    })()
+                  }}
+                  className="flex w-full items-center gap-3 rounded-xl border border-white/8 bg-white/[0.035] px-3 py-2.5 text-left transition-colors hover:border-[#35e6c2]/40 hover:bg-[#35e6c2]/[0.08]"
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#7c5cff]/35 to-[#35e6c2]/20 text-white/80"><Icon name="film" size={15} /></span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[12.5px] text-white/85">{p.name}</span>
+                    <span className="mt-0.5 block text-[10px] text-white/30">{projects.length ? `最近更新 ${timeAgo(p.updatedAt || p.createdAt)}` : ''}</span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1 text-[11px] text-[#a6f4e2]">进入 <Icon name="chevron" size={11} /></span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
     </div>
   )
 }
@@ -611,6 +664,7 @@ function WorkflowsSection(): JSX.Element {
           </div>
         )}
       </Modal>
+
     </div>
   )
 }

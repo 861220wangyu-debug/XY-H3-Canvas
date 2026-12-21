@@ -324,7 +324,7 @@ function psQuote(s: string): string {
   return `'${s.replace(/'/g, "''")}'`
 }
 
-/** 生成独立的更新脚本：主进程退出后解压新版 → 备份 → robocopy 覆盖（保留 models/outputs 等额外文件）→ 重启 */
+/** 生成独立的更新脚本：主进程退出后解压新版 → 镜像替换程序文件（丢弃旧版无用文件，保留用户数据）→ 重启；不保存旧版、不回滚 */
 export function buildInstalledUpdateScript(o: {
   installRoot: string
   exePath: string
@@ -334,7 +334,6 @@ export function buildInstalledUpdateScript(o: {
   pid: number
 }): string {
   const stage = path.join(o.userData, 'updates', 'stage')
-  const backup = path.join(o.userData, 'updates', 'backup-before-' + o.version)
   const log = path.join(o.userData, 'app-update.log')
   const lines = [
     `$ErrorActionPreference = 'Stop'`,
@@ -342,11 +341,10 @@ export function buildInstalledUpdateScript(o: {
     `$exe = ${psQuote(o.exePath)}`,
     `$zip = ${psQuote(o.zipPath)}`,
     `$stage = ${psQuote(stage)}`,
-    `$backup = ${psQuote(backup)}`,
+    `$updatesDir = ${psQuote(path.join(o.userData, 'updates'))}`,
     `$log = ${psQuote(log)}`,
     `function Write-UpdateLog($m) { try { "$((Get-Date).ToString('s')) $m" | Out-File -LiteralPath $log -Append -Encoding utf8 } catch {} }`,
     `Write-UpdateLog '=== canvas update to v${o.version} start ==='`,
-    `$backupOk = $false`,
     `try {`,
     `  $p = Get-Process -Id ${Math.round(o.pid)} -ErrorAction SilentlyContinue`,
     `  if ($p) { [void]$p.WaitForExit(30000) }`,
@@ -364,33 +362,31 @@ export function buildInstalledUpdateScript(o: {
     `    if ($cand -and (Test-Path -LiteralPath (Join-Path $cand.FullName 'H3-Canvas.exe'))) { $src = $cand.FullName } else { throw 'H3-Canvas.exe not found in update package' }`,
     `  }`,
     `  Write-UpdateLog "extracted to $src"`,
-    `  New-Item -ItemType Directory -Force -Path $backup | Out-Null`,
-    `  $oldAsar = Join-Path $root 'resources\\app.asar'`,
-    `  if (Test-Path -LiteralPath $oldAsar) { Copy-Item -LiteralPath $oldAsar -Destination (Join-Path $backup 'app.asar') -Force }`,
-    `  if (Test-Path -LiteralPath $exe) { Copy-Item -LiteralPath $exe -Destination (Join-Path $backup ([IO.Path]::GetFileName($exe))) -Force }`,
-    `  $backupOk = $true`,
-    `  Write-UpdateLog 'copying new files with robocopy /E /IS /IT'`,
-    `  & robocopy $src $root /E /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null`,
+    // 新版直接替换整个程序目录（/MIR 镜像：旧版多余/无用文件一并丢弃）；
+    // 仅排除用户数据：Tela 模型权重、生成输出、Studio 用户配置；%APPDATA% 下的画布项目/设置/素材不在安装目录，天然保留。
+    `  $excludeModels = Join-Path $root 'tela\\models'`,
+    `  $excludeOutputs = Join-Path $root 'tela\\outputs'`,
+    `  $oldConfig = Join-Path $root 'tela\\studio_config.json'`,
+    `  $roboArgs = @($src, $root, '/MIR', '/R:2', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD', $excludeModels, $excludeOutputs)`,
+    `  if (Test-Path -LiteralPath $oldConfig) { $roboArgs += @('/XF', 'studio_config.json') }`,
+    `  Write-UpdateLog 'replacing program files with robocopy /MIR (user data excluded)'`,
+    `  & robocopy @roboArgs | Out-Null`,
     `  $rc = $LASTEXITCODE`,
     `  Write-UpdateLog "robocopy exit $rc"`,
     `  if ($rc -ge 8) { throw "robocopy failed: $rc" }`,
-    `  if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\\app.asar'))) { throw 'new app.asar missing after copy' }`,
-    `  Start-Sleep -Milliseconds 500`,
+    `  if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\\app.asar'))) { throw 'new app.asar missing after replace' }`,
+    `  if (-not (Test-Path -LiteralPath $exe)) { throw 'new H3-Canvas.exe missing after replace' }`,
+    // 不保留旧版与安装包缓存：删除下载的 zip、解压暂存和旧版本更新留下的备份目录
+    `  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue`,
+    `  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue`,
+    `  Get-ChildItem -LiteralPath $updatesDir -Directory -Filter 'backup-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue`,
+    `  Start-Sleep -Milliseconds 400`,
     `  Write-UpdateLog "relaunch $exe"`,
     `  Start-Process -FilePath $exe -WorkingDirectory $root`,
-    `  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue`,
     `  Write-UpdateLog '=== canvas update finished ==='`,
     `} catch {`,
     `  Write-UpdateLog ('UPDATE FAILED: ' + $_.Exception.Message)`,
-    `  if ($backupOk) {`,
-    `    try {`,
-    `      $bkAsar = Join-Path $backup 'app.asar'`,
-    `      if (Test-Path -LiteralPath $bkAsar) { Copy-Item -LiteralPath $bkAsar -Destination (Join-Path $root 'resources\\app.asar') -Force }`,
-    `      $bkExe = Join-Path $backup ([IO.Path]::GetFileName($exe))`,
-    `      if (Test-Path -LiteralPath $bkExe) { Copy-Item -LiteralPath $bkExe -Destination $exe -Force }`,
-    `      Write-UpdateLog 'rollback restored app.asar and exe'`,
-    `    } catch { Write-UpdateLog ('ROLLBACK FAILED: ' + $_.Exception.Message) }`,
-    `  }`,
+    // 不保存旧版、不回滚：仅记录失败并尝试重新打开当前目录中的程序
     `  if (Test-Path -LiteralPath $exe) { try { Start-Process -FilePath $exe -WorkingDirectory $root } catch {} }`,
     `}`,
     ''

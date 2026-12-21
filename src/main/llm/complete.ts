@@ -37,6 +37,7 @@ function ensureBase(cfg: LlmConfig): LlmConfig {
 }
 
 function fileToDataUri(filePath: string, maxEdge = 1536): string {
+  if (/^data:image\//i.test(filePath)) return filePath
   if (!fs.existsSync(filePath)) throw new Error(`参考图不存在：${filePath}`)
   const ext = path.extname(filePath).toLowerCase()
   let mime = MIME[ext] ?? 'image/png'

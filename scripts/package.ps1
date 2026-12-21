@@ -7,7 +7,7 @@
 #   - 画布不改写 Studio / tela 的任何文件；升级只发生在画布侧（画布自己的 out / asar）
 #   - .venv 是第三方依赖环境（不属于 Studio 源码），沿用本机已装好的 venv；runtime\python 来自构建机
 param(
-  [string]$StudioTag = 'v0.5.4',
+  [string]$StudioTag = 'v0.5.6',
   [string]$EngineTag = 'v0.5.25',
   [string]$EngineAsset = 'tela-windows-x86_64-cu134.zip',
   [switch]$Installer

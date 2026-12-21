@@ -13,6 +13,7 @@ const BOX = 'h-3.5 w-3.5 rounded border border-white/20 bg-white/[0.06] accent-[
 const QUANT = ['auto', 'int4', 'int8', 'nvfp4', 'bf16']
 const SPARK = ['auto', 'on', 'off']
 const CACHE = ['off', 'tea', 'taylor', 'reuse', 'reuse+tea', 'reuse+taylor', 'liteca']
+const SPECTRAL = ['off', 'on', 'speed']
 const WINDOW_MODE = ['auto', 'off', 'manual']
 const WINDOW_BLEND = ['auto', 'pin', 'pin:carry', 'average', 'warmup']
 const ROPE = ['local', 'global']
@@ -81,6 +82,29 @@ export function TelaExpert({
 
       {open && (
         <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+          <section className="col-span-4 rounded-lg border border-white/[0.07] bg-white/[0.025] p-2">
+            <label className="flex cursor-pointer items-center gap-2 text-[10.5px] text-white/65">
+              <input
+                type="checkbox"
+                className={BOX}
+                checked={!bool('expert_override')}
+                onChange={(e) => set('expert_override', !e.target.checked)}
+              />
+              启用防呆保护与冲突提示
+              <span className="ml-auto text-[9.5px] text-white/30">
+                {bool('expert_override') ? '自由实验：软警告可覆盖' : '默认联动策略'}
+              </span>
+            </label>
+            <p className="mt-1 text-[9.5px] leading-relaxed text-white/35">
+              关闭后对应 Tela 的 expert_override，仅允许把可降级的软冲突/推荐值提示放行；缺少必填文件、非法数值，以及 Spectral × 视频续写/分窗/ControlNet/局部重绘等必崩硬互斥仍会被后端拦截。
+            </p>
+            {bool('expert_override') && (
+              <p className="mt-1 rounded-md bg-amber-400/10 px-1.5 py-1 text-[9.5px] leading-relaxed text-amber-200/80">
+                自由实验模式不会修复硬冲突。若提交仍报“参数冲突拦截”，请按错误信息关闭其中一个互斥功能；例如 Spectral 与视频续写不能同时开启。
+              </p>
+            )}
+          </section>
+
           {/* 模型文件名普遍 30+ 字符，原生下拉展开面板宽度 = 控件宽度，
               挤在 1/4 格里必然截断，所以长名字段单独占整行 */}
           <label className={label + ' col-span-4'}>
@@ -467,6 +491,19 @@ export function TelaExpert({
                   value={num('step_cache_thresh')}
                   onChange={(e) => set('step_cache_thresh', Number(e.target.value))}
                 />
+              </label>
+              <label
+                className={label}
+                title="Spectral 频谱轨迹缓存：on 需 v0.5.23+，speed 需 v0.5.24+；与续写、分窗、ControlNet、局部重绘、潜空间二采等存在硬互斥"
+              >
+                Spectral
+                <select className={SEL} value={str('spectral') || 'off'} onChange={(e) => set('spectral', e.target.value)}>
+                  {SPECTRAL.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className={label}>
                 Window 模式

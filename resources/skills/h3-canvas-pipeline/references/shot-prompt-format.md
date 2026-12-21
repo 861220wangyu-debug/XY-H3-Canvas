@@ -36,7 +36,7 @@ overall_soundscape:
 <用中文写环境声、拟音、人声/回声混响等；不要只写 N/A。>
 
 non_diegetic_music:
-<用中文写配乐情绪/乐器/节奏，或写 N/A。>
+N/A
 ```
 
 ### Ref2VA 硬性规则
@@ -51,9 +51,19 @@ non_diegetic_music:
 4. **`summary`**：正文第一行必须以 `[reference generation] ` 开头（方括号英文小写），随后用中文概要本镜事件；用 `<Subject N>` 指代资产，不出现未定义编号。
 5. **`retention_analysis`**：每个已定义的 `<Subject k>` 都要有一行，格式固定为：`<Subject k> (appears in [Shot 1]): fully_preserved - <名称/需要锁定的特征>锁定为 <Picture k>。`；出镜多个节拍可写 `(appears in [Shot 1], [Shot 2])`；`fully_preserved` 和 `锁定为 <Picture k>` 必须保留。
 6. **`detailed_description`**：第一行是中文风格总述；每个镜头节拍按 `[Shot k]` 独占一行 → 时间码行 `MM:SS.mmm–MM:SS.mmm`（或 `-` 连接）独占一行 → 镜头正文的顺序排列；至少一个 `[Shot 1]` 和有效时间码；正文可用 `<Picture k>`（如“来自 <Picture 1> 的李静”）和 `<Subject k>` 指代，但引用的编号必须在 `subject_definitions` 里定义过；正文写具体可拍的动作、表情、景别、机位、运镜、光线、道具交互。
-7. **`overall_soundscape` / `non_diegetic_music`**：必须有内容，各自一段中文描述；没有配乐写 `N/A`。
+7. **`overall_soundscape` / `non_diegetic_music`**：`overall_soundscape` 必须有中文环境声/拟音描述；`non_diegetic_music` 固定逐字写 `N/A`，不生成背景音乐、配乐、BGM、乐器或音乐情绪。
 8. **语言**：正文一律中文；英文仅保留六段标题、`<Subject N>`、`<Picture N>`、`[Shot k]`、`fully_preserved`、`[reference generation]`、`<d>[Chinese] …</d>` 这类技术标记与时间码。
 9. **字数/完整度**：单个分镜的完整六段通常 600–2500 中文字符；不要缩写成一行、不要只写 `subject_definitions` 后省略。
+
+### Ref2VA 站位 / 走位 / 入画时间（3D 导演台硬依赖，缺一条导演台就只能靠猜）
+
+10. **每个 `[Shot k]` 的第一句必须是「景别 + 运镜」**：固定 / 推近 / 拉远 / 摇 / 移 / 升降 / 环绕 / 跟拍 / 手持，二选一不要含糊。
+11. **紧跟一句站位句**，写清镜首这一秒角色在哪：画面左 / 中 / 右 + 前景 / 中景 / 后景 + 脚下参照物（沙发前、桌边、门右侧、床沿）。例：`镜首 00:00.000 她已在画面中景偏右，站在香槟色沙发前方，身体面朝画面左侧的礼物桌`。
+12. **每个位移必须带「起始时间码 + 方向 + 终点参照物」**：写入写 `00:01.000 从礼物桌前向画面左侧移动半步，停在圣诞树右前方`；禁止只写「走过去」「转身走向他」「来到窗边」这类没有起点、终点和时间码的模糊走位。
+13. **入画 / 出画必须显式给时间码和进/出的画面侧**：`00:00.000 从画面左侧入画，走到茶几前停下`、`00:07.500 从画面右侧出画`。没有这句，就默认该角色全程在画面内，不要中途凭空出现或消失。
+14. **停留期间不得再写位移**：同一站位持续的时间段里只写表演（拿、放、抬头、低头、看、皱眉、说话、表情变化），这些词不加时间码也不会被别人移动。凡是写了站位又写了「站、坐、蹲」等静止姿势的时间点，位置和朝向必须与上一个动作的终点一致。
+15. **同一画面多个角色时，每人单独一句站位**，不要合并成「两人相对而立」；站位句里写明两人左右关系与朝向，3D 预演才能排出正确遮挡关系。
+16. **每个时间区间至少有一句机器可解析的调度句**，固定句式：`MM:SS.mmm <角色> 在画面左/中/右（参照物+方位）站定/坐下，面朝X；MM:SS.mmm 起向画面某侧移动，MM:SS.mmm 停在参照物+方位；MM:SS.mmm 镜尾保持某姿态/从某侧出画。` 走位必须写清起点、方向和终点参照物；所属节拍已有 `MM:SS.mmm–MM:SS.mmm` 时间区间时，区间内连续动作不必每句重复时间码，只有区间外或跨区间的独立走位才补单点时间。
 
 ### Ref2VA 满分范例（逐字参照这个段落结构）
 
@@ -101,7 +111,7 @@ N/A
 - `summary:` 第一行改为以 `[text generation] ` 开头（不是 `[reference generation]`），仍用 `<Subject N>` 指代。
 - `retention_analysis:` 每行改为：`<Subject k> (appears in [Shot 1]): fully_preserved - 按文字约束保持<名称/身份/面容/发型/服装/场景/外形>。`（不出现 `<Picture N>`、不出现 `锁定为 <Picture k>`）。
 - `detailed_description:` 版式与 Ref2VA 完全一致（中文风格总述一行 → 每个节拍 `[Shot k]` 一行 → 时间码 `MM:SS.mmm–MM:SS.mmm` 一行 → 中文镜头正文）；正文用 `<Subject N>` 指代，需要时把关键文字约束再写一遍（例：`李静，黑色齐肩发、米色套装外套……`），不得引用 `<Picture N>`。
-- `overall_soundscape:` 与 `non_diegetic_music:` 同 Ref2VA（中文写环境声；配乐写中文或 `N/A`）。
+- `overall_soundscape:` 写中文环境声/拟音；`non_diegetic_music:` 固定写 `N/A`，不生成背景音乐。
 
 ### T2VA 文字约束版范例
 
@@ -142,13 +152,14 @@ N/A
 2. 全文禁止出现 `<Picture` 字符串；角色/场景/道具只能通过 `subject_definitions` 的文字约束与 `<Subject N>` 指代。
 3. `subject_definitions` 每行必须带 `文字约束：`；`summary` 第一行必须以 `[text generation] ` 开头；`retention_analysis` 每行用 `按文字约束保持…`，不得写 `锁定为 <Picture N>`。
 4. 角色/场景/道具描述要足够具体可拍（年龄、面容、发型、服装、空间陈设、光线色调、道具外形材质等），后续镜头正文可重复关键约束避免跑形。
+5. `overall_soundscape` 写环境声/拟音；`non_diegetic_music` 固定为 `N/A`，不生成背景音乐。
 
 ---
 
 ## 三、两种模式通用的最终检查
 
 - 六个段首行**逐字**为：`subject_definitions:`、`summary:`、`retention_analysis:`、`detailed_description:`、`overall_soundscape:`、`non_diegetic_music:`；一个不少、顺序不变、全部顶格独占一行。
-- 每段都有内容（`non_diegetic_music` 可写 `N/A`）；段与段之间恰好空一行，段内不空行，结尾不追加解释。
+- 每段都有内容；`overall_soundscape` 写环境声/拟音，`non_diegetic_music` 必须逐字为 `N/A`；段与段之间恰好空一行，段内不空行，结尾不追加解释。
 - `asset_refs` 非空 → 必须用 Ref2VA 六段式（含 `<Picture N>`/`[reference generation]`/`锁定为 <Picture N>`）；`asset_refs` 为空 → 必须用 T2VA 文字约束版（全文无 `<Picture`、`[text generation]`、`按文字约束保持`）。
 - 需要台词时写 `角色名 (S1) 说：<d>[Chinese] 台词原文</d>` 或 `角色名 (S1) …：<d>[Chinese] …</d>`，主体编号必须是发声角色；没有台词不写。
 - 只输出 JSON，`prompt` 字段里的换行用 `\n` 表示；不要 Markdown 代码围栏或额外说明。

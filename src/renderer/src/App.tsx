@@ -4,10 +4,11 @@ import { Toaster } from './components/ui'
 import { useApp } from './lib/store'
 import Home from './pages/Home'
 import Workspace from './pages/Workspace'
+import MultiShotWorkbench from './pages/MultiShotWorkbench'
 import { primeModelScan } from './pages/SettingsTelaExtras'
 import Settings from './pages/Settings'
 
-export type View = 'home' | 'canvas' | 'settings'
+export type View = 'home' | 'canvas' | 'workbench' | 'settings'
 
 function TitleBar({ onHome }: { onHome: () => void }): JSX.Element {
   const tela = useApp((s) => s.tela)
@@ -67,6 +68,13 @@ export default function App(): JSX.Element {
   const init = useApp((s) => s.init)
   const patchJob = useApp((s) => s.patchJob)
   const refreshAssets = useApp((s) => s.refreshAssets)
+  const currentProjectId = useApp((s) => s.currentProjectId)
+
+  const openWorkbench = async (): Promise<void> => {
+    // 必须已有明确项目才进入工作台；首页入口会先弹项目选择，选定后再调用这里
+    if (!useApp.getState().currentProjectId) return
+    setView('workbench')
+  }
 
   useEffect(() => {
     init()
@@ -129,11 +137,15 @@ export default function App(): JSX.Element {
           </div>
         ) : view === 'home' ? (
           <div key="home" className="view-anim h-full">
-            <Home onOpenCanvas={() => setView('canvas')} onOpenSettings={() => setView('settings')} />
+            <Home onOpenCanvas={() => setView('canvas')} onOpenWorkbench={() => void openWorkbench()} onOpenSettings={() => setView('settings')} />
           </div>
         ) : view === 'canvas' ? (
           <div key="canvas" className="view-anim h-full">
-            <Workspace onExit={() => setView('home')} onSettings={() => setView('settings')} />
+            <Workspace onExit={() => setView('home')} onSettings={() => setView('settings')} onOpenWorkbench={() => void openWorkbench()} />
+          </div>
+        ) : view === 'workbench' ? (
+          <div key="workbench" className="view-anim h-full">
+            <MultiShotWorkbench projectId={currentProjectId || ''} onBack={() => setView('canvas')} />
           </div>
         ) : (
           <div key="settings" className="view-anim h-full">
