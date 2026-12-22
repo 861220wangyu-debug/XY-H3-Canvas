@@ -95,12 +95,15 @@ export async function request(url: string, options: RequestOptions = {}): Promis
       req.end()
     })
 
-  // 无代理的直连首跳：DNS 被污染时黑洞 IP 会一直吊着，先给 8s，失败立刻转 DoH
-  const firstHop = directOnly ? Math.min(timeout, 8000) : timeout
+  // 只有 GitHub 系域名需要「8 秒首跳 + DoH 兜底」防 DNS 污染。
+  // 不能对所有直连 HTTPS 都用 8 秒：DeepSeek 等大模型是非流式请求，首字节要等整段推理完成，
+  // 8 秒会被误判超时，然后整条请求再走 DoH 重试一次——每次调用白等 8 秒且重复计算，特别慢。
+  const githubDirect = directOnly && /(^|\.)(github\.com|githubusercontent\.com|githubassets\.com|ghcr\.io)$/i.test(u.hostname)
+  const firstHop = githubDirect ? Math.min(timeout, 8000) : timeout
 
   // GitHub 系域名在国内常年被 DNS 污染：getaddrinfo 会卡到 socket 超时都不触发，
   // 所以这类域名不等失败，直接用 DoH 解析出的真实 IP + SNI 连。
-  if (directOnly && /(^|\.)(github\.com|githubusercontent\.com|githubassets\.com|ghcr\.io)$/i.test(u.hostname)) {
+  if (githubDirect) {
     const doh = await dohAgentFor(url)
     if (doh) {
       try {

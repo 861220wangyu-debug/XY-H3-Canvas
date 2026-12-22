@@ -87,11 +87,14 @@ export interface ChatResult {
 export async function chatOnce(
   cfg: LlmConfig,
   args: LlmCompleteArgs,
-  opts: { retryWithoutJson?: boolean } = {}
+  opts: { retryWithoutJson?: boolean; tokenGrowthRetries?: number; maxTokenFallback?: boolean } = {}
 ): Promise<ChatResult> {
   const conf = ensure(cfg)
   const withImages = (args.images ?? []).length > 0
   const model = (args.model ?? '').trim() || (withImages ? conf.visionModel || conf.model : conf.model)
+  // 有些网关（如 DeepSeek）启用 response_format=json_object 时要求提示里出现 “json” 字样；
+  // 自动补一句，避免短剧工厂等纯结构化任务因为提示词措辞被 400 拒绝。
+  const systemText = args.json && !/json/i.test(`${args.system}\n${args.user}`) ? `${args.system}\n\n请只输出合法 JSON。` : args.system
   // 图多的时候整体缩小一点，避免一次请求几十 MB 被网关直接掐断
   const imgCount = (args.images ?? []).length
   const maxEdge = imgCount <= 1 ? 1536 : imgCount <= 3 ? 1280 : 1024
@@ -104,7 +107,7 @@ export async function chatOnce(
   const body = JSON.stringify({
     model,
     messages: [
-      { role: 'system', content: args.system },
+      { role: 'system', content: systemText },
       { role: 'user', content: userContent }
     ],
     temperature: args.temperature ?? conf.temperature ?? 0.35,
@@ -112,11 +115,16 @@ export async function chatOnce(
     ...(args.json ? { response_format: { type: 'json_object' } } : {})
   })
   const url = `${apiRoot(conf.baseUrl)}/chat/completions`
+  const configuredTimeout = conf.timeoutMs || 120_000
+  // 短剧分镜/剧本等 JSON 单批可能连续输出上万 token，120 秒会在长输出末尾被 abort，
+  // 随后又触发校验重试，表面上就是“生成异常缓慢”。长输出请求给足 10 分钟。
+  const longJsonRequest = Boolean(args.json && args.maxTokens && args.maxTokens >= 5000)
+  const timeoutMs = longJsonRequest ? Math.max(configuredTimeout, 600_000) : configuredTimeout
   const res = await request(url, {
     method: 'POST',
     headers: headers(conf),
     body,
-    timeoutMs: conf.timeoutMs || 120_000
+    timeoutMs
   })
   const text = res.body.toString('utf8')
   if (res.status < 200 || res.status >= 300) {
@@ -130,9 +138,21 @@ export async function chatOnce(
         `模型选错了：${model} 是图像生成模型，聊天补全接口不收它。到「设置 → AI 通道」把「视觉模型」清空（留空会回落主模型 ${conf.model}），或换成支持看图的对话模型。`
       )
     }
-    // 部分网关不认 response_format：去掉重试一次
-    if (args.json && opts.retryWithoutJson !== false && res.status === 400) {
-      return chatOnce(cfg, { ...args, json: false }, { retryWithoutJson: false })
+    const lowerErr = text.toLowerCase()
+    // 有些渠道对 max_tokens 有更低上限（例如只允许 4096/8192）。短剧工厂请求预算较大时，
+    // 先按安全上限重试，而不是直接让整个阶段失败。
+    if (
+      (res.status === 400 || res.status === 422) &&
+      args.maxTokens &&
+      args.maxTokens > 8192 &&
+      /max_tokens|max tokens|max_output|max output|maximum.{0,30}tokens|too many tokens|token.{0,20}limit/.test(lowerErr) &&
+      opts.maxTokenFallback !== false
+    ) {
+      return chatOnce(cfg, { ...args, maxTokens: 8192 }, { ...opts, maxTokenFallback: false })
+    }
+    // 部分网关不认 response_format：去掉重试一次（DeepSeek 的 “requires json word” 也走这里自动降级）
+    if (args.json && opts.retryWithoutJson !== false && (res.status === 400 || res.status === 422)) {
+      return chatOnce(cfg, { ...args, json: false }, { ...opts, retryWithoutJson: false })
     }
     throw new Error(`模型接口返回 ${res.status}：${text.slice(0, 400)}`)
   }
@@ -153,10 +173,37 @@ export async function chatOnce(
   const choice = data.choices?.[0]
   const raw = choice?.message?.content
   const out = Array.isArray(raw) ? raw.map((p) => p.text ?? '').join('') : raw ?? ''
+  const finish = String(choice?.finish_reason ?? '').toLowerCase()
+  /**
+   * 短剧工厂要长 JSON；推理模型（如 deepseek-flash）会先花几千 token 输出 reasoning_content，
+   * max_tokens 同时限制思考和正文。之前 6000/12000 的预算会被思考吃掉导致正文截断；
+   * 这里检测到 finish_reason=length 且 JSON 不完整时，自动扩大预算重试（最多 2 次，上限 64000）。
+   */
+  const jsonComplete = (): boolean => {
+    if (!out.trim()) return false
+    try {
+      const cleaned = out.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/i, '').trim()
+      JSON.parse(cleaned)
+      return true
+    } catch {
+      return false
+    }
+  }
+  if (finish === 'length' && (!args.json || !jsonComplete())) {
+    const retries = opts.tokenGrowthRetries ?? 0
+    const current = Number(args.maxTokens || 0)
+    if (retries < 2 && current > 0) {
+      const grown = Math.min(64000, Math.max(current + 4096, Math.ceil(current * 1.8)))
+      if (grown > current) {
+        return chatOnce(cfg, { ...args, maxTokens: grown }, { ...opts, tokenGrowthRetries: retries + 1 })
+      }
+    }
+    throw new Error(`模型输出被截断（finish_reason=length，max_tokens=${current || '默认'}）：推理模型的思考内容占用了输出预算，请调大模型输出上限或换非推理模型`)
+  }
   if (!out.trim()) {
     // 推理模型（agnes-2.5 / deepseek-r1 之类）会先把额度花在 reasoning_content 上，
     // 上限给小了就是 content 空、finish_reason=length，这种情况要说清楚而不是笼统报空
-    if (choice?.finish_reason === 'length') {
+    if (finish === 'length') {
       throw new Error('模型输出被截断：推理内容占满了 max_tokens，请调大上限或换非推理模型')
     }
     if (choice?.message?.reasoning_content) {
@@ -201,12 +248,20 @@ export async function llmTest(cfg: LlmConfig, model?: string): Promise<{ ok: boo
     let use = (model ?? cfg.model ?? '').trim()
     if (!use) use = preferTextModel(await llmModels(cfg))
     if (!use) throw new Error('接口返回的模型列表为空，请手动填写模型名')
+    // 短剧工厂强依赖严格 JSON 输出：连通性测试直接验证 JSON 模式，避免普通聊天能通但工厂阶段全部失败
     const r = await chatOnce({ ...cfg, model: use }, {
-      system: 'You are a connectivity probe. Answer with the single word OK.',
-      user: 'Reply with OK only.',
-      maxTokens: 96,
+      system: 'Connectivity probe. Output only a valid JSON object, no markdown.',
+      user: 'Return JSON: {"ok":true}',
+      json: true,
+      maxTokens: 256,
       temperature: 0
     })
+    const cleaned = r.text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/i, '').trim()
+    try {
+      JSON.parse(cleaned)
+    } catch {
+      return { ok: false, model: r.model, reply: r.text.slice(0, 80), error: '普通对话可返回内容，但 JSON 输出测试未通过（短剧工厂需要严格 JSON 对象）', latencyMs: Date.now() - t0 }
+    }
     return { ok: true, model: r.model, reply: r.text.slice(0, 60), latencyMs: Date.now() - t0 }
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }

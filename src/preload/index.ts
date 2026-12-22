@@ -324,6 +324,11 @@ const api = {
     }> => ipcRenderer.invoke(IPC.appUpdateCheck),
     /** 分发版：画布内下载新版并自动覆盖重启；源码版：拉取仓库最新代码 → 重建 → 自动重启 */
     updateInstall: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.appUpdateInstall),
+    /** 分发版：只在后台下载并校验更新包，完成后由用户确认重启 */
+    updateDownload: (): Promise<{ ok: boolean; message: string; readyToRestart?: boolean }> =>
+      ipcRenderer.invoke(IPC.appUpdateDownload),
+    /** 应用已下载的更新包并重启 */
+    updateApplyDownloaded: (): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke(IPC.appUpdateApply),
     /** 画布本体自更新进度（分发版下载/校验/准备安装） */
     onUpdateProgress: (
       cb: (p: { phase: 'download' | 'verify' | 'install' | 'error'; pct: number; text: string }) => void

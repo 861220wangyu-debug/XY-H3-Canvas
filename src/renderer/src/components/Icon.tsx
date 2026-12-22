@@ -90,6 +90,18 @@ const paths: Record<string, React.ReactNode> = {
   ),
   map: <path d="m3 6 6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14" />,
   stop: <rect x="6" y="6" width="12" height="12" rx="2" />,
+  lock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="9.5" rx="2" />
+      <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="5" y="10.5" width="14" height="9.5" rx="2" />
+      <path d="M8 10.5V7a4 4 0 0 1 7.6-1.7" />
+    </>
+  ),
   compass: (
     <>
       <circle cx="12" cy="12" r="9" />

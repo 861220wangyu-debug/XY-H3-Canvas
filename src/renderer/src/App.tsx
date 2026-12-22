@@ -7,6 +7,7 @@ import Workspace from './pages/Workspace'
 import MultiShotWorkbench from './pages/MultiShotWorkbench'
 import { primeModelScan } from './pages/SettingsTelaExtras'
 import Settings from './pages/Settings'
+import { UpdateCapsule } from './components/UpdateCapsule'
 
 export type View = 'home' | 'canvas' | 'workbench' | 'settings'
 
@@ -127,6 +128,7 @@ export default function App(): JSX.Element {
   return (
     <div className="flex h-full flex-col bg-[#141414] text-white">
       <TitleBar onHome={() => setView('home')} />
+      <UpdateCapsule />
       <div className="min-h-0 flex-1">
         {!ready ? (
           <div className="flex h-full items-center justify-center text-[13px] text-dim">正在启动 H3-Canvas…</div>

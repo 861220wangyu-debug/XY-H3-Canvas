@@ -82,8 +82,8 @@ export function LlmTab(): JSX.Element {
       <div>
         <div className="text-[14px] font-semibold">模型 API</div>
         <div className="mt-0.5 text-[11.5px] text-muted">
-          画布自带的大模型通道（OpenAI 兼容 <span className="mono">/chat/completions</span>）。提示词优化、右下角呼吸球 Agent 走这里；
-          生成仍然走 Tela，不经过这个接口。
+          画布自带的大模型通道（OpenAI 兼容 <span className="mono">/chat/completions</span>）。提示词优化、短剧工厂全流程、右下角呼吸球 Agent 共用这里；
+          生成仍然走 Tela，不经过这个接口。推理模型（如 deepseek-flash）会先占用输出预算做思考，短剧工厂已自动提高输出预算并支持截断重试。
         </div>
       </div>
 
@@ -107,7 +107,7 @@ export function LlmTab(): JSX.Element {
         </Field>
 
         <div className="grid grid-cols-2 gap-3">
-          <Field label="文本模型" hint="提示词优化、Agent 指令、分镜重写">
+          <Field label="文本模型" hint="提示词优化、短剧工厂、Agent 共用。deepseek-flash/reasoner 属推理模型会先思考，耗时高于 deepseek-chat 等非推理模型">
             {models.length ? (
               <select
                 value={draft.model}
@@ -183,6 +183,7 @@ export function LlmTab(): JSX.Element {
         <div className="text-[12.5px] font-medium text-white/80">这套接口会被谁调用</div>
         {[
           ['节点面板 · AI 优化提示词', '按节点类型与子模式套 H3 官方规则（文生 / 图生 / 参考生 / 首尾帧 / 图片摄影）'],
+          ['短剧工厂', '大纲 / 剧本 / 镜头语言 / 资产提示词 / 分镜提示词 / 美学评审 / 修复，全部输出严格 JSON'],
           ['右下角呼吸球 Agent', '把自然语言转成画布指令：改提示词、改参数、建节点、连线、跑生成'],
         ].map(([k, v]) => (
           <div key={k} className="flex gap-2 text-[11.5px] leading-[1.6]">

@@ -52,6 +52,8 @@ interface WbShot {
   status?: WbStatus
   error?: string
   progress?: number
+  /** 锁定后不参与逐镜自动/批量生成；已有成片仍可作为后续镜头的承接尾帧来源 */
+  locked?: boolean
 }
 
 interface WbEpisode {
@@ -211,7 +213,7 @@ const H3_AI_SYSTEM_PROMPT = [
 ].join('\n')
 
 function newShot(i = 0): WbShot {
-  return { id: uid('sh'), title: `镜头 ${i + 1}`, prompt: '', seconds: 5, extraRefs: [], chainPrev: true, chainTailFrames: 22, chainMode: 'extend22', status: 'idle' }
+  return { id: uid('sh'), title: `镜头 ${i + 1}`, prompt: '', seconds: 5, extraRefs: [], chainPrev: true, chainTailFrames: 22, chainMode: 'extend22', status: 'idle', locked: false }
 }
 
 function defaultDoc(): WbDoc {
@@ -268,7 +270,8 @@ function normalizeDoc(raw: unknown): WbDoc {
           jobId: typeof s.jobId === 'string' ? s.jobId : undefined,
           status: (s.status as WbStatus) || (typeof s.resultPath === 'string' && s.resultPath ? 'done' : 'idle'),
           error: typeof s.error === 'string' ? s.error : undefined,
-          progress: typeof s.progress === 'number' ? s.progress : undefined
+          progress: typeof s.progress === 'number' ? s.progress : undefined,
+          locked: s.locked === true
         }))
       return {
         id: typeof e.id === 'string' && e.id ? e.id : uid('ep'),
@@ -304,6 +307,52 @@ function normalizeDoc(raw: unknown): WbDoc {
     denoise: typeof r.denoise === 'number' && Number.isFinite(r.denoise) ? r.denoise : undefined,
     updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now()
   }
+}
+
+const CHAIN_MODES = ['off', 'keyframe', 'extend22', 'extend5'] as const
+type ChainMode = (typeof CHAIN_MODES)[number]
+
+function effectiveChainMode(shot: Pick<WbShot, 'chainMode' | 'chainTailFrames' | 'chainPrev'>): ChainMode {
+  if ((CHAIN_MODES as readonly string[]).includes(shot.chainMode || '')) return shot.chainMode as ChainMode
+  if (shot.chainTailFrames === 5) return 'extend5'
+  return shot.chainPrev === false ? 'off' : 'extend22'
+}
+
+function chainTailFramesFor(mode: ChainMode): 5 | 22 {
+  return mode === 'extend5' ? 5 : 22
+}
+
+/** 切换整集生成引擎时，把旧 chain 开关和新版 chainMode 双向同步，避免 UI 选项与提交回退规则不一致。 */
+function syncShotChainForEpisodeMode<T extends WbShot>(shot: T, episodeMode: WbEpisode['mode']): T {
+  const mode = effectiveChainMode(shot)
+  const chainPrev = mode !== 'off'
+  const chainTailFrames = chainTailFramesFor(mode)
+  if (episodeMode === 'continuous') return { ...shot, chainPrev, chainTailFrames }
+  return { ...shot, chainMode: mode, chainPrev, chainTailFrames }
+}
+
+type ChainSource = {
+  path?: string
+  source?: WbShot
+  /** 最近的未锁定前置镜无成片：按顺序仍需等待它，不能跨过它抢跑 */
+  blockedBy?: WbShot
+  /** 中间跳过的都是锁定镜，且没有任何可用成片 */
+  lockedGap?: boolean
+}
+
+/**
+ * 找本镜的承接尾帧来源：
+ * - 优先最近一个已有成片的镜头（它可能是被锁定的上一镜，锁定只代表不重新生成，不影响尾帧读取）；
+ * - 若遇到未锁定且无成片的前置镜，则按队列顺序被它阻塞；
+ * - 锁定但无成片的占位镜直接跳过，继续向前找可用尾帧。
+ */
+function resolveChainSource(shots: WbShot[], targetIndex: number): ChainSource {
+  for (let i = targetIndex - 1; i >= 0; i -= 1) {
+    const candidate = shots[i]
+    if (candidate.resultPath) return { path: candidate.resultPath, source: candidate }
+    if (!candidate.locked) return { blockedBy: candidate }
+  }
+  return targetIndex > 0 ? { lockedGap: true } : {}
 }
 
 /** 分镜秒数输入：允许自由输入，失焦/回车再钳制到 1–15 */
@@ -420,6 +469,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   const timelineScrollRef = useRef<HTMLDivElement>(null)
   /** 逐镜整集生成时的续拍队列：上一镜完成后自动提交下一镜（带上一镜尾帧引导） */
   const autoRunRef = useRef<{ epId: string } | null>(null)
+  /** 用户已点取消、但取消时任务还在取尾帧/提交请求中的镜头；拿到 jobId 后立即补取消，防止异步提交复活。 */
+  const cancelRequestedShotIdsRef = useRef<Set<string>>(new Set())
+  /** 用户主动取消且已收到 canceled 事件的 job：不按失败标红，回到可重新生成的 idle。 */
+  const canceledJobIdsRef = useRef<Set<string>>(new Set())
   const continueRunRef = useRef<(epId: string, doneShotId: string, donePath?: string) => void>(() => {})
   const projectName = projects.find((p) => p.id === projectId)?.name || '项目'
 
@@ -540,6 +593,9 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
               if (e.type === 'failed' || e.type === 'canceled') {
                 // 重试任务失败/取消时，旧成片仍然有效：保持 done，不显示假失败
                 if (ep.resultPath) return { ...ep, status: 'done', progress: 1, error: undefined }
+                if (e.type === 'canceled' && canceledJobIdsRef.current.has(e.jobId)) {
+                  return { ...ep, jobId: undefined, status: 'idle', progress: undefined, error: undefined }
+                }
                 return { ...ep, jobId: e.jobId, status: 'error', error: e.error || (e.type === 'canceled' ? '已取消' : '生成失败') }
               }
               return ep
@@ -555,6 +611,9 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                   if (e.type === 'failed' || e.type === 'canceled') {
                     // 最新重试失败/取消但已有成功成片：维持已完成状态与耗时，避免已完成分镜被标红
                     if (s.resultPath) return { ...s, status: 'done', progress: 1, error: undefined }
+                    if (e.type === 'canceled' && canceledJobIdsRef.current.has(e.jobId)) {
+                      return { ...s, jobId: undefined, status: 'idle', progress: undefined, error: undefined }
+                    }
                     return { ...s, jobId: e.jobId, status: 'error', error: e.error || (e.type === 'canceled' ? '已取消' : '生成失败') }
                   }
                   return s
@@ -568,10 +627,15 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       })
       if (e.type === 'succeeded') void refreshAssets()
       if (e.type === 'succeeded' && isSh) {
-        // 等本轮 React 状态提交后再推进逐镜续拍队列
-        window.setTimeout(() => continueRunRef.current(id, e.assetPaths?.[0] || ''), 80)
-        // 同时推进任意手动点击生成的「等待上一镜」队列（不依赖整集自动队列是否在跑）
-        window.setTimeout(() => pumpWaitingRef.current(), 80)
+        const donePath = e.assetPaths?.[0] || ''
+        // 等本轮 React 状态提交后再推进逐镜续拍队列。
+        // continueRun 的第一个参数是 epId；事件 nodeId 只带 shotId，必须反查所属分集，不能把 shotId 当 epId。
+        window.setTimeout(() => {
+          const epId = docRef.current.episodes.find((ep) => ep.shots.some((s) => s.id === id))?.id
+          if (epId) continueRunRef.current(epId, id, donePath)
+          // 同时推进任意手动点击生成的「等待上一镜」队列（不依赖整集自动队列是否在跑）
+          pumpWaitingRef.current()
+        }, 80)
       }
       if ((e.type === 'failed' || e.type === 'canceled') && isSh && autoRunRef.current) {
         const auto = autoRunRef.current
@@ -587,6 +651,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
 
   const selectedEp = doc.episodes.find((e) => e.id === selectedEpId) || doc.episodes[0]
   const selectedShot = selectedEp?.shots.find((s) => s.id === selectedShotId) || selectedEp?.shots[0]
+  const selectedChainMode = selectedShot ? effectiveChainMode(selectedShot) : 'off'
   const totalShots = doc.episodes.reduce((a, e) => a + e.shots.length, 0)
   const totalDuration = doc.episodes.reduce((a, e) => a + sumSec(e.shots), 0)
 
@@ -675,6 +740,13 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   const updateShot = (epId: string, shotId: string, fn: (s: WbShot) => WbShot): void =>
     updateEpisode(epId, (ep) => ({ ...ep, shots: ep.shots.map((s) => (s.id === shotId ? fn(s) : s)) }))
 
+  const switchEpisodeMode = (epId: string, mode: WbEpisode['mode']): void => {
+    updateEpisode(epId, (ep) => {
+      if (ep.mode === mode) return ep
+      return { ...ep, mode, shots: ep.shots.map((s) => syncShotChainForEpisodeMode(s, mode)) }
+    })
+  }
+
   const addEpisode = (): void => {
     const id = uid('ep')
     mutate((d) => {
@@ -699,7 +771,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         error: undefined,
         resultPath: undefined,
         exportPath: undefined,
-        shots: src.shots.map((s) => ({ ...s, id: uid('sh'), prompt: s.prompt, chainPrev: s.chainPrev !== false, chainTailFrames: s.chainTailFrames === 5 ? 5 : 22, chainMode: s.chainMode || (s.chainTailFrames === 5 ? 'extend5' : s.chainPrev !== false ? 'extend22' : 'off'), jobId: undefined, status: 'idle', progress: undefined, error: undefined, resultPath: undefined, extraRefs: [...s.extraRefs] }))
+        shots: src.shots.map((s) => ({ ...s, id: uid('sh'), prompt: s.prompt, chainPrev: s.chainPrev !== false, chainTailFrames: s.chainTailFrames === 5 ? 5 : 22, chainMode: s.chainMode || (s.chainTailFrames === 5 ? 'extend5' : s.chainPrev !== false ? 'extend22' : 'off'), jobId: undefined, status: 'idle', progress: undefined, error: undefined, resultPath: undefined, locked: s.locked === true, extraRefs: [...s.extraRefs] }))
       }
       const eps = [...d.episodes]
       eps.splice(idx + 1, 0, cp)
@@ -1059,9 +1131,31 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         const s = rsw as Record<string, unknown>
         const prompt = String(s.prompt ?? '').trim().replace(/\{\{\s*(<(?:Picture|Audio|Video)\s+\d+>)\s*\}\}/g, '$1')
         if (!prompt) return
-        shots.push({ id: uid('sh'), title: String(s.title ?? `镜头 ${si + 1}`), prompt, seconds: clampSec(s.seconds), extraRefs: [], status: 'idle' })
+        const chainPrev = s.chainPrev !== false
+        const chainTailFrames = s.chainTailFrames === 5 ? 5 : 22
+        const chainMode: ChainMode = CHAIN_MODES.find((m) => m === s.chainMode)
+          ?? (chainTailFrames === 5 ? 'extend5' : chainPrev ? 'extend22' : 'off')
+        shots.push({
+          ...newShot(si),
+          id: uid('sh'),
+          title: String(s.title ?? `镜头 ${si + 1}`),
+          prompt,
+          seconds: clampSec(s.seconds),
+          extraRefs: [],
+          chainPrev,
+          chainTailFrames,
+          chainMode
+        })
       })
-      if (shots.length) episodes.push({ id: uid('ep'), title: String(r.title ?? `第 ${ei + 1} 集`), mode: 'continuous', shots, status: 'idle' })
+      if (shots.length) {
+        episodes.push({
+          id: uid('ep'),
+          title: String(r.title ?? `第 ${ei + 1} 集`),
+          mode: r.mode === 'independent' ? 'independent' : 'continuous',
+          shots,
+          status: 'idle'
+        })
+      }
     })
     if (!episodes.length) throw new Error('没有可导入的分镜（每个分镜需要 prompt）')
     const title = typeof raw.title === 'string' ? raw.title : fallbackTitle
@@ -1254,10 +1348,14 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
    * 若本镜开启「承接上一镜」，先取上一镜成片的最后一帧（项目内资产），
    * 通过 softFirstFrame → Ref2VA/multiref/standard 的 --first-frame 引导作为本镜首帧软锁。
    */
-  const submitIndependentShot = async (epId: string, shot: WbShot, prevPathOverride?: string): Promise<'submitted' | 'waiting' | 'failed'> => {
+  const submitIndependentShot = async (epId: string, shot: WbShot, prevPathOverride?: string): Promise<'submitted' | 'waiting' | 'failed' | 'canceled' | 'locked'> => {
     const ep = docRef.current.episodes.find((e) => e.id === epId)
     if (!ep) return 'failed'
+    if (shot.locked) return 'locked'
     const idx = ep.shots.findIndex((s) => s.id === shot.id)
+    // 队列 effect 会随进度事件反复触发；已经在等待且本轮没有新的上一镜成片路径时直接幂等返回，
+    // 不能再次 updateShot/toast，否则状态更新会继续触发 effect，形成排队提示刷屏。
+    if (!prevPathOverride && ep.shots[idx]?.status === 'waiting') return 'waiting'
     // 严格保持分镜顺序：前面还有「等待上一镜」的镜头时，后面的镜头不能抢跑进入 Tela 队列，
     // 否则续接镜头要等上一镜完成才提交，会被已经排队的后镜插队。
     const earlierWaiting = ep.shots.slice(0, idx).find((s) => s.status === 'waiting')
@@ -1266,17 +1364,25 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       toast(`已按顺序排队：等待前面的「${earlierWaiting.title}」完成后自动开始「${shot.title}」`, 'info')
       return 'waiting'
     }
-    const mode = shot.chainMode || (shot.chainTailFrames === 5 ? 'extend5' : shot.chainPrev !== false ? 'extend22' : 'off')
+    const mode = effectiveChainMode(shot)
     let softFirstFrame: string | undefined
     let extendClip: string | undefined
     let extendFrames = 0
     if (idx > 0 && mode !== 'off') {
-      const prev = ep.shots[idx - 1]
-      const prevPath = prevPathOverride || prev?.resultPath
+      const chainSource = resolveChainSource(ep.shots, idx)
+      // 实时成功事件可能早于 docRef 中的 resultPath 落盘；调用方显式传入的新成片路径作为兜底。
+      const prevPath = chainSource.path || prevPathOverride
+      const waitShot = chainSource.blockedBy || ep.shots[idx - 1]
       if (!prevPath) {
+        if (chainSource.lockedGap) {
+          const msg = '前面的锁定镜头没有成片，无法提取承接尾帧；请先手动生成/上传该镜头，或关闭本镜承接'
+          updateShot(epId, shot.id, (s) => ({ ...s, status: 'error', progress: undefined, error: msg }))
+          toast(msg, 'error')
+          return 'failed'
+        }
         // 上一镜还没成片：本镜先进入「等待上一镜」队列，不占用 Tela 队列也不报错；上一镜完成后由等待队列泵提交。
         updateShot(epId, shot.id, (s) => ({ ...s, status: 'waiting', jobId: undefined, elapsedSec: undefined, error: undefined, progress: undefined, softFirstFrame: undefined }))
-        toast(`已加入等待队列：等待上一镜「${prev?.title || '上一镜'}」完成，完成后会自动${mode === 'keyframe' ? '锁定尾帧' : '抽帧续接'}并开始生成「${shot.title}」`, 'info')
+        toast(`已加入等待队列：等待上一镜「${waitShot?.title || '上一镜'}」完成，完成后会自动${mode === 'keyframe' ? '锁定尾帧' : '抽帧续接'}并开始生成「${shot.title}」`, 'info')
         return 'waiting'
       }
       if (mode === 'keyframe') {
@@ -1284,12 +1390,17 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         try {
           const lf = await window.api.tela.lastFrame({ projectId, videoPath: prevPath })
           if (lf.ok && lf.path) softFirstFrame = lf.path
+          else throw new Error('尾帧文件未生成')
         } catch (e) {
-          toast(`提取上一镜尾帧失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+          const msg = e instanceof Error ? e.message : String(e)
+          updateShot(epId, shot.id, (s) => ({ ...s, status: 'error', progress: undefined, error: `提取上一镜尾帧失败：${msg}` }))
+          toast(`提取上一镜尾帧失败：${msg}`, 'error')
           return 'failed'
         }
         if (!softFirstFrame) {
-          toast('提取上一镜尾帧失败，无法用首尾帧锁定续接本镜', 'error')
+          const msg = '无法用首尾帧锁定续接本镜'
+          updateShot(epId, shot.id, (s) => ({ ...s, status: 'error', progress: undefined, error: msg }))
+          toast(`提取上一镜尾帧失败，${msg}`, 'error')
           return 'failed'
         }
       } else {
@@ -1301,10 +1412,17 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
           if (!tf.ok || !tf.path) throw new Error(tf.error || '尾段裁剪失败')
           extendClip = tf.path
         } catch (e) {
-          toast(`抽取上一镜最后 ${extendFrames} 帧失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+          const msg = e instanceof Error ? e.message : String(e)
+          updateShot(epId, shot.id, (s) => ({ ...s, status: 'error', progress: undefined, error: `抽取上一镜最后 ${extendFrames} 帧失败：${msg}` }))
+          toast(`抽取上一镜最后 ${extendFrames} 帧失败：${msg}`, 'error')
           return 'failed'
         }
       }
+    }
+    if (cancelRequestedShotIdsRef.current.has(shot.id)) {
+      cancelRequestedShotIdsRef.current.delete(shot.id)
+      updateShot(epId, shot.id, (s) => ({ ...s, status: 'idle', jobId: undefined, progress: undefined, error: undefined }))
+      return 'canceled'
     }
     const refs = Array.from(new Set([...docRef.current.globalImages, ...shot.extraRefs])).slice(0, 9)
     const hasRefs = refs.length > 0 || docRef.current.globalAudios.length > 0 || !!shot.previsVideo
@@ -1335,6 +1453,12 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       ...(isExtend ? { videoFile: extendClip } : shot.previsVideo ? { videoFile: shot.previsVideo } : {}),
       title: `多分镜 · ${ep.title} · ${shot.title}`
     })
+    if (cancelRequestedShotIdsRef.current.has(shot.id)) {
+      cancelRequestedShotIdsRef.current.delete(shot.id)
+      await window.api.tela.cancel(job.id).catch(() => undefined)
+      updateShot(epId, shot.id, (s) => ({ ...s, jobId: job.id, status: 'idle', elapsedSec: undefined, progress: undefined, error: undefined }))
+      return 'canceled'
+    }
     updateShot(epId, shot.id, (s) => ({ ...s, jobId: job.id, status: 'queued', elapsedSec: undefined, error: undefined, progress: undefined, softFirstFrame }))
     return 'submitted'
   }
@@ -1348,17 +1472,17 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       if (ep.mode !== 'independent') continue
       for (let i = 1; i < ep.shots.length; i += 1) {
         const shot = ep.shots[i]
-        if (shot.status !== 'waiting') continue
-        const prev = ep.shots[i - 1]
-        if (!prev?.resultPath) continue
+        if (shot.locked || shot.status !== 'waiting') continue
+        const chain = resolveChainSource(ep.shots, i)
+        const chainShot = chain.source || chain.blockedBy
+        // 前置镜正在重抽时可能仍保留旧 resultPath；必须等它真正结束，不能拿旧尾帧推进下一镜。
+        if (!chain.path || !chainShot || chainShot.status === 'waiting' || chainShot.status === 'queued' || chainShot.status === 'running') continue
         if (pumpingShotIds.current.has(shot.id)) continue
         pumpingShotIds.current.add(shot.id)
         void (async () => {
           try {
-            const res = await submitIndependentShot(ep.id, shot, prev.resultPath)
-            if (res === 'failed') {
-              updateShot(ep.id, shot.id, (s) => ({ ...s, status: 'error', error: '等待上一镜后自动提交失败' }))
-            }
+            await submitIndependentShot(ep.id, shot, chain.path)
+            // failed / canceled 时 submitIndependentShot 或 cancelTarget 已写入具体状态与错误，不能再覆盖。
           } catch (e) {
             updateShot(ep.id, shot.id, (s) => ({ ...s, status: 'error', error: e instanceof Error ? e.message : String(e) }))
           } finally {
@@ -1381,7 +1505,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       return
     }
     const idx = ep.shots.findIndex((s) => s.id === doneShotId)
-    const next = idx >= 0 ? ep.shots[idx + 1] : undefined
+    let nextIdx = idx + 1
+    // 锁定镜不参与自动生成；但它的成片仍会在 submitIndependentShot 中作为后续镜头的尾帧来源。
+    while (nextIdx < ep.shots.length && ep.shots[nextIdx].locked) nextIdx += 1
+    const next = idx >= 0 ? ep.shots[nextIdx] : undefined
     if (!next) {
       autoRunRef.current = null
       updateEpisode(epId, (e) => ({ ...e, status: 'done', error: undefined }))
@@ -1393,13 +1520,24 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       pumpWaitingRef.current()
       return
     }
+    // 重复完成事件或上一镜回调延迟时，下一镜可能已经在队列/生成中，不能重复提交。
+    if (next.status === 'queued' || next.status === 'running') return
     void (async () => {
       try {
         const res = await submitIndependentShot(epId, next, donePath)
-        if (res !== 'submitted') autoRunRef.current = null
+        if (res === 'failed') {
+          autoRunRef.current = null
+          updateEpisode(epId, (e) => ({ ...e, status: 'error', error: `第 ${nextIdx + 1} 镜提交失败，自动续跑已停止` }))
+        } else if (res === 'canceled' || res === 'locked') {
+          autoRunRef.current = null
+        }
+        // waiting 由统一等待队列泵接管；submitted 后等下一镜 succeeded 再推进。
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
         autoRunRef.current = null
-        toast(`提交下一镜失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+        updateShot(epId, next.id, (s) => ({ ...s, status: 'error', progress: undefined, error: `提交下一镜失败：${msg}` }))
+        updateEpisode(epId, (ep) => ({ ...ep, status: 'error', error: msg }))
+        toast(`提交下一镜失败：${msg}`, 'error')
       }
     })()
   }
@@ -1412,8 +1550,13 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       return
     }
     const shots = ep.shots.map((s) => ({ ...s, prompt: s.prompt.trim() }))
-    if (shots.some((s) => !s.prompt)) {
-      toast('本集还有分镜提示词为空，请先填写或删除空分镜', 'warn')
+    const generatableShots = ep.mode === 'independent' ? shots.filter((s) => !s.locked) : shots
+    if (ep.mode === 'independent' && !generatableShots.length) {
+      toast('本集分镜均已锁定，没有需要提交生成的镜头；解锁后才能重新生成', 'warn')
+      return
+    }
+    if (generatableShots.some((s) => !s.prompt)) {
+      toast('待生成分镜中还有提示词为空，请先填写、删除空分镜或锁定该镜', 'warn')
       return
     }
     setBusy('episode')
@@ -1451,17 +1594,27 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         const chainCount = shots.slice(1).filter((s) => s.chainPrev !== false).length
         toast(`已提交整集连续生成：${ep.title}（${shots.length} 镜 / ${total}s，其中 ${chainCount} 处承接上一镜）`, 'ok')
       } else {
-        // 逐镜生成：按顺序逐镜提交；上一镜完成后自动取尾帧，作为下一镜的首帧软锁（--first-frame）
-        autoRunRef.current = { epId: ep.id }
-        updateEpisode(ep.id, (e) => ({ ...e, status: 'running', error: undefined }))
-        const res = await submitIndependentShot(ep.id, shots[0])
-        if (res !== 'submitted') {
-          autoRunRef.current = null
-          updateEpisode(ep.id, (e) => ({ ...e, status: 'error', error: '第 1 镜提交失败' }))
+        // 逐镜生成：按顺序逐镜提交；锁定镜跳过，但锁定镜已有成片时仍可作为后续镜头的尾帧来源。
+        const firstIdx = shots.findIndex((s) => !s.locked)
+        const firstShot = shots[firstIdx]
+        if (!firstShot) {
+          setBusy('')
           return
         }
-        const chainCount = shots.slice(1).filter((s) => s.chainPrev !== false).length
-        toast(`已提交第 1 镜，逐镜续拍队列已启动（${shots.length} 镜，其中 ${chainCount} 处承接上一镜尾帧）`, 'ok')
+        const lockedCount = shots.filter((s) => s.locked).length
+        autoRunRef.current = { epId: ep.id }
+        shots.forEach((s) => cancelRequestedShotIdsRef.current.delete(s.id))
+        updateEpisode(ep.id, (e) => ({ ...e, status: 'running', error: undefined }))
+        const res = await submitIndependentShot(ep.id, firstShot)
+        if (res !== 'submitted') {
+          autoRunRef.current = null
+          if (res !== 'waiting') {
+            updateEpisode(ep.id, (e) => ({ ...e, status: 'error', error: `第 ${firstIdx + 1} 镜提交失败` }))
+          }
+          return
+        }
+        const chainCount = generatableShots.slice(1).filter((s) => effectiveChainMode(s) !== 'off').length
+        toast(`已提交第 ${firstIdx + 1} 镜，逐镜续拍队列已启动（${generatableShots.length} 镜待生成${lockedCount ? `，跳过 ${lockedCount} 个锁定镜` : ''}，其中 ${chainCount} 处承接）`, 'ok')
       }
     } catch (e) {
       autoRunRef.current = null
@@ -1480,6 +1633,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       toast('当前分集是「整集连续生成」模式；要单独重抽某一镜，请先切换到「逐镜生成后拼接」', 'info')
       return
     }
+    if (shot.locked) {
+      toast('该分镜已锁定，不会参与生成；请先点击解锁按钮再手动重抽', 'info')
+      return
+    }
     if (!shot.prompt.trim()) {
       toast('请先填写本镜提示词', 'warn')
       return
@@ -1489,6 +1646,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       return
     }
     autoRunRef.current = null
+    cancelRequestedShotIdsRef.current.delete(shotId)
     setBusy('shot')
     try {
       const res = await submitIndependentShot(epId, { ...shot, prompt: shot.prompt.trim() })
@@ -1501,21 +1659,92 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     }
   }
 
-  const cancelTarget = async (epId: string, shotId?: string): Promise<void> => {
-    const ep = docRef.current.episodes.find((e) => e.id === epId)
-    const target = shotId ? ep?.shots.find((s) => s.id === shotId) : ep
-    if (!target) return
-    if (shotId && target.status === 'waiting') {
-      updateShot(epId, shotId, (s) => ({ ...s, status: 'idle', jobId: undefined, elapsedSec: undefined, error: undefined, progress: undefined }))
-      if (autoRunRef.current?.epId === epId) autoRunRef.current = null
-      toast('已取消等待上一镜', 'ok')
+  const cancelRemoteJob = async (jobId: string, silent = false): Promise<void> => {
+    const res = await window.api.tela.cancel(jobId)
+    if (res.ok) {
+      canceledJobIdsRef.current.add(jobId)
+      if (!silent) toast('已从 Tela 队列取消任务', 'ok')
       return
     }
-    if (!target.jobId) return
+    // Tela 的 DELETE /queue/:id 只能移除 pending；活动任务必须走无 task_id 的全局中止接口。
+    // 主进程已确认当前 active.id 就是这个 remoteId，这里再让用户明确确认一次。
+    if (res.reason?.includes('正在渲染')) {
+      const force = window.confirm(`${res.reason}\n\n是否立即中止 Tela 当前正在渲染的任务？`)
+      if (!force) return
+      const current = await window.api.tela.taskCancel()
+      if (!current.ok) throw new Error(current.message || 'Tela 拒绝中止当前渲染')
+      canceledJobIdsRef.current.add(jobId)
+      if (!silent) toast('已请求中止当前渲染', 'ok')
+      return
+    }
+    throw new Error(res.reason || 'Tela 取消失败')
+  }
+
+  const cancelLocalShot = (epId: string, shotId: string, waiting: boolean, silent = false): void => {
+    cancelRequestedShotIdsRef.current.add(shotId)
+    updateShot(epId, shotId, (s) => ({
+      ...s,
+      status: 'idle',
+      jobId: undefined,
+      elapsedSec: undefined,
+      progress: undefined,
+      error: undefined
+    }))
     if (autoRunRef.current?.epId === epId) autoRunRef.current = null
+    if (!silent) toast(waiting ? '已取消等待上一镜' : '已取消提交中的任务，拿到 Tela 任务后会自动撤回', 'ok')
+  }
+
+  const cancelTarget = async (epId: string, shotId?: string): Promise<void> => {
+    const ep = docRef.current.episodes.find((e) => e.id === epId)
+    if (!ep) return
+
+    if (shotId) {
+      const shot = ep.shots.find((s) => s.id === shotId)
+      if (!shot) return
+      if (autoRunRef.current?.epId === epId) autoRunRef.current = null
+
+      if (shot.status === 'waiting' || (['queued', 'running'].includes(shot.status || '') && !shot.jobId)) {
+        cancelLocalShot(epId, shotId, shot.status === 'waiting')
+        return
+      }
+      if (!shot.jobId) return
+      try {
+        await cancelRemoteJob(shot.jobId)
+      } catch (e) {
+        toast(`取消失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+      }
+      return
+    }
+
+    // 取消整集：逐镜模式下 episode 本身没有单一 jobId，必须取消本集所有等待/排队/渲染中的镜头。
+    if (autoRunRef.current?.epId === epId) autoRunRef.current = null
+    const activeShots = ep.shots.filter((s) => ['waiting', 'queued', 'running'].includes(s.status || ''))
+    if (ep.mode === 'independent') {
+      if (!activeShots.length) {
+        updateEpisode(epId, (e) => ({ ...e, status: 'idle', progress: undefined }))
+        return
+      }
+      const errors: string[] = []
+      for (const shot of activeShots) {
+        if (shot.status === 'waiting' || !shot.jobId) {
+          cancelLocalShot(epId, shot.id, shot.status === 'waiting', true)
+          continue
+        }
+        try {
+          await cancelRemoteJob(shot.jobId, true)
+        } catch (e) {
+          errors.push(`${shot.title}：${e instanceof Error ? e.message : String(e)}`)
+        }
+      }
+      updateEpisode(epId, (e) => ({ ...e, status: 'idle', progress: undefined }))
+      if (errors.length) toast(`部分任务取消失败：${errors.slice(0, 2).join('；')}`, 'error')
+      else toast(`已取消本集 ${activeShots.length} 个等待/生成任务`, 'ok')
+      return
+    }
+
+    if (!ep.jobId) return
     try {
-      await window.api.tela.cancel(target.jobId)
-      toast('已取消任务', 'ok')
+      await cancelRemoteJob(ep.jobId)
     } catch (e) {
       toast(`取消失败：${e instanceof Error ? e.message : String(e)}`, 'error')
     }
@@ -2161,34 +2390,54 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     </div>
                     {selectedEp.shots.findIndex((s) => s.id === selectedShot.id) > 0 ? (
                     <div className="rounded-lg border border-white/[0.06] bg-white/[0.025] px-2 py-1.5">
+                      <div className="mb-1 flex items-center justify-between">
+                        <span className="text-[10px] text-white/50">承接上一镜方式</span>
+                        <span className="text-[9px] text-white/25">{selectedEp.mode === 'continuous' ? 'Tela chain' : '单选 · 互斥'}</span>
+                      </div>
                       {selectedEp.mode === 'continuous' ? (
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="flex cursor-pointer items-center gap-1.5 text-[10.5px] text-white/60" title="整集连续模式由 Tela Storyboard 的 chain 自动衔接上一镜">
-                            <input
-                              type="checkbox"
-                              className="h-3.5 w-3.5 accent-[#35e6c2]"
-                              checked={selectedShot.chainPrev !== false}
-                              onChange={(e) => updateShot(selectedEp.id, selectedShot.id, (s) => ({ ...s, chainPrev: e.target.checked }))}
-                            />
-                            承接上一镜（Tela Storyboard chain）
-                          </label>
-                          <span className="text-right text-[9px] leading-tight text-white/25">整集连续模式</span>
-                        </div>
+                        <>
+                          <select
+                            value={selectedShot.chainPrev === false ? 'off' : 'chain'}
+                            onChange={(e) => {
+                              const enabled = e.target.value === 'chain'
+                              updateShot(selectedEp.id, selectedShot.id, (s) => {
+                                const previousMode = effectiveChainMode(s)
+                                const nextMode: ChainMode = enabled
+                                  ? previousMode === 'off'
+                                    ? (s.chainTailFrames === 5 ? 'extend5' : 'extend22')
+                                    : previousMode
+                                  : 'off'
+                                return {
+                                  ...s,
+                                  chainPrev: enabled,
+                                  chainMode: nextMode,
+                                  chainTailFrames: chainTailFramesFor(nextMode),
+                                  softFirstFrame: undefined
+                                }
+                              })
+                            }}
+                            className="h-7 w-full rounded-md border border-white/10 bg-[#10141c] px-2 text-[10.5px] text-white/75 outline-none focus:border-[#35e6c2]/45"
+                          >
+                            <option value="chain">承接上一镜（Tela Storyboard chain）</option>
+                            <option value="off">不承接（关闭本镜 chain）</option>
+                          </select>
+                          <div className="mt-1.5 text-[9px] leading-relaxed text-white/25">
+                            {selectedShot.chainPrev === false
+                              ? '本镜不承接上一镜；整集连续任务会在 shotsPlan 中关闭该镜 chain。'
+                              : '整集连续模式由 Tela Storyboard 原生 chain 自动衔接，不提取本地尾帧或尾段；需要尾帧锁定/抽帧续接时，请切换到「逐镜」模式。'}
+                          </div>
+                        </>
                       ) : (
                         <>
-                          <div className="mb-1 flex items-center justify-between">
-                            <span className="text-[10px] text-white/50">承接上一镜方式</span>
-                            <span className="text-[9px] text-white/25">单选 · 互斥</span>
-                          </div>
                           <select
-                            value={selectedShot.chainMode || (selectedShot.chainTailFrames === 5 ? 'extend5' : selectedShot.chainPrev !== false ? 'extend22' : 'off')}
+                            value={selectedChainMode}
                             onChange={(e) => {
-                              const mode = e.target.value as WbShot['chainMode']
+                              const mode = e.target.value as ChainMode
                               updateShot(selectedEp.id, selectedShot.id, (s) => ({
                                 ...s,
                                 chainMode: mode,
                                 chainPrev: mode !== 'off',
-                                chainTailFrames: mode === 'extend5' ? 5 : 22,
+                                chainTailFrames: chainTailFramesFor(mode),
                                 softFirstFrame: undefined
                               }))
                             }}
@@ -2200,9 +2449,9 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                             <option value="extend5">抽帧续接 · 最后 5 帧</option>
                           </select>
                           <div className="mt-1.5 text-[9px] leading-relaxed text-white/25">
-                            {(selectedShot.chainMode || (selectedShot.chainTailFrames === 5 ? 'extend5' : selectedShot.chainPrev !== false ? 'extend22' : 'off')) === 'off'
+                            {selectedChainMode === 'off'
                               ? '本镜独立生成，不读取上一镜尾帧或尾段。'
-                              : (selectedShot.chainMode || 'extend22') === 'keyframe'
+                              : selectedChainMode === 'keyframe'
                                 ? '首尾帧功能：提取上一镜最后一帧走 --first-frame，不附带尾段视频。'
                                 : '抽帧续接：Tela 原生 --extend 读取上一镜并锚定所选最后帧数（软引导），不使用首尾帧锁定。'}
                           </div>
@@ -2293,12 +2542,21 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                   </div>
                   <div className="flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3">
                     <button
+                      type="button"
+                      onClick={() => updateShot(selectedEp.id, selectedShot.id, (s) => ({ ...s, locked: !s.locked }))}
+                      disabled={selectedRunning || selectedWaiting || selectedShot.status === 'queued'}
+                      title={selectedShot.locked ? '已锁定：逐镜批量生成时跳过本镜；已有成片仍可给下一镜提供尾帧。点击解锁。' : '锁定本镜：逐镜批量生成时跳过；已有成片仍可给下一镜提供尾帧。'}
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors disabled:opacity-35 ${selectedShot.locked ? 'border-amber-300/40 bg-amber-300/15 text-amber-200' : 'border-white/10 bg-white/[0.035] text-white/55 hover:bg-white/[0.08] hover:text-white'}`}
+                    >
+                      <Icon name={selectedShot.locked ? 'lock' : 'unlock'} size={14} />
+                    </button>
+                    <button
                       onClick={() => void runShot(selectedEp.id, selectedShot.id)}
-                      disabled={!!busy || selectedRunning || selectedWaiting || selectedEp.mode !== 'independent' || !tela?.online}
-                      title={selectedEp.mode !== 'independent' ? '整集连续生成模式下请在下方点击「生成整集」；或把本集切换为逐镜生成后拼接' : selectedWaiting ? '本镜已进入等待队列，上一镜完成后自动提取尾帧并提交' : '只生成 / 重新生成本镜；上一镜未完成时会自动进入等待队列'}
+                      disabled={!!busy || selectedRunning || selectedWaiting || selectedShot.locked || selectedEp.mode !== 'independent' || !tela?.online}
+                      title={selectedShot.locked ? '本镜已锁定，不会参与生成；点击左侧锁图标解锁' : selectedEp.mode !== 'independent' ? '整集连续生成模式下请在下方点击「生成整集」；或把本集切换为逐镜生成后拼接' : selectedWaiting ? '本镜已进入等待队列，上一镜完成后自动提取尾帧并提交' : '只生成 / 重新生成本镜；上一镜未完成时会自动进入等待队列'}
                       className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#7c5cff] to-[#35e6c2] text-[12px] font-medium text-[#0b0d12] shadow-[0_8px_24px_rgba(124,92,255,.22)] disabled:opacity-35"
                     >
-                      <Icon name="play" size={13} /> {selectedRunning ? '本镜生成中…' : selectedWaiting ? '等待上一镜…' : selectedShot.resultPath ? '重新生成本镜' : '生成本镜'}
+                      <Icon name="play" size={13} /> {selectedShot.locked ? '已锁定·跳过生成' : selectedRunning ? '本镜生成中…' : selectedWaiting ? '等待上一镜…' : selectedShot.resultPath ? '重新生成本镜' : '生成本镜'}
                     </button>
                     {selectedRunning || selectedWaiting ? (
                       <button onClick={() => void cancelTarget(selectedEp.id, selectedShot.id)} className="h-9 rounded-xl border border-rose-400/25 px-3 text-[11.5px] text-rose-200 hover:bg-rose-400/10">{selectedWaiting ? '取消等待' : '取消'}</button>
@@ -2352,12 +2610,12 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                         {/* 生成模式前置放在段首，避免在段尾被忽略 */}
                         <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-black/40 p-0.5 ring-1 ring-white/10" title="本集生成模式">
                           <button
-                            onClick={(e) => { e.stopPropagation(); updateEpisode(ep.id, (x) => ({ ...x, mode: 'continuous' })) }}
+                            onClick={(e) => { e.stopPropagation(); switchEpisodeMode(ep.id, 'continuous') }}
                             className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium ${ep.mode === 'continuous' ? 'bg-[#35e6c2]/25 text-[#a6f4e2] shadow-[0_0_10px_rgba(53,230,194,.2)]' : 'text-white/30 hover:text-white/60'}`}
                             title="整集连续生成：一次生成整集多分镜视频"
                           >连续</button>
                           <button
-                            onClick={(e) => { e.stopPropagation(); updateEpisode(ep.id, (x) => ({ ...x, mode: 'independent' })) }}
+                            onClick={(e) => { e.stopPropagation(); switchEpisodeMode(ep.id, 'independent') }}
                             className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium ${ep.mode === 'independent' ? 'bg-[#c9b8ff]/25 text-[#cfc3ff] shadow-[0_0_10px_rgba(124,92,255,.22)]' : 'text-white/30 hover:text-white/60'}`}
                             title="逐镜生成后拼接：每镜独立生成，可单独重抽，再导出拼接"
                           >逐镜</button>
@@ -2415,7 +2673,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                                       : st === 'error'
                                         ? 'border-rose-400/40 bg-[#1c1115]'
                                         : 'border-white/10 bg-[#121622] hover:border-white/22 hover:bg-[#171c2a]'
-                              } ${dragOver?.epId === ep.id && dragOver?.shotId === s.id ? 'ring-2 ring-[#35e6c2]/50' : ''} ${dragging?.shotId === s.id ? 'opacity-40' : ''}`}
+                              } ${dragOver?.epId === ep.id && dragOver?.shotId === s.id ? 'ring-2 ring-[#35e6c2]/50' : s.locked ? 'ring-1 ring-amber-300/35' : ''} ${dragging?.shotId === s.id ? 'opacity-40' : ''}`}
                             >
                               <div className="relative h-[58px] w-full shrink-0 overflow-hidden bg-black/40">
                                 {prev ? (
@@ -2434,7 +2692,34 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                                     <Icon name="clock" size={9} /> {formatElapsedBadge(s.elapsedSec)}
                                   </span>
                                 ) : null}
-                                {(st === 'running' || st === 'queued') ? <span className="absolute right-7 top-1.5 h-1.5 w-1.5 animate-pulse rounded-full bg-[#35e6c2]" /> : null}
+                                {(st === 'running' || st === 'queued') ? <span className="absolute left-7 top-1.5 h-1.5 w-1.5 animate-pulse rounded-full bg-[#35e6c2]" /> : null}
+                                {st === 'waiting' || st === 'queued' || st === 'running' ? (
+                                  <button
+                                    type="button"
+                                    title={st === 'waiting' ? '取消等待上一镜' : '取消生成任务'}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      void cancelTarget(ep.id, s.id)
+                                    }}
+                                    className="absolute right-6 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-md bg-black/65 text-rose-200/80 opacity-90 transition-colors hover:bg-rose-500/80 hover:text-white"
+                                  >
+                                    <Icon name="stop" size={9} />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    title={s.locked ? '已锁定：逐镜批量生成跳过；点击解锁' : '锁定本镜：逐镜批量生成跳过；已有成片仍可作为下一镜尾帧'}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      updateShot(ep.id, s.id, (cur) => ({ ...cur, locked: !cur.locked }))
+                                    }}
+                                    className={`absolute right-6 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-md bg-black/65 transition-all ${s.locked ? 'text-amber-200 opacity-100 ring-1 ring-amber-300/35' : 'text-white/45 opacity-0 hover:bg-amber-400/20 hover:text-amber-100 group-hover:opacity-90'}`}
+                                  >
+                                    <Icon name={s.locked ? 'lock' : 'unlock'} size={9} />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   title="删除分镜（Delete / Backspace）"
@@ -2452,6 +2737,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                                 <div className="truncate text-[10.5px] text-white/75">{s.title || `镜头 ${si + 1}`}</div>
                                 <div className="mt-0.5 flex items-center gap-1 text-[9px] text-white/30">
                                   <span className="tabular-nums">{clampSec(s.seconds)}s</span>
+                                  {s.locked ? <Icon name="lock" size={8} className="text-amber-300/85" /> : null}
                                   <span>·</span>
                                   <span className={st === 'done' ? 'text-emerald-300/75' : st === 'error' ? 'text-rose-300/75' : st === 'waiting' ? 'text-amber-300/85' : st === 'running' || st === 'queued' ? 'text-[#35e6c2]/80' : ''}>
                                     {st === 'done' ? '已完成' : st === 'error' ? '失败' : st === 'running' ? '生成中' : st === 'waiting' ? '等待上一镜' : st === 'queued' ? '排队' : s.prompt.trim() ? '待生成' : '空'}

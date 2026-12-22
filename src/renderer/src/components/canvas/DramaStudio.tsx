@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { AppConfig } from '@shared/types'
 import { callLlm, extractJson, llmMissingHint, llmReady } from '../../lib/ai'
 import type { AgentOp } from '../../lib/agent-ops'
@@ -342,7 +342,9 @@ export function DramaStudio({
   onApply,
   projectId,
   config,
-  attachment
+  attachment,
+  onBusyChange,
+  onSettled
 }: {
   onClose: () => void
   onApply: (ops: AgentOp[]) => Promise<{ applied: number; errors: string[] }>
@@ -350,6 +352,10 @@ export function DramaStudio({
   config: AppConfig | null
   /** Agent 面板里已上传的剧本附件（本地切镜后的结果 + 源文件路径） */
   attachment?: (ScriptParse & { path: string }) | null
+  /** 生成任务忙碌状态变化；父组件据此保持后台实例并显示完成气泡。 */
+  onBusyChange?: (busy: boolean, progress: string) => void
+  /** 一次生成/修复任务从忙碌变为结束时触发；用户仍在短剧页面时父组件不弹气泡。 */
+  onSettled?: (result: { ok: boolean; stage: Stage; error?: string }) => void
 }): JSX.Element {
   const toast = useApp((s) => s.toast)
   const storageKey = `h3:drama:${projectId || 'default'}`
@@ -376,6 +382,18 @@ export function DramaStudio({
       /* ignore */
     }
   }, [state, storageKey])
+
+  const busyRef = useRef(false)
+  useEffect(() => {
+    onBusyChange?.(busy, progress)
+  }, [busy, progress, onBusyChange])
+
+  useEffect(() => {
+    if (busyRef.current && !busy) {
+      onSettled?.({ ok: !error, stage: state.stage, error: error || undefined })
+    }
+    busyRef.current = busy
+  }, [busy, error, onSettled, state.stage])
 
   const upBrief = (patch: Partial<DramaBrief>): void => setState((s) => ({ ...s, brief: { ...s.brief, ...patch } }))
   const stageIdx = STEPS.findIndex(([k]) => k === state.stage)
@@ -1235,7 +1253,7 @@ ${JSON.stringify(currentPayload)}
   }
 
   /* ------------------------------ Stage 8：确认并铺到画布 ------------------------------ */
-  const deploy = async (): Promise<void> => {
+  const deploy = async (options: { ignoreAestheticFailures?: boolean } = {}): Promise<void> => {
     try {
       const outline = parseOutline(state.outlineJson)
       parseScript(state.scriptJson)
@@ -1257,8 +1275,8 @@ ${JSON.stringify(currentPayload)}
         throw new Error('请先在「校验」阶段运行美学评审；分镜被修改后需要重新评审。')
       }
       const aestheticFailed = previewAesthetic.episodes.flatMap((e) => e.shots).filter((s) => !s.pass)
-      if (aestheticFailed.length) {
-        throw new Error(`仍有 ${aestheticFailed.length} 个镜头未通过美学基准，请自动重做或手动修改后重新评审。`)
+      if (aestheticFailed.length && !options.ignoreAestheticFailures) {
+        throw new Error(`仍有 ${aestheticFailed.length} 个镜头未通过美学基准；可自动重做、手动修改后重新评审，或选择保留评分强制继续。`)
       }
       const fmtProblems: string[] = []
       for (const ep of shots.episodes) {
@@ -1280,7 +1298,14 @@ ${JSON.stringify(currentPayload)}
       setError('')
       const res = await onApply([g.op])
       const report = `已铺到画布：${g.nodeCount} 个节点（资产图 ${assets.length} 张 + 分镜视频 ${g.nodeCount - assets.length} 个），${g.edgeCount} 条引用连线；指令应用 ${res.applied} 条${res.errors.length ? `，跳过/错误 ${res.errors.length} 条` : ''}。`
-      const notes = [...g.warnings, ...g.errors, ...res.errors]
+      const notes = [
+        ...(options.ignoreAestheticFailures && aestheticFailed.length
+          ? [`已保留美学评分结果并强制继续：${aestheticFailed.length} 个镜头未达到建议基准。`]
+          : []),
+        ...g.warnings,
+        ...g.errors,
+        ...res.errors
+      ]
       setState((s) => ({ ...s, stage: 'done', report: report + (notes.length ? `\n${notes.join('\n')}` : '') }))
       toast('已把资产图 + 分镜节点铺到画布，请先跑资产图再跑分镜视频', 'ok')
     } catch (e) {
@@ -1436,7 +1461,8 @@ ${JSON.stringify(currentPayload)}
   }, [previewOutline, previewScript, previewCinema, previewAssets, previewShots, state.brief])
 
   const close = (): void => {
-    if (!busy) onClose()
+    // 生成中也允许关闭：父组件只隐藏面板、不卸载实例，LLM 请求和阶段状态继续保留。
+    onClose()
   }
 
   return (
@@ -1455,8 +1481,12 @@ ${JSON.stringify(currentPayload)}
           </span>
           <span className="text-[13px] font-medium">短剧工厂</span>
           <span className="text-[10.5px] text-white/35">简报 → 大纲 → 剧本 → 镜头语言 → 资产 → 分镜 → 校验 → 画布</span>
-          <button className="ml-auto rounded-md px-2 py-1 text-[11px] text-white/45 hover:bg-white/8 hover:text-white" onClick={close} disabled={busy}>
-            关闭
+          <button
+            className="ml-auto rounded-md px-2 py-1 text-[11px] text-white/55 hover:bg-white/8 hover:text-white"
+            onClick={close}
+            title={busy ? '关闭后任务继续在后台运行，完成后 AI 球会提醒' : '关闭短剧工厂'}
+          >
+            {busy ? '后台运行并关闭' : '关闭'}
           </button>
         </div>
         <div className="flex shrink-0 items-center gap-1 border-b border-white/[0.06] px-3 py-1.5 text-[10px]">
@@ -1485,7 +1515,7 @@ ${JSON.stringify(currentPayload)}
           ) : null}
           {busy ? (
             <div className="rounded-lg border border-[#4df2c8]/20 bg-[#4df2c8]/[0.05] px-2.5 py-1.5 text-[11.5px] text-[#8ff5dd]">
-              {progress || '模型生成中……长剧本 / 多集分镜可能要 1–3 分钟，请稍候（不要关闭面板）。'}
+              {progress || '模型生成中……长剧本 / 多集分镜可能需要数分钟；可点右上角“后台运行并关闭”，完成后 AI 球会提醒。'}
             </div>
           ) : null}
 
@@ -1953,6 +1983,16 @@ ${JSON.stringify(currentPayload)}
                 <button className={BTN_PRIMARY} disabled={busy || validation.errors.length > 0 || !aestheticReady} onClick={() => void deploy()}>
                   校验与美学评审通过 → 铺到画布
                 </button>
+                {reviewCurrent && failedAestheticShots.length > 0 && validation.errors.length === 0 ? (
+                  <button
+                    className={`${BTN} border border-amber-300/25 bg-amber-300/10 text-amber-100 hover:bg-amber-300/[0.18]`}
+                    disabled={busy}
+                    title="保留当前评分和分镜内容，跳过美学未通过拦截；格式、时长和镜头结构硬校验仍会执行。"
+                    onClick={() => void deploy({ ignoreAestheticFailures: true })}
+                  >
+                    不修改评分，强制铺到画布（{failedAestheticShots.length} 镜未达建议分）
+                  </button>
+                ) : null}
                 <button className={BTN_GHOST} disabled={busy} onClick={() => setState((s) => ({ ...s, stage: 'shots' }))}>
                   ← 返回分镜修改
                 </button>

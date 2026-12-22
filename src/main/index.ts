@@ -40,7 +40,7 @@ import { cancelFastDownload, getFastState, resolveDownloader, runFastDownload } 
 import { chatStream, generateImages, listModels, type StreamHandle } from './llm/openai'
 import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
-import { checkAppUpdate, installAppUpdate } from './appUpdate'
+import { applyPreparedAppUpdate, checkAppUpdate, downloadAppUpdate, installAppUpdate } from './appUpdate'
 
 app.setName('H3-Canvas')
 // 旧版把 userData 放在 %APPDATA%\TWY画布 下（中文目录，顺带让引擎读不了素材路径）。
@@ -1195,15 +1195,16 @@ function registerIpc(): void {
     node: process.versions.node
   }))
   ipcMain.handle(IPC.appUpdateCheck, () => checkAppUpdate())
-  ipcMain.handle(IPC.appUpdateInstall, () =>
-    installAppUpdate((p) => {
-      try {
-        win?.webContents.send(IPC.appUpdateProgress, p)
-      } catch {
-        /* 窗口关闭中，忽略进度推送 */
-      }
-    })
-  )
+  const sendUpdateProgress = (p: { phase: string; pct: number; text: string }): void => {
+    try {
+      win?.webContents.send(IPC.appUpdateProgress, p)
+    } catch {
+      /* 窗口关闭中，忽略进度推送 */
+    }
+  }
+  ipcMain.handle(IPC.appUpdateInstall, () => installAppUpdate(sendUpdateProgress))
+  ipcMain.handle(IPC.appUpdateDownload, () => downloadAppUpdate(sendUpdateProgress))
+  ipcMain.handle(IPC.appUpdateApply, () => applyPreparedAppUpdate(sendUpdateProgress))
   ipcMain.handle(IPC.windowControl, (_e, action: 'minimize' | 'maximize' | 'close') => {
     if (!win) return
     if (action === 'minimize') win.minimize()

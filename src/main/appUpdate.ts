@@ -53,6 +53,7 @@ let distZipCache = ''
 /** 分发版最新 Release 的 zip 直链与 tag（检查时刷新），供画布内自更新下载 */
 let zipUrlCache = ''
 let remoteTagCache = ''
+let pendingInstalledUpdate: { installRoot: string; exePath: string; zipPath: string; version: string } | null = null
 
 /** 本仓库的整包命名规则（与打包脚本一致） */
 function zipUrlOf(tag: string): string {
@@ -394,11 +395,37 @@ export function buildInstalledUpdateScript(o: {
   return lines.join('\r\n')
 }
 
+function writeInstalledUpdateScript(o: {
+  installRoot: string
+  exePath: string
+  zipPath: string
+  version: string
+  userData: string
+}): string {
+  const scriptPath = path.join(o.userData, 'app-update.ps1')
+  fs.writeFileSync(
+    scriptPath,
+    '\uFEFF' + buildInstalledUpdateScript({ ...o, pid: process.pid }),
+    'utf8'
+  )
+  return scriptPath
+}
+
+function spawnInstallScript(scriptPath: string): void {
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+    { detached: true, stdio: 'ignore', windowsHide: true }
+  )
+  child.unref()
+}
+
 /** 分发版（zip 解压目录）：在画布内下载新版 zip → 退出后自动覆盖安装 → 自动重启 */
 async function installInstalledAppUpdate(
   root: string,
-  onProgress?: (p: AppUpdateProgress) => void
-): Promise<{ ok: boolean; message: string }> {
+  onProgress?: (p: AppUpdateProgress) => void,
+  options: { deferInstall?: boolean } = {}
+): Promise<{ ok: boolean; message: string; readyToRestart?: boolean }> {
   const emit = (phase: AppUpdateProgress['phase'], pct: number, text: string): void => {
     try {
       onProgress?.({ phase, pct, text })
@@ -517,28 +544,26 @@ async function installInstalledAppUpdate(
       emit('error', 0, m)
       return { ok: false, message: m }
     }
+    if (options.deferInstall) {
+      pendingInstalledUpdate = { installRoot, exePath, zipPath, version: info.remoteVersion }
+      emit('verify', 100, `v${info.remoteVersion} 更新包已下载完成，重启画布后安装`)
+      return {
+        ok: true,
+        readyToRestart: true,
+        message: `v${info.remoteVersion} 更新包已在后台下载并校验完成，重启画布后完成安装。`
+      }
+    }
+
     const log = path.join(userData, 'app-update.log')
-    const scriptPath = path.join(userData, 'app-update.ps1')
-    fs.writeFileSync(
-      scriptPath,
-      '\uFEFF' +
-        buildInstalledUpdateScript({
-          installRoot,
-          exePath,
-          zipPath,
-          version: info.remoteVersion,
-          userData,
-          pid: process.pid
-        }),
-      'utf8'
-    )
+    const scriptPath = writeInstalledUpdateScript({
+      installRoot,
+      exePath,
+      zipPath,
+      version: info.remoteVersion,
+      userData
+    })
     emit('install', 100, '正在退出并安装更新，完成后会自动重新打开画布…')
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      { detached: true, stdio: 'ignore', windowsHide: true }
-    )
-    child.unref()
+    spawnInstallScript(scriptPath)
     setTimeout(() => app.quit(), 900)
     return {
       ok: true,
@@ -619,4 +644,45 @@ export async function installAppUpdate(
   // 给脚本 1.8s 等待窗口关闭，这里先退出，脚本占位后自动重启新版本
   setTimeout(() => app.quit(), 300)
   return { ok: true, message: '正在后台拉取更新，完成后自动重启' }
+}
+
+/**
+ * 后台下载但不立即退出安装。分发版下载校验完成后保留安装包，
+ * 等用户在胶囊里确认“重启更新”，避免生成任务或未保存操作被强退打断。
+ */
+export async function downloadAppUpdate(
+  onProgress?: (p: AppUpdateProgress) => void
+): Promise<{ ok: boolean; message: string; readyToRestart?: boolean; mode?: 'source' | 'installed' }> {
+  const root = projectRoot()
+  if (!fs.existsSync(path.join(root, '.git'))) {
+    return installInstalledAppUpdate(root, onProgress, { deferInstall: true })
+  }
+  return {
+    ok: false,
+    mode: 'source',
+    message: '源码运行模式需要拉取代码并重新构建，请在“设置 → 版本更新”中执行更新。'
+  }
+}
+
+/** 应用已经下载暂存的分发版更新；没有暂存包时退回完整更新流程。 */
+export async function applyPreparedAppUpdate(
+  onProgress?: (p: AppUpdateProgress) => void
+): Promise<{ ok: boolean; message: string }> {
+  const pending = pendingInstalledUpdate
+  if (!pending) return installAppUpdate(onProgress)
+
+  const userData = app.getPath('userData')
+  const log = path.join(userData, 'app-update.log')
+  const scriptPath = writeInstalledUpdateScript({ ...pending, userData })
+  try {
+    onProgress?.({ phase: 'install', pct: 100, text: '正在退出并安装更新…' })
+  } catch {
+    /* ignore */
+  }
+  spawnInstallScript(scriptPath)
+  setTimeout(() => app.quit(), 700)
+  return {
+    ok: true,
+    message: `正在重启并安装 v${pending.version}；更新完成后会自动打开画布。日志：${log}`
+  }
 }

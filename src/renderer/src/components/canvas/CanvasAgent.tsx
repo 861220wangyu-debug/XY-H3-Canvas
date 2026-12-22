@@ -216,9 +216,41 @@ export function CanvasAgent({
   const [script, setScript] = useState<(ScriptParse & { path: string }) | null>(null)
   const [showShots, setShowShots] = useState(false)
   const [dragOver, setDragOver] = useState(false)
-  /** 短剧工厂 0→1 流水线工作台 */
+  /** 短剧工厂 0→1 流水线工作台；生成中关闭只隐藏，不卸载，避免请求和阶段状态丢失 */
   const [dramaOpen, setDramaOpen] = useState(false)
+  const [dramaMounted, setDramaMounted] = useState(false)
+  const [dramaBusy, setDramaBusy] = useState(false)
+  const [dramaNotice, setDramaNotice] = useState<{ ok: boolean; title: string; detail: string } | null>(null)
+  const dramaOpenRef = useRef(false)
   const bottomRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    dramaOpenRef.current = dramaOpen
+    if (dramaOpen) setDramaNotice(null)
+  }, [dramaOpen])
+
+  const openDrama = (): void => {
+    setDramaMounted(true)
+    setDramaOpen(true)
+  }
+
+  const closeDrama = (): void => {
+    setDramaOpen(false)
+    if (dramaBusy) toast('短剧任务已转入后台继续，完成后会通过 AI 球提醒', 'info')
+  }
+
+  const handleDramaBusyChange = (busy: boolean): void => {
+    setDramaBusy(busy)
+  }
+
+  const handleDramaSettled = (result: { ok: boolean; stage: string; error?: string }): void => {
+    if (dramaOpenRef.current) return
+    setDramaNotice({
+      ok: result.ok,
+      title: result.ok ? '短剧工厂阶段已完成' : '短剧工厂任务中断',
+      detail: result.ok ? '点击重新打开查看结果并继续下一阶段。' : result.error || '点击重新打开查看错误信息。'
+    })
+  }
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -437,14 +469,66 @@ export function CanvasAgent({
     setTurns((prev) => prev.map((t, i) => (i === idx ? { ...t, pending: undefined, errors: [...(t.errors ?? []), '已取消危险指令'] } : t)))
   }
 
+  const dramaLayer = dramaMounted
+    ? createPortal(
+        <div style={{ display: dramaOpen ? 'block' : 'none' }}>
+          <DramaStudio
+            onClose={closeDrama}
+            onApply={onApply}
+            projectId={projectId}
+            config={config}
+            attachment={script}
+            onBusyChange={handleDramaBusyChange}
+            onSettled={handleDramaSettled}
+          />
+        </div>,
+        document.body
+      )
+    : null
+
+  const dramaNoticeLayer =
+    dramaNotice && !dramaOpen
+      ? createPortal(
+          <div className="fixed bottom-24 right-6 z-[96] w-[300px] overflow-hidden rounded-2xl border border-[#4df2c8]/25 bg-[#101716]/95 shadow-[0_18px_60px_rgba(0,0,0,.58)] backdrop-blur-xl">
+            <button className="block w-full px-3.5 py-3 text-left" onClick={openDrama}>
+              <div className="flex items-center gap-2">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${dramaNotice.ok ? 'bg-[#4df2c8]' : 'bg-rose-400'}`} />
+                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-white/90">{dramaNotice.title}</span>
+                <span
+                  role="button"
+                  tabIndex={0}
+                  className="rounded px-1 text-[14px] leading-none text-white/35 hover:text-white/80"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setDramaNotice(null)
+                  }}
+                >
+                  ×
+                </span>
+              </div>
+              <div className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-white/55">{dramaNotice.detail}</div>
+              <div className="mt-2 text-[11px] font-medium text-[#8ff5dd]">点击回到短剧工厂 →</div>
+            </button>
+          </div>,
+          document.body
+        )
+      : null
+
   if (!shown) {
-    return <AgentOrb onClick={openPanel} />
+    return (
+      <>
+        <AgentOrb onClick={openPanel} />
+        {dramaLayer}
+        {dramaNoticeLayer}
+      </>
+    )
   }
 
   return (
     <>
       {/* 收起动画进行中：粒子球先在原中心位置露出来，面板向它收缩 */}
       {!open ? <AgentOrb onClick={openPanel} /> : null}
+      {dramaNoticeLayer}
       <div
       className={`agent-panel ${open ? 'agent-panel-in' : 'agent-panel-out'} fixed bottom-6 right-6 z-[71] flex h-[600px] w-[424px] max-w-[94vw] flex-col overflow-hidden rounded-[22px] border bg-[#10121a]/95 shadow-[0_24px_80px_rgba(0,0,0,.6)] backdrop-blur-xl ${
         dragOver ? 'border-[#4DF2C8]/70 ring-2 ring-[#4DF2C8]/20' : 'border-white/10'
@@ -476,7 +560,7 @@ export function CanvasAgent({
           <button
             className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-[#8ff5dd] hover:bg-[#4df2c8]/10"
             title="短剧工厂 0→1：故事/剧本 → 大纲 → 资产提示词 → 分镜提示词 → 铺成画布（阶段式确认）"
-            onClick={() => setDramaOpen(true)}
+            onClick={openDrama}
           >
             <Icon name="film" size={12} />
             短剧工厂
@@ -705,19 +789,8 @@ export function CanvasAgent({
           </div>
         </div>
       </div>
-      {/* 根面板有 backdrop-filter，会把 fixed 后代限制在面板内；用 portal 挂到 body 才能全屏居中 */}
-      {dramaOpen
-        ? createPortal(
-            <DramaStudio
-              onClose={() => setDramaOpen(false)}
-              onApply={onApply}
-              projectId={projectId}
-              config={config}
-              attachment={script}
-            />,
-            document.body
-          )
-        : null}
+      {/* 根面板有 backdrop-filter；短剧工厂通过统一 portal 层挂到 body，关闭时仅隐藏不卸载。 */}
+      {dramaLayer}
       </div>
     </>
   )
