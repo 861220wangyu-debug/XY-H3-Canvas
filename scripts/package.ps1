@@ -130,7 +130,12 @@ foreach ($d in @('bin', 'assets', 'presets')) {
   Copy-Item (Join-Path $stageEngine $d) (Join-Path $telaDist $d) -Recurse -Force
 }
 if (Test-Path (Join-Path $telaRoot 'tools')) { Copy-Item (Join-Path $telaRoot 'tools') (Join-Path $telaDist 'tools') -Recurse -Force }
-Write-Host "  · Studio 文件来自官方 $StudioTag zip；引擎 bin/assets/presets 来自 $EngineTag"
+$bundledFfmpeg = Join-Path $telaDist 'tools\ffmpeg\bin\ffmpeg.exe'
+$bundledFfprobe = Join-Path $telaDist 'tools\ffmpeg\bin\ffprobe.exe'
+if (-not (Test-Path -LiteralPath $bundledFfmpeg) -or -not (Test-Path -LiteralPath $bundledFfprobe)) {
+  throw "发行包缺少内置 FFmpeg/FFprobe：$telaDist\tools\ffmpeg\bin（请确认打包机 $telaRoot\tools\ffmpeg 完整）"
+}
+Write-Host "  · Studio 文件来自官方 $StudioTag zip；引擎 bin/assets/presets 来自 $EngineTag；内置 FFmpeg/FFprobe 已校验"
 
 # 配置模板：保留作者调优过的档位，但清空与本机绑定的值（models_dir 各人不同；API Key 不能随包分发）
 # 注意：studio_config.json 不在 Studio 签名清单里，属于用户配置；安装器升级时会保留用户已有的一份
@@ -138,6 +143,8 @@ $srcCfg = Join-Path $telaRoot 'studio_config.json'
 if (Test-Path $srcCfg) {
   $cfg = Get-Content -LiteralPath $srcCfg -Raw -Encoding UTF8 | ConvertFrom-Json
   $cfg.models_dir = ''
+  # 附加目录可能包含打包机的 E:\tela\models 等本机路径，不能随发行模板带给用户。
+  $cfg.extra_models_dirs = @()
   $cfg.llm_api_key = ''
   $cfg.onboarding_done = $true
   $cfg.user_mode = 'comfyui'

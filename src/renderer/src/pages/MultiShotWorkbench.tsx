@@ -92,6 +92,36 @@ interface WbDoc {
   updatedAt: number
 }
 
+/** 可跨项目/跨用户分享的纯生成参数；不得包含分镜正文、项目素材或参考文件。 */
+interface WbGenerationConfig {
+  aspect: string
+  mp: string
+  sampler: string
+  steps: number
+  cfg: number
+  seed: number
+  lora: string
+  loraStrength: number
+  negative: string
+  recipeParams: Record<string, unknown>
+  denoise?: number
+}
+
+const GEN_CONFIG_KIND = 'h3-multishot-generation-config'
+const GEN_CONFIG_KEYS = [
+  'aspect', 'mp', 'sampler', 'steps', 'cfg', 'seed',
+  'lora', 'loraStrength', 'negative', 'recipeParams', 'denoise'
+] as const
+
+/** recipeParams 中若混入这些键，一律视为素材/分镜内容，不允许随参数预设分享。 */
+const CONTENT_RECIPE_KEYS = new Set([
+  'prompt', 'positive_prompt', 'negative_prompt',
+  'image', 'images', 'input_image', 'init_image', 'source_image', 'reference_images',
+  'first_frame', 'last_frame', 'first_frame_path', 'last_frame_path',
+  'video', 'videos', 'source_video', 'reference_videos', 'extend_clip', 'tail_clip',
+  'audio', 'audios', 'reference_audios'
+])
+
 type ExtraLoraRow = { file: string; strength: number }
 
 function readExtraLoras(value: unknown): ExtraLoraRow[] {
@@ -309,6 +339,85 @@ function normalizeDoc(raw: unknown): WbDoc {
   }
 }
 
+function stripContentRecipeParams(value: unknown): Record<string, unknown> {
+  const clean = (input: unknown): unknown => {
+    if (Array.isArray(input)) return input.map(clean)
+    if (!input || typeof input !== 'object') return input
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(input as Record<string, unknown>)) {
+      if (CONTENT_RECIPE_KEYS.has(key)) continue
+      out[key] = clean(item)
+    }
+    return out
+  }
+  const result = clean(value)
+  return result && typeof result === 'object' && !Array.isArray(result) ? result as Record<string, unknown> : {}
+}
+
+function generationConfigFromDoc(d: WbDoc): WbGenerationConfig {
+  return {
+    aspect: d.aspect,
+    mp: d.mp,
+    sampler: d.sampler,
+    steps: d.steps,
+    cfg: d.cfg,
+    seed: d.seed,
+    lora: d.lora,
+    loraStrength: d.loraStrength,
+    negative: d.negative,
+    recipeParams: stripContentRecipeParams(d.recipeParams),
+    ...(typeof d.denoise === 'number' && Number.isFinite(d.denoise) ? { denoise: d.denoise } : {})
+  }
+}
+
+function parseGenerationConfig(text: string): WbGenerationConfig {
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    throw new Error('文件不是合法 JSON')
+  }
+  if (!raw || typeof raw !== 'object') throw new Error('配置文件内容无效')
+  const wrapper = raw as Record<string, unknown>
+  const source = wrapper.kind === GEN_CONFIG_KIND && wrapper.generation && typeof wrapper.generation === 'object'
+    ? wrapper.generation as Record<string, unknown>
+    : wrapper
+
+  if (Array.isArray(source.episodes) || Array.isArray(source.shots) || typeof source.shotsJson === 'string') {
+    throw new Error('这是分镜内容文件，不是生成参数配置；请使用「短剧工厂导入」')
+  }
+  if (!GEN_CONFIG_KEYS.some((key) => key in source)) {
+    throw new Error('未找到可导入的生成参数字段')
+  }
+
+  const num = (key: string, fallback: number, min: number, max: number): number => {
+    const n = Number(source[key])
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback
+  }
+  const str = (key: string, fallback: string): string => {
+    const v = source[key]
+    return typeof v === 'string' ? v : fallback
+  }
+  const sampler = str('sampler', 'auto')
+  const aspect = str('aspect', '9:16')
+  const mp = str('mp', '0.98')
+  const denoise = Number(source.denoise)
+
+  return {
+    aspect: ASPECTS.includes(aspect) ? aspect : '9:16',
+    mp: MPS.includes(mp) ? mp : '0.98',
+    sampler: SAMPLER_OPTIONS.some((o) => o.id === sampler) ? sampler : 'auto',
+    steps: Math.round(num('steps', 0, 0, 200)),
+    cfg: num('cfg', 1, 0, 100),
+    seed: Math.trunc(num('seed', -1, -1, Number.MAX_SAFE_INTEGER)),
+    lora: str('lora', 'auto') || 'none',
+    loraStrength: num('loraStrength', 1, 0, 2),
+    negative: str('negative', '').slice(0, 20000),
+    recipeParams: stripContentRecipeParams(source.recipeParams),
+    ...(Number.isFinite(denoise) ? { denoise: Math.max(0, Math.min(1, denoise)) } : {})
+  }
+}
+
 const CHAIN_MODES = ['off', 'keyframe', 'extend22', 'extend5'] as const
 type ChainMode = (typeof CHAIN_MODES)[number]
 
@@ -425,7 +534,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   /** 每个节点已显示预览的最高画质：预览流后段偶尔会回退成低分辨率 HUD/占位帧，不能覆盖前面的清晰真帧 */
   const previewQualityRef = useRef<Record<string, { area: number; w: number; h: number }>>({})
   const [aiBusy, setAiBusy] = useState<'' | 'optimize' | 'expand'>('')
-  const [busy, setBusy] = useState<'' | 'concat' | 'film' | 'episode' | 'shot' | 'import'>('')
+  const [busy, setBusy] = useState<'' | 'concat' | 'film' | 'episode' | 'shot' | 'import' | 'config'>('')
   const [dragging, setDragging] = useState<{ epId: string; shotId: string } | null>(null)
   const [dragOver, setDragOver] = useState<{ epId: string; shotId: string } | null>(null)
   /** 素材选择弹窗：全局图片 / 全局音色 / 本镜额外参考，统一支持外部文件与画布最终资产 */
@@ -1168,21 +1277,53 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     return true
   }
 
-  const importJson = (): void => {
-    void (async () => {
-      const defaultDir = await window.api.system.storyboardDir().catch(() => undefined)
-      const files = await window.api.system.openFile({ multi: false, filters: [{ name: '分镜 JSON', extensions: ['json'] }], defaultPath: defaultDir })
-      if (!files.length) return
-      setBusy('import')
-      try {
-        const text = await window.api.system.readText(files[0])
-        ingestStoryboardText(text)
-      } catch (e) {
-        toast(`导入失败：${e instanceof Error ? e.message : String(e)}`, 'error')
-      } finally {
-        setBusy('')
+  const exportGenerationConfig = async (): Promise<void> => {
+    setBusy('config')
+    try {
+      const dir = await window.api.system.storyboardDir().catch(() => '')
+      const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)
+      const defaultPath = dir
+        ? `${dir}\\H3-多分镜生成参数-${stamp}.json`
+        : `H3-多分镜生成参数-${stamp}.json`
+      const target = await window.api.system.saveFile({
+        defaultPath,
+        filters: [{ name: 'H3 生成参数 JSON', extensions: ['json'] }]
+      })
+      if (!target) return
+      const payload = {
+        kind: GEN_CONFIG_KIND,
+        configVersion: 1,
+        exportedAt: new Date().toISOString(),
+        notice: '仅包含多分镜生成参数；不包含分镜正文、项目素材、参考文件或短剧工厂内容。LoRA 文件名需导入方本机已存在。',
+        generation: generationConfigFromDoc(docRef.current)
       }
-    })()
+      const ok = await window.api.system.writeText(target, JSON.stringify(payload, null, 2))
+      if (!ok) throw new Error('写入文件失败')
+      toast('已导出纯生成参数副本，可分享给其他用户导入', 'ok')
+    } catch (e) {
+      toast(`导出配置失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const importGenerationConfig = async (): Promise<void> => {
+    const files = await window.api.system.openFile({
+      multi: false,
+      filters: [{ name: 'H3 生成参数 JSON', extensions: ['json'] }]
+    })
+    if (!files.length) return
+    setBusy('config')
+    try {
+      const text = await window.api.system.readText(files[0])
+      const config = parseGenerationConfig(text)
+      mutate((d) => ({ ...d, ...config }))
+      toast('生成参数已导入；当前分镜、素材和提示词未改动', 'ok')
+    } catch (e) {
+      toast(`导入配置失败：${e instanceof Error ? e.message : String(e)}`, 'error')
+    } finally {
+      setBusy('')
+    }
   }
 
   /** 直接读取当前项目短剧工厂已自动保存的分镜（localStorage: h3:drama:<projectId>），无需先导出文件 */
@@ -1196,7 +1337,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     }
     const shotsJson = saved && typeof saved.shotsJson === 'string' ? saved.shotsJson.trim() : ''
     if (!shotsJson) {
-      toast('当前项目没有已保存的短剧工厂分镜：请在「画布 → 短剧工厂 → ④ 分镜提示词」生成，并确认打开的是生成时所在的项目；也可以用「导入分镜 JSON」选择之前导出的文件', 'warn')
+      toast('当前项目没有已保存的短剧工厂分镜：请在「画布 → 短剧工厂 → ④ 分镜提示词」生成，并确认打开的是生成时所在的项目', 'warn')
       return
     }
     setBusy('import')
@@ -1900,7 +2041,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
           </label>
           <button
             onClick={() => { const next = !paramsOpen; setParamsOpen(next); if (next) void refreshLoras(!(scanData?.available_loras?.length)) }}
-            className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] transition-colors ${paramsOpen ? 'border-[#8b6cff]/50 bg-[#8b6cff]/15 text-[#d6ccff]' : 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white'}`}
+            className={`relative z-50 flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] transition-colors ${paramsOpen ? 'border-[#8b6cff]/50 bg-[#8b6cff]/15 text-[#d6ccff]' : 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white'}`}
             title="生成参数：采样器 / 步数 / CFG / 种子 / LoRA / 负向提示词"
           >
             <Icon name="settings" size={12} />
@@ -1910,9 +2051,13 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
             <Icon name="film" size={13} />
             短剧工厂导入
           </button>
-          <button onClick={importJson} disabled={busy === 'import'} className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11.5px] text-white/70 hover:bg-white/[0.08] hover:text-white disabled:opacity-40" title="从默认目录 Documents\\H3-Canvas\\storyboards 或任意位置的 JSON 文件导入">
+          <button onClick={() => void importGenerationConfig()} disabled={busy === 'config'} className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11.5px] text-white/70 hover:bg-white/[0.08] hover:text-white disabled:opacity-40" title="仅导入采样器、步数、CFG、种子、LoRA、专家参数等生成配置，不改动分镜和素材">
             <Icon name="upload" size={13} />
-            {busy === 'import' ? '导入中…' : '导入分镜 JSON'}
+            {busy === 'config' ? '处理中…' : '导入配置'}
+          </button>
+          <button onClick={() => void exportGenerationConfig()} disabled={busy === 'config'} className="flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 text-[11.5px] text-white/70 hover:bg-white/[0.08] hover:text-white disabled:opacity-40" title="把当前生成参数另存为 JSON 副本，可分享给其他用户导入；不包含分镜、素材和分镜提示词">
+            <Icon name="download" size={13} />
+            导出配置
           </button>
           <button
             onClick={() => setLogsOpen((v) => !v)}
@@ -1960,6 +2105,14 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                       className="rounded-md px-2 py-1 text-[10px] text-white/40 hover:bg-white/[0.07] hover:text-white"
                       title="恢复为「设置 → 生成」里的全局默认参数（同时清空专家参数）"
                     >恢复默认</button>
+                    <button
+                      type="button"
+                      onClick={() => setParamsOpen(false)}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-white/40 hover:bg-white/[0.08] hover:text-white"
+                      title="关闭生成参数"
+                    >
+                      <Icon name="x" size={12} />
+                    </button>
                   </div>
                 </div>
 

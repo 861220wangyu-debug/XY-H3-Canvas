@@ -22,7 +22,8 @@ export class TelaLauncher {
 
   constructor(
     private baseUrl: () => string,
-    private modelsDir: () => string | undefined = () => undefined
+    private modelsDir: () => string | undefined = () => undefined,
+    private persistResolvedModelsDir?: (dir: string) => void
   ) {}
 
   /** 当前这个 Tela 服务是不是本应用拉起的（有 supervisor 归我们管） */
@@ -237,17 +238,94 @@ export class TelaLauncher {
     }
   }
 
-  /** 把用户选的模型目录写进内置 Tela 的 studio_config.json（服务没起也能生效） */
-  private applyModelsDir(root: string): void {
-    // 用户没选过就落到随包模型目录（绝对路径，省得相对路径在别人机器上解析错位）
-    const dir = (this.modelsDir() ?? '').trim() || path.join(root, 'models')
-    const cfgPath = path.join(root, 'studio_config.json')
+  private looksLikeModelLibrary(dir: string): boolean {
     try {
-      const cfg = fs.existsSync(cfgPath) ? (JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>) : {}
+      return (
+        fs.existsSync(dir) &&
+        fs.statSync(dir).isDirectory() &&
+        ['diffusion_models', 'text_encoders', 'vae', 'loras', 'checkpoints'].some((name) =>
+          fs.existsSync(path.join(dir, name))
+        )
+      )
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 手动解压新版到新目录时，默认模型库会随安装目录变化。
+   * 只在常见的同级解压目录里找最近使用过的 tela/models，不做整盘扫描。
+   */
+  private discoverSiblingModelDir(root: string): string {
+    if (!app.isPackaged) return ''
+    const currentModels = path.resolve(root, 'models').toLowerCase()
+    const versionParent = path.dirname(path.dirname(path.resolve(root)))
+    const seen = new Set<string>()
+    let best = ''
+    let bestMtime = 0
+
+    const considerInstallDir = (installDir: string): void => {
+      const modelDir = path.join(installDir, 'tela', 'models')
+      const key = path.resolve(modelDir).toLowerCase()
+      if (!key || key === currentModels || seen.has(key) || !this.looksLikeModelLibrary(modelDir)) return
+      seen.add(key)
+      let mtime = 0
+      try {
+        mtime = fs.statSync(modelDir).mtimeMs
+      } catch {
+        /* ignore */
+      }
+      if (!best || mtime >= bestMtime) {
+        best = modelDir
+        bestMtime = mtime
+      }
+    }
+
+    try {
+      for (const entry of fs.readdirSync(versionParent, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const child = path.join(versionParent, entry.name)
+        considerInstallDir(child)
+        try {
+          for (const nested of fs.readdirSync(child, { withFileTypes: true })) {
+            if (nested.isDirectory()) considerInstallDir(path.join(child, nested.name))
+          }
+        } catch {
+          /* 无权限读取的解压目录直接跳过 */
+        }
+      }
+    } catch {
+      /* 父目录不可读时使用当前安装目录默认值 */
+    }
+    return best
+  }
+
+  /** 把最终模型目录写进内置 Tela 的 studio_config.json（服务没起也能生效） */
+  private applyModelsDir(root: string): void {
+    const cfgPath = path.join(root, 'studio_config.json')
+    let cfg: Record<string, unknown> = {}
+    try {
+      if (fs.existsSync(cfgPath)) cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>
+    } catch {
+      cfg = {}
+    }
+
+    const canvasDir = (this.modelsDir() ?? '').trim()
+    const telaDir = typeof cfg['models_dir'] === 'string' ? cfg['models_dir'].trim() : ''
+    // 画布显式选择优先；否则保留用户在 Tela 原生界面写入的目录；
+    // 两者都为空时，尝试继承相邻旧解压目录，最后才落到当前包内 models。
+    const dir = canvasDir || telaDir || this.discoverSiblingModelDir(root) || path.join(root, 'models')
+
+    try {
       cfg['models_dir'] = dir
       fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8')
     } catch {
       /* 配置写不进去就让用户到工作台里改 */
+    }
+    try {
+      this.persistResolvedModelsDir?.(dir)
+    } catch {
+      /* 全局记忆失败不影响 Tela 启动 */
     }
   }
 

@@ -287,14 +287,14 @@ export function TelaTab(): JSX.Element {
       <div className="card p-4">
         <div className="mb-3 flex items-center justify-between">
           <div className="text-[12.5px] font-medium">模型目录</div>
-          <span className="text-[10.5px] text-white/35">不指定就沿用 Tela 自己的 models_dir</span>
+          <span className="text-[10.5px] text-white/35">首次解析后会全局记住，手动更换安装目录也会复用</span>
         </div>
         <div className="flex items-end gap-2">
           <Field label="当前模型目录（实际生效）" className="flex-1">
             <Input
               value={modelsDir}
               onChange={(e) => setModelsDir(e.target.value)}
-              placeholder="未指定：Tela 默认（tela\studio_config.json 的 models_dir）"
+              placeholder="未指定：优先沿用 Tela 配置或已有模型库，最后使用 tela\models"
               className="mono !text-[11px]"
             />
           </Field>

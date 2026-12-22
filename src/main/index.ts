@@ -88,17 +88,42 @@ function notifyTela(text: string, level: 'ok' | 'error' = 'ok'): void {
 }
 
 /**
- * 找可用的 FFmpeg：优先设置页里填的，其次用 Tela 自带的（/api/status env.ffmpeg_path），
- * 最后退回 PATH 里的 ffmpeg。
+ * 找可用的 FFmpeg：
+ * 1. 设置页显式选择且文件仍存在；
+ * 2. 安装包随附的 tela/tools/ffmpeg 或历史运行时目录；
+ * 3. Tela /api/status 报告的路径（可能是 Tela 自动下载到 tela/bin 的完整版）；
+ * 4. PATH 中的 ffmpeg。
  */
 /** 已解析到的 ffmpeg 路径（进程内缓存，避免每条视频封面都去问 Tela） */
 let ffmpegResolved: string | null = null
 
+function bundledFfmpegCandidates(): string[] {
+  const exeDir = path.dirname(process.execPath)
+  const roots = app.isPackaged
+    ? [exeDir]
+    : [process.cwd(), app.getAppPath(), path.resolve(__dirname, '../..')]
+  const rels = [
+    path.join('tela', 'tools', 'ffmpeg', 'bin', 'ffmpeg.exe'),
+    path.join('tela', 'bin', 'ffmpeg.exe'),
+    path.join('resources', 'media-runtime', 'bin', 'ffmpeg.exe')
+  ]
+  return Array.from(new Set(roots.flatMap((root) => rels.map((rel) => path.join(root, rel)))))
+}
+
 async function resolveFfmpeg(): Promise<string> {
   const configured = String(store?.all()?.ffmpegPath ?? '').trim()
   if (configured && fs.existsSync(configured)) return configured
-  // 解析一次就记住：视频封面的缩略图会批量调用，每次都去问 Tela 会拖到一两秒
-  if (ffmpegResolved) return ffmpegResolved
+
+  // 更新覆盖安装后旧缓存路径可能已被镜像删除，不能继续复用。
+  if (ffmpegResolved && ffmpegResolved !== 'ffmpeg' && fs.existsSync(ffmpegResolved)) return ffmpegResolved
+
+  for (const candidate of bundledFfmpegCandidates()) {
+    if (fs.existsSync(candidate)) {
+      ffmpegResolved = candidate
+      return candidate
+    }
+  }
+
   try {
     const st = await telaClient.status()
     const p = String(st.env?.ffmpeg_path ?? '').trim()
@@ -519,7 +544,9 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaUpload, async (_e, filePath: string) => telaClient.upload(filePath))
   ipcMain.handle(IPC.telaSettings, async (_e, body: TelaSettingsBody) => {
     await telaClient.saveSettings(body)
-    if (typeof body.models_dir === 'string') store.patch({ tela: { ...store.all().tela, modelsDir: body.models_dir } })
+    if (typeof body.models_dir === 'string' && body.models_dir.trim()) {
+      store.patch({ tela: { ...store.all().tela, modelsDir: body.models_dir.trim() } })
+    }
     return telaService.status()
   })
   ipcMain.handle(IPC.telaLaunch, async () => {
@@ -1230,8 +1257,10 @@ function registerIpc(): void {
     IPC.editorExport,
     async (_e, args: { ffmpeg: string; args: string[]; output: string }) => {
       await fs.promises.mkdir(path.dirname(args.output), { recursive: true })
+      const requestedFfmpeg = String(args.ffmpeg || '').trim()
+      const ffmpegExe = requestedFfmpeg && fs.existsSync(requestedFfmpeg) ? requestedFfmpeg : await resolveFfmpeg()
       return new Promise<{ ok: boolean; log: string }>((resolve) => {
-        const p = spawn(args.ffmpeg, args.args, { windowsHide: true })
+        const p = spawn(ffmpegExe, args.args, { windowsHide: true })
         let log = ''
         p.stdout.on('data', (d) => (log += d.toString()))
         p.stderr.on('data', (d) => (log += d.toString()))
@@ -1250,7 +1279,11 @@ app.whenReady().then(() => {
   telaClient = new TelaClient(store.all().tela.baseUrl)
   telaLauncher = new TelaLauncher(
     () => store.all().tela.baseUrl,
-    () => store.all().tela.modelsDir
+    () => store.all().tela.modelsDir,
+    (dir) => {
+      const current = store.all().tela.modelsDir
+      if (current !== dir) store.patch({ tela: { ...store.all().tela, modelsDir: dir } })
+    }
   )
   // 只读巡检 Studio 签名清单（不写任何 Studio / tela 文件）：有偏差就提示用官方完整包修复
   {

@@ -108,7 +108,6 @@ export default function Editor(): JSX.Element {
 
   const exportTimeline = async (): Promise<void> => {
     if (!clips.length) return toast('时间线是空的', 'warn')
-    if (!ffmpeg) return toast('请先选择 ffmpeg 可执行文件', 'warn')
     if (!projectId) return
     setExporting(true)
     setLog('')
@@ -279,7 +278,7 @@ export default function Editor(): JSX.Element {
               </div>
             </Field>
             <div className="mt-1 text-[9.5px] leading-relaxed text-muted">
-              自带运行时：<span className="mono">E:\H3-Canvas\resources\media-runtime\bin\ffmpeg.exe</span>（也可点 … 自选）
+              留空或原路径失效时，会自动使用安装包内置 FFmpeg；也可点 … 手动指定。
             </div>
           </div>
           <Button
