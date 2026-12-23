@@ -376,6 +376,53 @@ export async function proxyAgentFor(url: string): Promise<https.Agent | null> {
   return agent
 }
 
+/**
+ * 只使用用户显式开启的代理：环境变量或系统代理。
+ * 不扫描常见本地端口，不做 DoH 兜底；用于画布自更新包下载，避免替用户决定加速通道。
+ */
+export async function explicitProxyAgentFor(url: string): Promise<https.Agent | null> {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return null
+  }
+  if (u.protocol !== 'https:' || isLoopbackHost(u.hostname) || isDirectHost(u.hostname)) return null
+
+  const port = Number(u.port || 443)
+  const target = { host: u.hostname, port }
+  let proxy: ProxyEndpoint | null = null
+
+  const env = fromEnv()
+  if (env && (await withTimeout(canTunnel(env, target.host, target.port, 2500), 3000, false))) {
+    proxy = env
+  }
+
+  if (!proxy) {
+    try {
+      const pac = (await withTimeout(session.defaultSession.resolveProxy(url), 2500, 'DIRECT')).trim()
+      const m = /^(PROXY|HTTPS)\s+\[?([^\]]+?)\]?:(\d+)/i.exec(pac)
+      if (m) {
+        const sysProxy = { host: m[2], port: Number(m[3]) }
+        if (await withTimeout(canTunnel(sysProxy, target.host, target.port, 3000), 3500, false)) {
+          proxy = sysProxy
+        }
+      }
+    } catch {
+      proxy = null
+    }
+  }
+
+  if (!proxy) return null
+
+  const key = `explicit:${proxy.host}:${proxy.port}>${u.hostname}:${port}`
+  const hit = agents.get(key)
+  if (hit && Date.now() - hit.at < TTL) return hit.agent
+  const agent = new TunnelAgent(proxy, target)
+  agents.set(key, { at: Date.now(), agent })
+  return agent
+}
+
 /** 把底层网络错误翻译成能看懂的提示 */
 export function explainNetError(e: unknown, url: string): Error {
   const err = e instanceof Error ? e : new Error(String(e))

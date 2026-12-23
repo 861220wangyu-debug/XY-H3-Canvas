@@ -4,8 +4,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import https from 'node:https'
-import { dohAgentFor, proxyAgentFor } from './net/proxy'
-import { latestCommitFromAtom, latestReleaseFromAtom, channelLabel, githubJson, mirrorUrl } from './net/github'
+import { explicitProxyAgentFor } from './net/proxy'
+import { latestCommitFromAtom, latestReleaseFromAtom, channelLabel, githubJson } from './net/github'
 
 /** 画布本体（这个 Electron 应用）的更新通道：直接对着 GitHub 仓库走 */
 const REPO = '861220wangyu-debug/XY-H3-Canvas'
@@ -45,11 +45,6 @@ export interface AppUpdateInfo {
 /** 最近一次检查拿到的 Release 页，供「下载新版」按钮直接打开 */
 let releaseUrlCache = `https://github.com/${REPO}/releases/latest`
 
-/**
- * 整包的镜像直链。只有本次检查是靠镜像读到 feed 时才填：
- * 镜像只转发文件、不转发网页，打开发布页在无代理环境里是白屏，直接给包地址更实在。
- */
-let distZipCache = ''
 /** 分发版最新 Release 的 zip 直链与 tag（检查时刷新），供画布内自更新下载 */
 let zipUrlCache = ''
 let remoteTagCache = ''
@@ -138,9 +133,6 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
       remoteTagCache = rel.tag
       zipUrlCache = zipUrlOf(rel.tag)
       info.releaseUrl = rel.url || info.releaseUrl
-      // 走镜像读出来的，说明 github.com 网页本身打不开（镜像只转发文件、不转发网页），
-      // 所以「下载新版」直接给整包的镜像直链，而不是让人去点一个打不开的发布页
-      distZipCache = rel.channel === 'mirror' ? mirrorUrl(zipUrlOf(rel.tag)) : ''
       info.remoteChannel = `发布 feed · ${channelLabel(rel.channel)}`
       info.remoteDate = rel.publishedAt
       info.updateAvailable = Boolean(info.remoteVersion && cmpVersion(info.remoteVersion, info.version) > 0)
@@ -217,8 +209,108 @@ function isZipFile(file: string): boolean {
   }
 }
 
-/** 流式下载到指定文件；跟随 GitHub Release 的 302 跳转到对象存储；自动经过系统代理或 DoH 直连 */
-function downloadOnce(
+class RangeUnsupportedError extends Error {}
+
+const UPDATE_PARTS = 6
+const UPDATE_PART_RETRIES = 5
+const UPDATE_CHUNK_MIN = 8 * 1024 * 1024
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function updateAgentFor(url: string, preferDirect: boolean): Promise<http.Agent | https.Agent | undefined> {
+  if (preferDirect || !url.startsWith('https:')) return undefined
+  try {
+    return (await explicitProxyAgentFor(url)) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+interface OpenDownload {
+  res: http.IncomingMessage
+  finalUrl: string
+}
+
+/** 打开一个下载请求；Range 形如 bytes=0-1023。自动跟随 GitHub Release 302。 */
+function openDownloadResponse(
+  url: string,
+  range: string,
+  redirects = 0,
+  preferDirect = false
+): Promise<OpenDownload> {
+  return new Promise((resolve, reject) => {
+    if (redirects > 8) {
+      reject(new Error('更新包下载重定向次数过多'))
+      return
+    }
+    let u: URL
+    try {
+      u = new URL(url)
+    } catch {
+      reject(new Error(`无效的下载地址：${url}`))
+      return
+    }
+    const isHttps = u.protocol === 'https:'
+    const lib = isHttps ? https : http
+    void updateAgentFor(url, preferDirect).then((agent) => {
+      const req = lib.request(
+        {
+          protocol: u.protocol,
+          hostname: u.hostname,
+          port: u.port || (isHttps ? 443 : 80),
+          path: u.pathname + u.search,
+          method: 'GET',
+          headers: {
+            'User-Agent': 'H3-Canvas-Updater/1.0',
+            Accept: 'application/octet-stream',
+            Range: range
+          },
+          agent
+        },
+        (res) => {
+          const status = res.statusCode ?? 0
+          const loc = res.headers.location
+          if ([301, 302, 303, 307, 308].includes(status) && loc) {
+            const next = new URL(String(loc), url).toString()
+            res.resume()
+            openDownloadResponse(next, range, redirects + 1, preferDirect).then(resolve, reject)
+            return
+          }
+          if (status !== 200 && status !== 206) {
+            let errText = ''
+            res.on('data', (d: Buffer) => {
+              if (errText.length < 300) errText += d.toString('utf8')
+            })
+            res.on('end', () => {
+              reject(
+                new Error(
+                  `下载地址返回 HTTP ${status}${errText ? `：${errText.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`
+                )
+              )
+            })
+            return
+          }
+          resolve({ res, finalUrl: url })
+        }
+      )
+      req.setTimeout(45_000, () => req.destroy(new Error('下载连接 45 秒无数据')))
+      req.on('error', reject)
+      req.end()
+    })
+  })
+}
+
+function totalFromContentRange(value: string | undefined): number | null {
+  const m = /\/(\d+)\s*$/.exec(value ?? '')
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+/** 单流下载：用于服务端不支持 Range，或分片下载失败后的兜底。 */
+function downloadSingleStream(
   url: string,
   dest: string,
   onProgress: (got: number, total: number) => void,
@@ -230,7 +322,7 @@ function downloadOnce(
       reject(new Error('更新包下载重定向次数过多'))
       return
     }
-    ;(async () => {
+    void (async () => {
       let u: URL
       try {
         u = new URL(url)
@@ -240,16 +332,7 @@ function downloadOnce(
       }
       const isHttps = u.protocol === 'https:'
       const lib = isHttps ? https : http
-      let agent: http.Agent | https.Agent | undefined
-      if (isHttps) {
-        try {
-          agent = preferDirect
-            ? ((await dohAgentFor(url)) ?? undefined)
-            : ((await proxyAgentFor(url)) ?? (await dohAgentFor(url)) ?? undefined)
-        } catch {
-          agent = undefined
-        }
-      }
+      const agent = await updateAgentFor(url, preferDirect)
       let settled = false
       const fail = (e: unknown): void => {
         if (settled) return
@@ -272,7 +355,7 @@ function downloadOnce(
           if ([301, 302, 303, 307, 308].includes(status) && loc) {
             const next = new URL(String(loc), url).toString()
             res.resume()
-            downloadOnce(next, dest, onProgress, redirects + 1, preferDirect).then(
+            downloadSingleStream(next, dest, onProgress, redirects + 1, preferDirect).then(
               () => {
                 if (!settled) {
                   settled = true
@@ -288,7 +371,9 @@ function downloadOnce(
             res.on('data', (d: Buffer) => {
               if (errText.length < 300) errText += d.toString('utf8')
             })
-            res.on('end', () => fail(new Error(`下载地址返回 HTTP ${status}${errText ? `：${errText.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`)))
+            res.on('end', () =>
+              fail(new Error(`下载地址返回 HTTP ${status}${errText ? `：${errText.replace(/\s+/g, ' ').slice(0, 120)}` : ''}`))
+            )
             res.on('error', fail)
             return
           }
@@ -314,11 +399,221 @@ function downloadOnce(
           res.pipe(out)
         }
       )
-      req.setTimeout(120_000, () => req.destroy(new Error('下载更新包超时（120 秒无响应）')))
+      req.setTimeout(45_000, () => req.destroy(new Error('下载更新包超时（45 秒无数据）')))
       req.on('error', fail)
       req.end()
-    })().catch((e) => reject(e instanceof Error ? e : new Error(String(e))))
+    })()
   })
+}
+
+interface ResumeMeta {
+  total: number
+  chunkSize: number
+  received: number[]
+}
+
+function readResumeMeta(metaPath: string, total: number, chunkSize: number, chunkCount: number): ResumeMeta | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ResumeMeta
+    if (
+      raw.total !== total ||
+      raw.chunkSize !== chunkSize ||
+      !Array.isArray(raw.received) ||
+      raw.received.length !== chunkCount
+    ) {
+      return null
+    }
+    for (let i = 0; i < chunkCount; i += 1) {
+      const start = i * chunkSize
+      const end = Math.min(total, start + chunkSize) - 1
+      const len = end - start + 1
+      const v = Number(raw.received[i])
+      if (!Number.isFinite(v) || v < 0 || v > len) return null
+    }
+    return raw
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 多分片并发下载到同一个预分配文件。
+ * 每个分片的已写字节同时作为断点；失败重试只续传当前分片，不删除整个 700MB+ 文件。
+ */
+async function downloadParallel(
+  url: string,
+  dest: string,
+  onProgress: (got: number, total: number) => void,
+  preferDirect: boolean
+): Promise<void> {
+  const probe = await openDownloadResponse(url, 'bytes=0-0', 0, preferDirect)
+  const total =
+    totalFromContentRange(probe.res.headers['content-range']) ??
+    Number(probe.res.headers['content-length'] || 0)
+  probe.res.destroy()
+
+  if (probe.res.statusCode !== 206 || !total || total < UPDATE_CHUNK_MIN * 2) {
+    throw new RangeUnsupportedError('下载地址不支持 Range 分片')
+  }
+
+  const chunkSize = Math.max(UPDATE_CHUNK_MIN, Math.ceil(total / UPDATE_PARTS))
+  const chunkCount = Math.ceil(total / chunkSize)
+  const metaPath = `${dest}.resume.json`
+  const fileReady = fs.existsSync(dest) && fs.statSync(dest).size === total
+  let meta = fileReady ? readResumeMeta(metaPath, total, chunkSize, chunkCount) : null
+
+  if (!meta) {
+    meta = { total, chunkSize, received: new Array(chunkCount).fill(0) }
+    if (fs.existsSync(dest)) fs.rmSync(dest, { force: true })
+  }
+
+  const fh = await fs.promises.open(dest, fs.existsSync(dest) ? 'r+' : 'w+')
+  let closed = false
+  const closeFile = async (): Promise<void> => {
+    if (closed) return
+    closed = true
+    await fh.close().catch(() => undefined)
+  }
+
+  await fh.truncate(total)
+
+  let downloaded = meta.received.reduce((a, b) => a + b, 0)
+  onProgress(downloaded, total)
+  let lastFlush = 0
+  const flushMeta = async (force = false): Promise<void> => {
+    const now = Date.now()
+    if (!force && now - lastFlush < 1000) return
+    lastFlush = now
+    const tmp = `${metaPath}.${process.pid}.${Date.now()}.tmp`
+    await fs.promises.writeFile(tmp, JSON.stringify(meta), 'utf8')
+    await fs.promises.rename(tmp, metaPath)
+  }
+
+  // 持续低速时不要按“仍有数据流”傻等：交给外层切换显式代理/直连。
+  const startedAt = Date.now()
+  let windowStart = startedAt
+  let windowBytes = 0
+  let slowError: Error | null = null
+  const speedTimer = setInterval(() => {
+    const now = Date.now()
+    const elapsed = now - windowStart
+    if (elapsed < 15_000 || now - startedAt < 20_000) return
+    const bps = (windowBytes / elapsed) * 1000
+    windowStart = now
+    windowBytes = 0
+    if (bps < 100 * 1024) {
+      slowError = new Error('下载速度持续低于 100KB/s，切换下载通道')
+    }
+  }, 5_000)
+  speedTimer.unref?.()
+
+  const downloadChunk = async (index: number): Promise<void> => {
+    const segStart = index * chunkSize
+    const segEnd = Math.min(total, segStart + chunkSize) - 1
+    const segLen = segEnd - segStart + 1
+
+    for (let attempt = 1; attempt <= UPDATE_PART_RETRIES; attempt += 1) {
+      if (slowError) throw slowError
+      let offset = segStart + meta!.received[index]
+      try {
+        if (offset > segEnd) return
+        const { res } = await openDownloadResponse(
+          url,
+          `bytes=${offset}-${segEnd}`,
+          0,
+          preferDirect
+        )
+        if (res.statusCode !== 206) {
+          res.resume()
+          throw new RangeUnsupportedError('分片请求未返回 206')
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          res.on('data', (chunk: Buffer) => {
+            res.pause()
+            fh.write(chunk, 0, chunk.length, offset).then(
+              async () => {
+                offset += chunk.length
+                meta!.received[index] += chunk.length
+                downloaded += chunk.length
+                windowBytes += chunk.length
+                onProgress(downloaded, total)
+                if (slowError) {
+                  res.destroy()
+                  reject(slowError)
+                  return
+                }
+                await flushMeta()
+                res.resume()
+              },
+              (e) => {
+                res.destroy()
+                reject(e instanceof Error ? e : new Error(String(e)))
+              }
+            ).catch((e: unknown) => {
+              res.destroy()
+              reject(e instanceof Error ? e : new Error(String(e)))
+            })
+          })
+          res.on('end', () => resolve())
+          res.on('error', (e) => reject(e instanceof Error ? e : new Error(String(e))))
+        })
+
+        if (meta!.received[index] !== segLen) {
+          throw new Error(`分片 ${index + 1} 下载不完整（${meta!.received[index]}/${segLen}）`)
+        }
+        await flushMeta(true)
+        return
+      } catch (e) {
+        await flushMeta(true).catch(() => undefined)
+        if (e instanceof RangeUnsupportedError || slowError) throw e
+        if (attempt >= UPDATE_PART_RETRIES) {
+          throw new Error(`分片 ${index + 1} 重试 ${UPDATE_PART_RETRIES} 次后失败：${(e as Error).message}`)
+        }
+        await sleep(800 * attempt)
+      }
+    }
+  }
+
+  let nextIndex = 0
+  const workerCount = Math.min(UPDATE_PARTS, chunkCount)
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < chunkCount) {
+      const i = nextIndex
+      nextIndex += 1
+      await downloadChunk(i)
+    }
+  })
+
+  try {
+    await Promise.all(workers)
+    if (downloaded !== total) throw new Error(`更新包下载不完整（${downloaded}/${total}）`)
+    await closeFile()
+    fs.rmSync(metaPath, { force: true })
+  } catch (e) {
+    await flushMeta(true).catch(() => undefined)
+    await closeFile()
+    throw e
+  } finally {
+    clearInterval(speedTimer)
+  }
+}
+
+/** 优先并发分片；服务端不支持 Range 时自动退回单流下载。 */
+async function downloadOnce(
+  url: string,
+  dest: string,
+  onProgress: (got: number, total: number) => void,
+  _redirects = 0,
+  preferDirect = false
+): Promise<void> {
+  try {
+    await downloadParallel(url, dest, onProgress, preferDirect)
+  } catch (e) {
+    if (!(e instanceof RangeUnsupportedError)) throw e
+    fs.rmSync(`${dest}.resume.json`, { force: true })
+    await downloadSingleStream(url, dest, onProgress, 0, preferDirect)
+  }
 }
 
 function psQuote(s: string): string {
@@ -522,24 +817,13 @@ async function installInstalledAppUpdate(
       ready = false
     }
     if (!ready) {
-      const candidates = Array.from(
-        new Set([
-          zipUrl,
-          mirrorUrl(zipUrl),
-          `https://gh-proxy.org/${zipUrl}`,
-          `https://hk.gh-proxy.com/${zipUrl}`
-        ])
-      )
+      // 自更新包只走 GitHub 原始 Release 链接；是否使用代理由用户的系统代理/VPN 决定。
+      const candidates = [zipUrl]
       let lastErr = ''
       for (const cand of candidates) {
         const part = zipPath + '.part'
         try {
-          try {
-            fs.rmSync(part, { force: true })
-          } catch {
-            /* ignore */
-          }
-          emit('download', 0, `正在连接下载 v${info.remoteVersion} 更新包…`)
+          emit('download', 0, `正在使用 ${UPDATE_PARTS} 个连接下载 v${info.remoteVersion} 更新包…`)
           let lastEmit = 0
           const onDl = (got: number, total: number): void => {
             const now = Date.now()
@@ -556,12 +840,7 @@ async function installInstalledAppUpdate(
           try {
             await downloadOnce(cand, part, onDl, 0, false)
           } catch (firstErr) {
-            // 代理通道失败时再尝试强制直连/DoH（不重新走坏代理）
-            try {
-              fs.rmSync(part, { force: true })
-            } catch {
-              /* ignore */
-            }
+            // 显式代理失败后再尝试直连；保留 .part 与分片进度，不从头下载。
             lastEmit = 0
             try {
               await downloadOnce(cand, part, onDl, 0, true)
@@ -570,21 +849,27 @@ async function installInstalledAppUpdate(
             }
           }
           const sz = fs.statSync(part).size
-          if (sz < 50 * 1024 * 1024 || !isZipFile(part)) throw new Error('下载的更新包不是有效的 zip 文件')
+          if (sz < 50 * 1024 * 1024 || !isZipFile(part)) {
+            fs.rmSync(part, { force: true })
+            fs.rmSync(`${part}.resume.json`, { force: true })
+            throw new Error('下载的更新包不是有效的 zip 文件')
+          }
+          fs.rmSync(`${part}.resume.json`, { force: true })
           fs.renameSync(part, zipPath)
           ready = true
           break
         } catch (e) {
+          // 网络错误时保留分片断点，下一次重试可续传；只有坏包才清理。
           lastErr = msgOf(e)
-          try {
-            fs.rmSync(part, { force: true })
-          } catch {
-            /* ignore */
-          }
         }
       }
       if (!ready) {
-        const m = `下载更新包失败：${lastErr || '所有通道均不可用'}`
+        const needProxyHint =
+          !lastErr ||
+          /HTTP (0|403|408|429|5\d\d)|超时|ECONN|ENOTFOUND|ETIMEDOUT|ECONNRESET|EPIPE|socket|下载速度/i.test(lastErr)
+        const m = `下载更新包失败：${lastErr || '无法连接 GitHub'}${
+          needProxyHint ? '。请自行开启系统代理、VPN 或 HTTPS_PROXY 后重试，已下载分片会保留。' : ''
+        }`
         emit('error', 0, m)
         return { ok: false, message: m }
       }

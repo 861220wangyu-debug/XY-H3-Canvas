@@ -52,6 +52,15 @@ export function TelaExpert({
   const num = (key: string): string => (typeof rp[key] === 'number' ? String(rp[key]) : '')
   const bool = (key: string): boolean => rp[key] === true
 
+  const pickSpillDir = async (): Promise<void> => {
+    try {
+      const dir = await window.api.system.pickDirectory()
+      if (dir) set('spill_dir', dir)
+    } catch {
+      // 目录选择取消或当前环境不支持时保持原值，不打断参数编辑
+    }
+  }
+
   const label = 'space-y-0.5 text-[10px] text-white/40'
   const checkbox = (key: string, text: string, title?: string): JSX.Element => (
     <label className="flex items-center gap-1.5 pt-3 text-[10px] text-white/45" title={title}>
@@ -658,6 +667,72 @@ export function TelaExpert({
                   <option value="host">host（内存常驻，省显存）</option>
                 </select>
               </label>
+
+              <div className="col-span-4 mt-1 border-t border-white/8 pt-2 text-[10px] text-white/35">
+                内存 / 显存调度覆盖（留空走 Tela 与中台自动策略）
+              </div>
+              <label className={label} title="对应 Tela --vram-budget，例如 9gb；会覆盖中台按显存自动计算的块流式预算">
+                显存预算
+                <input
+                  className={NUM}
+                  value={str('vram_budget')}
+                  placeholder="自动，如 9gb"
+                  onChange={(e) => set('vram_budget', e.target.value)}
+                />
+              </label>
+              <label className={label} title="对应 Tela --ram-budget，例如 12gb；这是引擎调度预算，不会增加物理内存，设过大可能使用虚拟内存并明显变慢">
+                主机内存预算
+                <input
+                  className={NUM}
+                  value={str('ram_budget')}
+                  placeholder="自动，如 12gb"
+                  onChange={(e) => set('ram_budget', e.target.value)}
+                />
+              </label>
+              <label className={label} title="对应 Tela --qkv-chunk：off 可能提速但增加显存，数字越小通常越省显存">
+                QKV 分块
+                <input
+                  className={NUM}
+                  value={str('qkv_chunk')}
+                  placeholder="自动 / off / 2048"
+                  onChange={(e) => set('qkv_chunk', e.target.value)}
+                />
+              </label>
+              <label className={label} title="对应 Tela --preload-codecs；仅在编码库预加载导致异常时手动覆盖">
+                编解码器预加载
+                <select className={SEL} value={str('preload_codecs')} onChange={(e) => set('preload_codecs', e.target.value)}>
+                  <option value="">自动</option>
+                  <option value="off">off（省资源）</option>
+                  <option value="on">on</option>
+                </select>
+              </label>
+              <label className={label + ' col-span-3'} title="对应 Tela --spill-dir；建议放到剩余空间充足的 SSD，留空使用 Tela 默认溢出目录">
+                磁盘溢出目录
+                <span className="flex gap-1">
+                  <input
+                    className={NUM}
+                    value={str('spill_dir')}
+                    placeholder="留空使用 Tela 默认目录，建议 E 盘 SSD"
+                    onChange={(e) => set('spill_dir', e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    data-nodrag
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void pickSpillDir()
+                    }}
+                    className="h-6 shrink-0 rounded-md border border-white/10 bg-white/[0.06] px-2 text-[10px] text-white/70 hover:bg-white/[0.1]"
+                  >
+                    选择
+                  </button>
+                </span>
+              </label>
+              <div className="col-span-4 -mt-1 text-[9.5px] leading-relaxed text-amber-300/75">
+                16GB 内存机器若在解码封装阶段报 host RAM headroom 不足，可尝试 12gb 并把溢出目录指到 SSD；仍失败时优先缩短镜头或降低分辨率。该组参数按镜头保存，多分镜工作台与画布节点共用；溢出目录属于本机路径，不随多分镜参数配置导出分享。
+              </div>
+
               <label className={label} title="embed = 写进视频元数据；sidecar = 另存 .json；none = 不记录">
                 参数元数据
                 <select className={SEL} value={str('metadata_mode') || 'embed'} onChange={(e) => set('metadata_mode', e.target.value)}>

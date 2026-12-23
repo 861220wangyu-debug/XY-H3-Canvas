@@ -122,6 +122,9 @@ const CONTENT_RECIPE_KEYS = new Set([
   'audio', 'audios', 'reference_audios'
 ])
 
+/** 本机路径/环境相关字段不随参数配置分享，避免导入方拿到不存在的盘符目录。 */
+const MACHINE_LOCAL_RECIPE_KEYS = new Set(['spill_dir'])
+
 type ExtraLoraRow = { file: string; strength: number }
 
 function readExtraLoras(value: unknown): ExtraLoraRow[] {
@@ -345,7 +348,7 @@ function stripContentRecipeParams(value: unknown): Record<string, unknown> {
     if (!input || typeof input !== 'object') return input
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(input as Record<string, unknown>)) {
-      if (CONTENT_RECIPE_KEYS.has(key)) continue
+      if (CONTENT_RECIPE_KEYS.has(key) || MACHINE_LOCAL_RECIPE_KEYS.has(key)) continue
       out[key] = clean(item)
     }
     return out
@@ -540,7 +543,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   /** 素材选择弹窗：全局图片 / 全局音色 / 本镜额外参考，统一支持外部文件与画布最终资产 */
   const [picker, setPicker] = useState<'' | 'globalImages' | 'globalAudios' | 'shotRefs'>('')
   const [pickerLoading, setPickerLoading] = useState(false)
-  const [pickerItems, setPickerItems] = useState<Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio' }>>([])
+  const [pickerItems, setPickerItems] = useState<Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio'; createdAt: number }>>([])
   const [pickerPicked, setPickerPicked] = useState<string[]>([])
   /** 参考素材缩略图卡片拖拽重排：全局图片 / 全局音色 / 本镜额外参考图 */
   const [assetDrag, setAssetDrag] = useState<{ kind: 'globalImages' | 'globalAudios' | 'shotRefs'; path: string } | null>(null)
@@ -1011,13 +1014,20 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     setPickerLoading(true)
     void (async () => {
       const wantAudio = kind === 'globalAudios'
-      const rows: Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio' }> = []
-      const seen = new Set<string>()
-      const push = (path: string, label: string, source: 'canvas' | 'library' | 'global'): void => {
-        if (!path || seen.has(path)) return
+      const rows: Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio'; createdAt: number }> = []
+      const rowByPath = new Map<string, (typeof rows)[number]>()
+      const push = (path: string, label: string, source: 'canvas' | 'library' | 'global', createdAt = 0): void => {
+        if (!path) return
         if (wantAudio ? !AUD_EXT_RE.test(path) : !IMG_EXT_RE.test(path)) return
-        seen.add(path)
-        rows.push({ path, label: label || fileName(path), source, kind: wantAudio ? 'audio' : 'image' })
+        const existing = rowByPath.get(path)
+        if (existing) {
+          // 同一路径可能先作为画布节点加入，随后在项目/全局库中带入库时间；保留来源标签，只补最新时间用于排序。
+          existing.createdAt = Math.max(existing.createdAt, createdAt)
+          return
+        }
+        const row = { path, label: label || fileName(path), source, kind: wantAudio ? 'audio' as const : 'image' as const, createdAt }
+        rowByPath.set(path, row)
+        rows.push(row)
       }
       try {
         const canvas = (await window.api.project.loadCanvas(projectId)) as { nodes?: Array<Record<string, unknown>> } | null
@@ -1043,7 +1053,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         const assets = await window.api.asset.list(projectId)
         for (const a of assets) {
           if (wantAudio ? a.kind !== 'audio' : a.kind !== 'image') continue
-          push(a.filePath, a.fileName || fileName(a.filePath), 'library')
+          push(a.filePath, a.fileName || fileName(a.filePath), 'library', a.createdAt || 0)
         }
       } catch {
         /* ignore */
@@ -1052,11 +1062,13 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         const globalItems = await window.api.library.list()
         for (const a of globalItems) {
           if (wantAudio ? a.kind !== 'audio' : a.kind !== 'image') continue
-          push(a.filePath, a.fileName || fileName(a.filePath), 'global')
+          push(a.filePath, a.fileName || fileName(a.filePath), 'global', a.createdAt || 0)
         }
       } catch {
         /* 全局库不可用时不阻塞项目选择 */
       }
+      // 候选网格按入库时间倒序；画布节点若同时存在于项目素材库，会在 push 合并时补上素材时间。
+      rows.sort((a, b) => b.createdAt - a.createdAt)
       setPickerItems(rows)
       setPickerLoading(false)
     })()
@@ -1087,20 +1099,6 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         setPicker('')
       }
     })()
-  }
-
-  const importPickerListToLibrary = async (): Promise<void> => {
-    const paths = Array.from(new Set(pickerItems.map((x) => x.path).filter(Boolean)))
-    if (!paths.length) {
-      toast('当前列表没有可入库的素材', 'warn')
-      return
-    }
-    try {
-      const res = await window.api.library.importPaths(paths, projectId)
-      toast(`已加入全局素材库：新增 ${res.added.length} 个，跳过重复 ${res.skipped} 个`, 'ok')
-    } catch (e) {
-      toast(e instanceof Error ? e.message : '入库失败', 'error')
-    }
   }
 
   const confirmPicker = (): void => {
@@ -3146,9 +3144,6 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                 <div className="text-[10.5px] text-white/35">可选择画布资产、项目素材或跨项目全局素材库；本地导入会自动入库</div>
               </div>
               <div className="ml-auto flex items-center gap-1.5">
-                <button onClick={() => void importPickerListToLibrary()} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#7c5cff]/25 bg-[#7c5cff]/12 px-2.5 text-[11px] text-[#cfc3ff] hover:bg-[#7c5cff]/20">
-                  <Icon name="layers" size={12} /> 当前列表入库
-                </button>
                 <button onClick={pickLocalFiles} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#35e6c2]/25 bg-[#35e6c2]/10 px-2.5 text-[11px] text-[#a6f4e2] hover:bg-[#35e6c2]/20">
                   <Icon name="upload" size={12} /> 导入并入库
                 </button>

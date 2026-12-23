@@ -276,6 +276,44 @@ const RECIPE_KEYS = [
   'expert_override'
 ] as const
 
+const CLI_SIZE_RE = /^\d+(?:\.\d+)?(?:gb|mb)$/i
+
+function cliSizeArg(value: unknown): string {
+  const text = String(value ?? '').trim().toLowerCase().replace(/\s+/g, '')
+  if (!text || text === 'auto' || !CLI_SIZE_RE.test(text)) return ''
+  return text
+}
+
+/**
+ * Tela Studio 0.5.6 的 VideoGenReq 还没有逐任务内存字段；这些引擎参数只能通过
+ * 已支持的 extra_args 追加。只接受白名单格式，避免配方字符串注入额外 CLI。
+ */
+function videoRuntimeCliArgs(raw: Record<string, unknown> | undefined): string[] {
+  if (!raw) return []
+  const args: string[] = []
+
+  const vram = cliSizeArg(raw.vram_budget)
+  if (vram) args.push('--vram-budget', vram)
+
+  const ram = cliSizeArg(raw.ram_budget)
+  if (ram) args.push('--ram-budget', ram)
+
+  const spillDir = String(raw.spill_dir ?? '').trim()
+  if (spillDir) args.push('--spill-dir', `"${spillDir.replace(/"/g, '')}"`)
+
+  const qkv = String(raw.qkv_chunk ?? '').trim().toLowerCase()
+  if (qkv === 'off' || (/^\d+$/.test(qkv) && Number(qkv) > 0)) {
+    args.push('--qkv-chunk', qkv)
+  }
+
+  const preloadCodecs = String(raw.preload_codecs ?? '').trim().toLowerCase()
+  if (preloadCodecs === 'on' || preloadCodecs === 'off') {
+    args.push('--preload-codecs', preloadCodecs)
+  }
+
+  return args
+}
+
 function recipeBits(gen: NodeGen): Record<string, unknown> {
   const raw = gen.recipeParams ?? {}
   const out: Record<string, unknown> = {}
@@ -439,6 +477,11 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   if (softFF && submode !== 'fl2va') {
     const prev = typeof body.extra_args === 'string' ? body.extra_args.trim() : ''
     body.extra_args = `${prev ? prev + ' ' : ''}--first-frame "${softFF}"`
+  }
+  const runtimeCliArgs = videoRuntimeCliArgs(gen.recipeParams)
+  if (runtimeCliArgs.length) {
+    const prev = typeof body.extra_args === 'string' ? body.extra_args.trim() : ''
+    body.extra_args = [prev, runtimeCliArgs.join(' ')].filter(Boolean).join(' ')
   }
   // 给了自定义尺寸就必须把画幅切成 custom，否则后端按「画幅 + 像素档」覆盖掉
   if (body.size) body.aspect = 'custom'
