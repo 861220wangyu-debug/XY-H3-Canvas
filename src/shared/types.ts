@@ -455,6 +455,22 @@ export interface Asset {
   meta?: Record<string, unknown>
 }
 
+export interface LibraryItem {
+  id: string
+  kind: AssetKind
+  /** 全局库内的托管副本绝对路径 */
+  filePath: string
+  fileName: string
+  size?: number
+  createdAt: number
+  /** 入库前的原始文件路径（扫描/复制来源） */
+  sourcePath?: string
+  sourceProjectId?: string
+  width?: number
+  height?: number
+  duration?: number
+}
+
 export interface Project {
   id: string
   name: string

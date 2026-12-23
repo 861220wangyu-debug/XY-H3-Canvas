@@ -540,7 +540,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   /** 素材选择弹窗：全局图片 / 全局音色 / 本镜额外参考，统一支持外部文件与画布最终资产 */
   const [picker, setPicker] = useState<'' | 'globalImages' | 'globalAudios' | 'shotRefs'>('')
   const [pickerLoading, setPickerLoading] = useState(false)
-  const [pickerItems, setPickerItems] = useState<Array<{ path: string; label: string; source: 'canvas' | 'library'; kind: 'image' | 'audio' }>>([])
+  const [pickerItems, setPickerItems] = useState<Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio' }>>([])
   const [pickerPicked, setPickerPicked] = useState<string[]>([])
   /** 参考素材缩略图卡片拖拽重排：全局图片 / 全局音色 / 本镜额外参考图 */
   const [assetDrag, setAssetDrag] = useState<{ kind: 'globalImages' | 'globalAudios' | 'shotRefs'; path: string } | null>(null)
@@ -1011,9 +1011,9 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     setPickerLoading(true)
     void (async () => {
       const wantAudio = kind === 'globalAudios'
-      const rows: Array<{ path: string; label: string; source: 'canvas' | 'library'; kind: 'image' | 'audio' }> = []
+      const rows: Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio' }> = []
       const seen = new Set<string>()
-      const push = (path: string, label: string, source: 'canvas' | 'library'): void => {
+      const push = (path: string, label: string, source: 'canvas' | 'library' | 'global'): void => {
         if (!path || seen.has(path)) return
         if (wantAudio ? !AUD_EXT_RE.test(path) : !IMG_EXT_RE.test(path)) return
         seen.add(path)
@@ -1048,6 +1048,15 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       } catch {
         /* ignore */
       }
+      try {
+        const globalItems = await window.api.library.list()
+        for (const a of globalItems) {
+          if (wantAudio ? a.kind !== 'audio' : a.kind !== 'image') continue
+          push(a.filePath, a.fileName || fileName(a.filePath), 'global')
+        }
+      } catch {
+        /* 全局库不可用时不阻塞项目选择 */
+      }
       setPickerItems(rows)
       setPickerLoading(false)
     })()
@@ -1065,12 +1074,33 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
             : [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'] }]
       })
       if (!pick.length) return
-      const n = appendPaths(kind, pick)
+      let pathsToAppend = pick
+      try {
+        const imported = await window.api.library.importPaths(pick, projectId)
+        if (imported.items.length) pathsToAppend = imported.items.map((x) => x.filePath)
+      } catch {
+        /* 全局库复制失败时仍允许直接引用本次选择的原文件 */
+      }
+      const n = appendPaths(kind, pathsToAppend)
       if (n) {
-        toast(`已添加 ${n} 个${kind === 'globalAudios' ? '音色' : kind === 'globalImages' ? '全局图片' : '本镜'}参考`, 'ok')
+        toast(`已加入全局库并添加 ${n} 个${kind === 'globalAudios' ? '音色' : kind === 'globalImages' ? '全局图片' : '本镜'}参考`, 'ok')
         setPicker('')
       }
     })()
+  }
+
+  const importPickerListToLibrary = async (): Promise<void> => {
+    const paths = Array.from(new Set(pickerItems.map((x) => x.path).filter(Boolean)))
+    if (!paths.length) {
+      toast('当前列表没有可入库的素材', 'warn')
+      return
+    }
+    try {
+      const res = await window.api.library.importPaths(paths, projectId)
+      toast(`已加入全局素材库：新增 ${res.added.length} 个，跳过重复 ${res.skipped} 个`, 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '入库失败', 'error')
+    }
   }
 
   const confirmPicker = (): void => {
@@ -3113,11 +3143,14 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                 <div className="text-[13px] font-medium text-white/90">
                   {picker === 'globalAudios' ? '添加全局音色参考' : picker === 'globalImages' ? '添加全局图片参考' : '添加本镜额外参考图'}
                 </div>
-                <div className="text-[10.5px] text-white/35">可选择画布上的最终资产或项目素材库，也可以从本地文件导入</div>
+                <div className="text-[10.5px] text-white/35">可选择画布资产、项目素材或跨项目全局素材库；本地导入会自动入库</div>
               </div>
               <div className="ml-auto flex items-center gap-1.5">
+                <button onClick={() => void importPickerListToLibrary()} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#7c5cff]/25 bg-[#7c5cff]/12 px-2.5 text-[11px] text-[#cfc3ff] hover:bg-[#7c5cff]/20">
+                  <Icon name="layers" size={12} /> 当前列表入库
+                </button>
                 <button onClick={pickLocalFiles} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#35e6c2]/25 bg-[#35e6c2]/10 px-2.5 text-[11px] text-[#a6f4e2] hover:bg-[#35e6c2]/20">
-                  <Icon name="upload" size={12} /> 从本地文件导入
+                  <Icon name="upload" size={12} /> 导入并入库
                 </button>
                 <button onClick={() => setPicker('')} className="flex h-8 w-8 items-center justify-center rounded-lg text-white/45 hover:bg-white/[0.08] hover:text-white" title="关闭"><Icon name="x" size={14} /></button>
               </div>
@@ -3128,6 +3161,8 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                 <span>来自当前项目画布上已有最终产物的节点</span>
                 <span className="ml-2 rounded bg-[#35e6c2]/12 px-1.5 py-0.5 text-[9.5px] text-[#a6f4e2]">项目素材库</span>
                 <span>生成结果与导入素材</span>
+                <span className="ml-2 rounded bg-[#ffd166]/12 px-1.5 py-0.5 text-[9.5px] text-[#ffd166]">全局素材库</span>
+                <span>跨项目复用</span>
               </div>
               {pickerLoading ? (
                 <div className="flex h-48 items-center justify-center text-[12px] text-white/30">正在读取画布资产与素材库…</div>
@@ -3156,7 +3191,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                             <Thumb path={it.path} size={260} className="h-full w-full object-cover" />
                           )}
                           <span className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-md border ${on ? 'border-[#35e6c2] bg-[#35e6c2] text-black' : 'border-white/30 bg-black/45 text-transparent'}`}><Icon name="check" size={11} /></span>
-                          <span className={`absolute right-1.5 top-1.5 rounded px-1.5 py-0.5 text-[9px] ${it.source === 'canvas' ? 'bg-[#7c5cff]/70 text-white' : 'bg-black/60 text-white/65'}`}>{it.source === 'canvas' ? '画布资产' : '素材库'}</span>
+                          <span className={`absolute right-1.5 top-1.5 rounded px-1.5 py-0.5 text-[9px] ${it.source === 'canvas' ? 'bg-[#7c5cff]/70 text-white' : it.source === 'global' ? 'bg-[#ffd166]/85 text-black' : 'bg-black/60 text-white/65'}`}>{it.source === 'canvas' ? '画布资产' : it.source === 'global' ? '全局库' : '项目库'}</span>
                         </div>
                         <div className="px-2 py-1.5">
                           <div className="truncate text-[10.5px] text-white/70">{it.label}</div>

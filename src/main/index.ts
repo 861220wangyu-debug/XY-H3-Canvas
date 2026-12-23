@@ -29,6 +29,7 @@ import type { Asset, AppConfig, ChatRequest, GenerationImageRequest, LlmComplete
 import type { TelaSettingsBody } from '@shared/tela'
 import { Store } from './store'
 import { Repo } from './repo'
+import { LibraryStore } from './library'
 import { ComfyClient } from './comfy/client'
 import { ComfyService } from './comfy/service'
 import { TelaClient } from './tela/client'
@@ -67,6 +68,7 @@ const isDev = !app.isPackaged
 let win: BrowserWindow | null = null
 let store: Store
 let repo: Repo
+let library: LibraryStore
 let comfyService: ComfyService
 let comfyClient: ComfyClient
 let telaClient: TelaClient
@@ -1015,6 +1017,11 @@ function registerIpc(): void {
     repo.deleteAsset(projectId, assetId)
     return true
   })
+  ipcMain.handle(IPC.libraryList, () => library.list())
+  ipcMain.handle(IPC.libraryImportPaths, (_e, paths: string[], sourceProjectId?: string) =>
+    library.importPaths(Array.isArray(paths) ? paths : [], sourceProjectId)
+  )
+  ipcMain.handle(IPC.libraryDelete, (_e, ids: string[]) => library.delete(Array.isArray(ids) ? ids : []))
   ipcMain.handle(IPC.jobList, (_e, projectId?: string) => repo.listJobs(projectId))
 
   // 提示词历史（视频 / 图片各一套，均上限 9999）
@@ -1280,6 +1287,7 @@ function registerIpc(): void {
 app.whenReady().then(() => {
   store = new Store()
   repo = new Repo(() => store.all().outputDir)
+  library = new LibraryStore(() => store.all().outputDir)
   try {
     ensureOutputLayout(resolveOutputDir(store.all().outputDir))
   } catch (e) {

@@ -96,6 +96,9 @@ export const IPC = {
   assetList: 'asset:list',
   assetImport: 'asset:import',
   assetDelete: 'asset:delete',
+  libraryList: 'library:list',
+  libraryImportPaths: 'library:importPaths',
+  libraryDelete: 'library:delete',
   jobList: 'job:list',
 
   // 提示词历史（每个项目一份，上限 9999 条）

@@ -9,6 +9,7 @@ import type {
   BackendStatus,
   GenerationImageRequest,
   Job,
+  LibraryItem,
   LlmCompleteArgs,
   LlmResult,
   Project,
@@ -247,6 +248,13 @@ const api = {
     import: (projectId: string, filePath: string): Promise<Asset> => ipcRenderer.invoke(IPC.assetImport, projectId, filePath),
     remove: (projectId: string, assetId: string): Promise<boolean> =>
       ipcRenderer.invoke(IPC.assetDelete, projectId, assetId)
+  },
+  library: {
+    list: (): Promise<LibraryItem[]> => ipcRenderer.invoke(IPC.libraryList),
+    importPaths: (paths: string[], sourceProjectId?: string): Promise<{ items: LibraryItem[]; added: LibraryItem[]; skipped: number }> =>
+      ipcRenderer.invoke(IPC.libraryImportPaths, paths, sourceProjectId),
+    remove: (ids: string[]): Promise<{ removed: number; failed: Array<{ id: string; error: string }> }> =>
+      ipcRenderer.invoke(IPC.libraryDelete, ids)
   },
   job: {
     list: (projectId?: string): Promise<Job[]> => ipcRenderer.invoke(IPC.jobList, projectId)

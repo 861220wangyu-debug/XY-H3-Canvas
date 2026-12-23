@@ -1468,8 +1468,13 @@ export default function Workspace({
   const [dropHot, setDropHot] = useState(false)
   const onCanvasDragOver = (e: React.DragEvent): void => {
     const types = e.dataTransfer?.types ?? []
-    // Files = 系统文件；application/x-h3-asset = 素材广场里拖出来的素材
-    if (!types.includes('Files') && !types.includes('application/x-h3-asset')) return
+    // Files = 系统文件；application/x-h3-asset = 项目素材；application/x-h3-library-path = 全局库素材
+    if (
+      !types.includes('Files') &&
+      !types.includes('application/x-h3-asset') &&
+      !types.includes('application/x-h3-library-path')
+    )
+      return
     // 不 preventDefault 的话浏览器会拒收，画布拿不到 drop
     e.preventDefault()
     e.dataTransfer.dropEffect = 'copy'
@@ -1497,9 +1502,12 @@ export default function Workspace({
     )
     if (hitCompare) {
       const dropAssetId = e.dataTransfer?.getData('application/x-h3-asset') ?? ''
+      const dropLibraryPath = e.dataTransfer?.getData('application/x-h3-library-path') ?? ''
       let path = ''
       if (dropAssetId) {
         path = assets.find((x) => x.id === dropAssetId)?.filePath ?? ''
+      } else if (dropLibraryPath) {
+        path = dropLibraryPath
       } else {
         for (const f of Array.from(e.dataTransfer?.files ?? [])) {
           const p = window.api.system.pathForFile(f)
@@ -1516,6 +1524,32 @@ export default function Workspace({
       const slot: 'a' | 'b' = hitCompare.compare?.a ? 'b' : 'a'
       fillCompare(hitCompare.id, slot, path)
       toast(`已填入对比节点的 ${slot.toUpperCase()}`, 'ok')
+      return
+    }
+
+    // 全局素材库拖入：路径已经是库内托管副本，直接落节点，不依赖当前项目 assets 索引。
+    const libraryPath = e.dataTransfer?.getData('application/x-h3-library-path') ?? ''
+    if (libraryPath) {
+      const isVideo = VIDEO_EXT.test(libraryPath)
+      const isImage = IMAGE_EXT.test(libraryPath)
+      const isAudio = /\.(mp3|wav|flac|m4a|ogg)$/i.test(libraryPath)
+      const nodeKind: NodeKind = isVideo ? 'video' : isImage ? 'image' : isAudio ? 'audio' : 'asset'
+      const n = spawn(nodeKind, dropAt())
+      patchNode(n.id, { assetPath: libraryPath, assetName: libraryPath.split(/[\\/]/).pop() ?? '全局素材' })
+      if (isImage || isVideo) {
+        void probeMediaSize(libraryPath).then((size) => {
+          if (!size) return
+          const fit = fitNodeSize(size.w, size.h)
+          patchNode(n.id, {
+            assetWidth: size.w,
+            assetHeight: size.h,
+            w: fit.w,
+            h: fit.h,
+            tela: { ...(n.tela ?? {}), aspect: aspectOf(size.w, size.h) }
+          })
+        })
+      }
+      toast('已从全局素材库拖入', 'ok')
       return
     }
 
@@ -3685,6 +3719,17 @@ export default function Workspace({
               {railShown === 'assets' && (
                 <EffectsPanel
                   assets={assets}
+                  projectId={projectId ?? undefined}
+                  canvasPaths={Array.from(
+                    new Set(
+                      nodes.flatMap((n) => [
+                        typeof n.assetPath === 'string' ? n.assetPath : '',
+                        ...(Array.isArray(n.refs) ? n.refs.filter((r): r is string => typeof r === 'string') : [])
+                      ])
+                    )
+                  ).filter(Boolean)}
+                  onAssetsChanged={refreshAssets}
+                  notify={(message, type) => toast(message, type ?? 'ok')}
                   kind={(selectedNode?.kind as 'image' | 'video' | null) ?? null}
                   activeIds={[
                     ...Object.values(selectedNode?.vision ?? {}).filter(Boolean),
