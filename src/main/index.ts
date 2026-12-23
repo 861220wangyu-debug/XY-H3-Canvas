@@ -41,6 +41,7 @@ import { chatStream, generateImages, listModels, type StreamHandle } from './llm
 import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
 import { applyPreparedAppUpdate, checkAppUpdate, downloadAppUpdate, installAppUpdate } from './appUpdate'
+import { defaultOutputDir, ensureOutputLayout, resolveOutputDir } from './outputDir'
 
 app.setName('H3-Canvas')
 // 旧版把 userData 放在 %APPDATA%\TWY画布 下（中文目录，顺带让引擎读不了素材路径）。
@@ -291,6 +292,9 @@ function registerIpc(): void {
   // ---------- 配置 ----------
   ipcMain.handle(IPC.configGet, () => store.all())
   ipcMain.handle(IPC.configPatch, (_e, patch: Partial<AppConfig>) => {
+    if (patch.outputDir !== undefined) {
+      ensureOutputLayout(resolveOutputDir(patch.outputDir))
+    }
     const before = store.all().comfy?.baseUrl
     const saved = store.patch(patch)
     // P0-3：ComfyUI 地址改动即时生效（之前只有 setProvider 才会切 baseUrl）
@@ -1216,6 +1220,8 @@ function registerIpc(): void {
     version: app.getVersion(),
     userData: app.getPath('userData'),
     dataRoot: repo.root,
+    defaultOutputDir: defaultOutputDir(),
+    outputDir: resolveOutputDir(store.all().outputDir),
     tela: store.all().tela.baseUrl,
     isDev,
     electron: process.versions.electron,
@@ -1273,7 +1279,12 @@ function registerIpc(): void {
 
 app.whenReady().then(() => {
   store = new Store()
-  repo = new Repo()
+  repo = new Repo(() => store.all().outputDir)
+  try {
+    ensureOutputLayout(resolveOutputDir(store.all().outputDir))
+  } catch (e) {
+    console.warn('[output] create output layout failed:', e)
+  }
   comfyClient = new ComfyClient(store.all().comfy.baseUrl)
   comfyService = new ComfyService(comfyClient, repo, emitComfy, () => store.all().comfy.timeoutMs)
   telaClient = new TelaClient(store.all().tela.baseUrl)
@@ -1283,7 +1294,8 @@ app.whenReady().then(() => {
     (dir) => {
       const current = store.all().tela.modelsDir
       if (current !== dir) store.patch({ tela: { ...store.all().tela, modelsDir: dir } })
-    }
+    },
+    () => store.all().outputDir
   )
   // 只读巡检 Studio 签名清单（不写任何 Studio / tela 文件）：有偏差就提示用官方完整包修复
   {

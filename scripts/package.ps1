@@ -43,6 +43,7 @@ Copy-Item (Join-Path $root 'out') (Join-Path $stage 'out') -Recurse -Force
 Copy-Item (Join-Path $root 'package.json') (Join-Path $stage 'package.json') -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'resources') | Out-Null
 Copy-Item (Join-Path $root 'resources\icon.png') (Join-Path $stage 'resources\icon.png') -Force
+Copy-Item (Join-Path $root 'resources\icon.ico') (Join-Path $stage 'resources\icon.ico') -Force
 if (Test-Path (Join-Path $root 'resources\effects')) {
   Copy-Item (Join-Path $root 'resources\effects') (Join-Path $stage 'resources\effects') -Recurse -Force
 }
@@ -234,6 +235,22 @@ if (Test-Path $electronOut) {
   Copy-Item (Join-Path $electronDist 'electron.exe') $appExeOut -Force
 }
 if (-not (Test-Path $appExeOut)) { throw '缺少 H3-Canvas.exe / electron.exe' }
+
+# Electron 原始 exe 的资源图标不会因为替换 resources/icon.png 而改变；
+# zip 绿色版在资源管理器/任务栏里仍会显示 Electron 默认图标，打包末尾用 rcedit 写入正式 ICO。
+$rceditCandidates = @(
+  $env:H3_RCEDIT,
+  (Join-Path $env:LOCALAPPDATA 'electron-builder\Cache\winCodeSign\winCodeSign-2.6.0\rcedit-x64.exe'),
+  'E:\_release\rcedit.exe'
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+$rcedit = $rceditCandidates | Select-Object -First 1
+if ($rcedit) {
+  & $rcedit $appExeOut --set-icon (Join-Path $root 'resources\icon.ico')
+  if ($LASTEXITCODE -ne 0) { throw "rcedit 写入 exe 图标失败（退出码 $LASTEXITCODE）" }
+  Write-Host '  · H3-Canvas.exe 图标已写入'
+} else {
+  Write-Host '  · 警告：未找到 rcedit，跳过 exe 图标写入'
+}
 
 Write-Host '[8/8] 编译 NSIS 安装程序（可选）并生成 zip 发行包'
 $makensis = 'C:\Users\Administrator\AppData\Local\electron-builder\Cache\nsis\nsis-3.0.4.1\Bin\makensis.exe'

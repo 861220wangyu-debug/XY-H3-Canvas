@@ -50,6 +50,8 @@ export function TelaTab(): JSX.Element {
   const [extraDirs, setExtraDirs] = useState<string[]>([])
   const [lifecycle, setLifecycle] = useState<{ root: string | null; running: boolean } | null>(null)
   const [launching, setLaunching] = useState(false)
+  const [defaultOutputDir, setDefaultOutputDir] = useState('')
+  const [outputDraft, setOutputDraft] = useState('')
   /** 引擎性能草稿：来自 /api/status config，改动后一次性 POST /api/settings */
   const [perf, setPerf] = useState<PerfDraft | null>(null)
   const [perfBusy, setPerfBusy] = useState(false)
@@ -87,7 +89,17 @@ export function TelaTab(): JSX.Element {
   }, [cfgKey])
   useEffect(() => {
     void window.api.tela.lifecycle().then(setLifecycle)
+    void window.api.system.info().then((info) => {
+      setDefaultOutputDir(info.defaultOutputDir)
+      setOutputDraft(config?.outputDir ?? '')
+    })
+    // 仅初始化一次；后续保存由本页事件更新草稿
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    setOutputDraft(config?.outputDir ?? '')
+  }, [config?.outputDir])
 
   const probe = async (): Promise<void> => {
     const s = await window.api.tela.status()
@@ -156,6 +168,31 @@ export function TelaTab(): JSX.Element {
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
+  }
+
+  const effectiveOutputDir = outputDraft.trim() || defaultOutputDir
+
+  const saveOutputDir = async (next?: string): Promise<void> => {
+    if (!config) return
+    const dir = (next ?? outputDraft).trim()
+    try {
+      await patchConfig({ outputDir: dir })
+      setOutputDraft(dir)
+      toast(dir ? '输出目录已保存，重启 Tela 后原始产物目录完成切换' : '已恢复为画布目录下的默认 outputs', 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
+
+  const pickOutputDir = async (): Promise<void> => {
+    const dir = await window.api.system.pickDirectory()
+    if (!dir) return
+    await saveOutputDir(dir)
+  }
+
+  const openOutputDir = async (): Promise<void> => {
+    await saveOutputDir(outputDraft)
+    if (effectiveOutputDir) await window.api.system.open(effectiveOutputDir)
   }
 
   /**
@@ -281,6 +318,39 @@ export function TelaTab(): JSX.Element {
             />
             启动画布时自动拉起内置 Tela 服务（不勾就自己开「启动Tela创作中台.bat」）
           </label>
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="text-[12.5px] font-medium">生成资产目录</div>
+          <span className="text-[10.5px] text-white/35">默认跟随画布解压目录，不占用 C 盘用户目录</span>
+        </div>
+        <div className="flex items-end gap-2">
+          <Field label="输出目录（留空 = 画布目录\outputs）" className="flex-1">
+            <Input
+              value={outputDraft}
+              onChange={(e) => setOutputDraft(e.target.value)}
+              placeholder={defaultOutputDir || '画布目录\\outputs'}
+              className="mono !text-[11px]"
+            />
+          </Field>
+          <Button icon="folder" onClick={() => void pickOutputDir()}>
+            选择目录
+          </Button>
+          <Button variant="ghost" onClick={() => void saveOutputDir()}>
+            保存路径
+          </Button>
+          <Button variant="ghost" onClick={() => void openOutputDir()}>
+            打开
+          </Button>
+        </div>
+        <div className="mt-2 space-y-1 text-[11px] leading-5 text-white/45">
+          <div>
+            画布归档的图片、视频、音频和项目素材会写入该目录；Tela 原始产物在重启 Tela 后也会指向同一输出根目录。
+          </div>
+          <div>默认路径：{defaultOutputDir || '画布目录\\outputs'}</div>
+          <div>已有资产仍按原路径读取，不会自动移动；若旧 Tela 输出目录包含文件，需手动迁移后再切换。</div>
         </div>
       </div>
 

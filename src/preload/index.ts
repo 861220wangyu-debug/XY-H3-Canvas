@@ -292,6 +292,8 @@ const api = {
       version: string
       userData: string
       dataRoot: string
+      defaultOutputDir: string
+      outputDir: string
       isDev: boolean
       electron: string
       node: string

@@ -56,7 +56,13 @@ export default function Settings({ onBack }: { onBack?: () => void }): JSX.Eleme
 }
 
 function AboutTab(): JSX.Element {
-  const [info, setInfo] = useState<{ version: string; dataRoot: string; electron: string; node: string } | null>(null)
+  const [info, setInfo] = useState<{
+    version: string
+    dataRoot: string
+    outputDir?: string
+    electron: string
+    node: string
+  } | null>(null)
   useEffect(() => {
     void window.api.system.info().then(setInfo)
   }, [])
@@ -74,7 +80,8 @@ function AboutTab(): JSX.Element {
           ['版本', info?.version ?? '—'],
           ['Electron', info?.electron ?? '—'],
           ['Node', info?.node ?? '—'],
-          ['数据目录', info?.dataRoot ?? '—']
+          ['配置与项目索引', info?.dataRoot ?? '—'],
+          ['生成资产目录', info?.outputDir ?? '—']
         ].map(([k, v]) => (
           <div key={k} className="flex items-center justify-between px-4 py-2.5">
             <span className="text-[11.5px] text-muted">{k}</span>
@@ -82,12 +89,22 @@ function AboutTab(): JSX.Element {
           </div>
         ))}
       </div>
-      <Button
-        icon="folder"
-        onClick={() => info && void window.api.system.open(info.dataRoot)}
-      >
-        打开数据目录
-      </Button>
+      <div className="flex gap-2">
+        <Button
+          icon="folder"
+          onClick={() => info && void window.api.system.open(info.dataRoot)}
+        >
+          打开配置目录
+        </Button>
+        {info?.outputDir && (
+          <Button
+            icon="folder"
+            onClick={() => void window.api.system.open(info.outputDir!)}
+          >
+            打开生成资产目录
+          </Button>
+        )}
+      </div>
     </div>
   )
 }

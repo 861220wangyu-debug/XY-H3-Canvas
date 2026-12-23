@@ -4,6 +4,7 @@ import { spawn, execFile, execSync, type ChildProcess } from 'node:child_process
 import { app } from 'electron'
 import { runtimeIntegrity } from './integrity'
 import { ensurePreviewBridge } from './previewBridge'
+import { prepareTelaOutputLink } from '../outputDir'
 
 /**
  * 内置 Tela 服务启动器：打包后 tela 运行时随应用一起分发（<应用目录>\tela 或 resources\tela）。
@@ -23,7 +24,8 @@ export class TelaLauncher {
   constructor(
     private baseUrl: () => string,
     private modelsDir: () => string | undefined = () => undefined,
-    private persistResolvedModelsDir?: (dir: string) => void
+    private persistResolvedModelsDir?: (dir: string) => void,
+    private outputDir?: () => string | undefined
   ) {}
 
   /** 当前这个 Tela 服务是不是本应用拉起的（有 supervisor 归我们管） */
@@ -560,6 +562,17 @@ export class TelaLauncher {
     if (this.child && !this.child.killed) return { ok: true, message: 'Tela 服务已在启动中', root }
 
     this.applyModelsDir(root)
+
+    try {
+      const configuredOutput = this.outputDir?.()
+      // 开发机复用外部 E:\tela 时，不因为画布默认目录而搬走它的 outputs；
+      // 只有用户显式配置输出目录时才尝试切换（旧目录非空会安全跳过）。
+      const outputForLink = app.isPackaged || configuredOutput?.trim() ? configuredOutput : undefined
+      const link = prepareTelaOutputLink(root, outputForLink)
+      if (link.warning) console.warn('[tela] output link:', link.warning)
+    } catch (e) {
+      console.warn('[tela] output link prepare failed:', e)
+    }
 
     const env = {
       ...process.env,

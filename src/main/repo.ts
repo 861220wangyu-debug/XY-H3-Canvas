@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app, nativeImage } from 'electron'
 import type { Asset, AssetKind, Job, Project, PromptHistoryEntry } from '@shared/types'
+import { resolveOutputDir } from './outputDir'
 
 const crypto = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
 
@@ -12,7 +13,7 @@ export class Repo {
   private projects: Project[]
   private jobs: Job[]
 
-  constructor() {
+  constructor(private readonly assetRootResolver?: () => string | undefined) {
     this.root = app.getPath('userData')
     fs.mkdirSync(path.join(this.root, 'projects'), { recursive: true })
     this.projectsFile = path.join(this.root, 'projects.json')
@@ -46,6 +47,20 @@ export class Repo {
     return dir
   }
 
+  /**
+   * 媒体资产目录可重定向到用户设置的输出盘；项目 JSON 仍留在 userData。
+   * 旧资产的 filePath 是绝对路径，迁移前的项目无需移动即可继续显示。
+   */
+  private assetsDir(id: string): string {
+    const configured = this.assetRootResolver?.()?.trim()
+    if (configured) {
+      const dir = path.join(resolveOutputDir(configured), 'canvas', 'projects', id, 'assets')
+      fs.mkdirSync(dir, { recursive: true })
+      return dir
+    }
+    return path.join(this.projectDir(id), 'assets')
+  }
+
   // ---------- 项目 ----------
   listProjects(): Project[] {
     return [...this.projects].sort((a, b) => b.updatedAt - a.updatedAt)
@@ -72,6 +87,11 @@ export class Repo {
     this.projects = this.projects.filter((p) => p.id !== id)
     this.writeJson(this.projectsFile, this.projects)
     fs.rmSync(path.join(this.root, 'projects', id), { recursive: true, force: true })
+    const configured = this.assetRootResolver?.()?.trim()
+    if (configured) {
+      const externalDir = path.join(resolveOutputDir(configured), 'canvas', 'projects', id)
+      fs.rmSync(externalDir, { recursive: true, force: true })
+    }
   }
 
   saveCanvas(id: string, canvas: unknown): void {
@@ -175,10 +195,10 @@ export class Repo {
     ext: string,
     meta: Partial<Asset> & { fileNameHint?: string }
   ): Asset {
-    const dir = this.projectDir(projectId)
+    const dir = this.assetsDir(projectId)
     const assetId = `a_${crypto()}`
     const fileName = `${assetId}${ext.startsWith('.') ? ext : '.' + ext}`
-    const abs = path.join(dir, 'assets', fileName)
+    const abs = path.join(dir, fileName)
     fs.writeFileSync(abs, buffer)
     const asset: Asset = {
       id: assetId,
