@@ -21,7 +21,9 @@ export const defaultTela: TelaConfig = {
   timeoutMs: 1000 * 60 * 90,
   autoUploadRefs: true,
   /** 画布启动时自动拉起内置 Tela（豆包调优后的默认） */
-  launchOnStart: true
+  launchOnStart: true,
+  engineQkvChunk: '',
+  enginePreloadCodecs: ''
 }
 
 /**

@@ -356,6 +356,37 @@ export function TelaTab(): JSX.Element {
 
       <div className="card p-4">
         <div className="mb-3 flex items-center justify-between">
+          <div className="text-[12.5px] font-medium">H3 引擎高级调度</div>
+          <span className="text-[10.5px] text-white/35">画布图片 / 视频任务统一追加，下一次生成生效</span>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="QKV 分块（留空 = 自动）" hint="可选 off，或正整数如 2048；数值越小通常越省显存">
+            <Input
+              value={t.engineQkvChunk ?? ''}
+              onChange={(e) => set({ engineQkvChunk: e.target.value })}
+              placeholder="自动 / off / 2048"
+              className="mono"
+            />
+          </Field>
+          <Field label="编解码器预加载" hint="仅在编码库预加载异常时手动改为 off">
+            <select
+              className="h-8 w-full rounded-lg border border-white/8 bg-[#16161b] px-2 text-[12px] text-white/85 outline-none"
+              value={t.enginePreloadCodecs ?? ''}
+              onChange={(e) => set({ enginePreloadCodecs: e.target.value as '' | 'on' | 'off' })}
+            >
+              <option value="">自动</option>
+              <option value="off">off（省资源）</option>
+              <option value="on">on</option>
+            </select>
+          </Field>
+        </div>
+        <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
+          GPU 限流、显存预算、主机内存预算和磁盘溢出目录由下方「引擎性能」统一写入 Tela；节点和多分镜工厂不再单独覆盖。旧工程中保存的节点级调度值不会再下发。
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-3 flex items-center justify-between">
           <div className="text-[12.5px] font-medium">模型目录</div>
           <span className="text-[10.5px] text-white/35">首次解析后会全局记住，手动更换安装目录也会复用</span>
         </div>

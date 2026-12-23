@@ -1322,7 +1322,11 @@ app.whenReady().then(() => {
   telaService = new TelaService(telaClient, repo, emitTela, () => ({
     autoUploadRefs: store.all().tela.autoUploadRefs,
     pollMs: store.all().tela.pollMs,
-    timeoutMs: store.all().tela.timeoutMs
+    timeoutMs: store.all().tela.timeoutMs,
+    engineCli: {
+      qkvChunk: store.all().tela.engineQkvChunk,
+      preloadCodecs: store.all().tela.enginePreloadCodecs
+    }
   }), notifyTela)
   // 启动对账：应用意外退出后，把 repo 残留的 queued/running 任务和后端真实状态对齐。
   // 延迟 3.5s：给后端拉起/探活留时间；失败静默（下次启动再对账）。

@@ -122,8 +122,18 @@ const CONTENT_RECIPE_KEYS = new Set([
   'audio', 'audios', 'reference_audios'
 ])
 
-/** 本机路径/环境相关字段不随参数配置分享，避免导入方拿到不存在的盘符目录。 */
-const MACHINE_LOCAL_RECIPE_KEYS = new Set(['spill_dir'])
+/**
+ * 机器调度/本机环境字段已统一到 H3/Tela 总控，不随多分镜参数配置分享；
+ * 旧工程文档中的原值仍保留在项目 JSON 中，但生成映射不会读取。
+ */
+const GLOBAL_MACHINE_RECIPE_KEYS = new Set([
+  'gpu_limit',
+  'vram_budget',
+  'ram_budget',
+  'spill_dir',
+  'qkv_chunk',
+  'preload_codecs'
+])
 
 type ExtraLoraRow = { file: string; strength: number }
 
@@ -209,6 +219,13 @@ function h3EnglishPromptProblems(text: string): string[] {
   const outsideDialogue = raw.replace(/<d>[\s\S]*?<\/d>/g, '')
   if (/[\u3400-\u9fff]/.test(outsideDialogue)) problems.push('对白之外的正文仍含中文字符，需要转为英文（<d>...</d> 内的中文台词默认保留）')
   return Array.from(new Set(problems))
+}
+
+/** 视觉模型不可用或本地图片无法读取时，允许降级为纯标签文本请求。 */
+function shouldFallbackWithoutImages(message: string): boolean {
+  return /image_url|visual input|vision|multimodal|multi-modal|does not support image|unsupported image|不支持.{0,12}(图片|图像|视觉)|无法.{0,8}(读取|处理).{0,8}(图片|图像)|参考图(不存在|过大)|payload too large|request entity too large|413/i.test(
+    message
+  )
 }
 
 const H3_AI_SYSTEM_PROMPT = [
@@ -348,7 +365,7 @@ function stripContentRecipeParams(value: unknown): Record<string, unknown> {
     if (!input || typeof input !== 'object') return input
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(input as Record<string, unknown>)) {
-      if (CONTENT_RECIPE_KEYS.has(key) || MACHINE_LOCAL_RECIPE_KEYS.has(key)) continue
+      if (CONTENT_RECIPE_KEYS.has(key) || GLOBAL_MACHINE_RECIPE_KEYS.has(key)) continue
       out[key] = clean(item)
     }
     return out
@@ -1393,6 +1410,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     const materials = mentionItems.length
       ? mentionItems.map((it) => `- ${it.tag} (${it.kind}): ${it.label}`).join('\n')
       : '(none — no reference materials have been added to this shot; use textual subject constraints and do not output <Picture> tags)'
+    const imagePaths = mentionItems.filter((it) => it.kind === 'image').map((it) => it.path)
     const task =
       kind === 'optimize'
         ? 'TASK: Rewrite and optimize the original prompt into a complete, polished MiniMax H3 six-section prompt. Keep every key story beat, character, prop, action, dialogue, lighting note and sound cue; improve clarity, cinematic detail and shootable camera language. Write all non-dialogue content in English. Keep dialogue in Chinese as <d>[Chinese] ...</d> unless the original prompt explicitly requests English dialogue.'
@@ -1402,6 +1420,11 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       `Shot duration: ${clampSec(selectedShot.seconds)} seconds`,
       'Available reference tags (use ONLY these already-added materials; never invent other reference numbers):',
       materials,
+      ...(imagePaths.length
+        ? [
+            'The actual image files are attached in the exact <Picture N> order above. Visually inspect identity, face, hair, clothing, scene layout, props, composition and continuity, but still reference them only with the listed tags.'
+          ]
+        : []),
       'Original prompt (may be Chinese; final non-dialogue content must be English, while dialogue defaults to original Chinese unless this prompt explicitly requests English dialogue):',
       prompt
     ].join('\n')
@@ -1409,14 +1432,38 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     try {
       let text = ''
       let problems: string[] = []
+      let sendImages = imagePaths.length > 0
+      let imageFallbackNotified = false
+      const requestRewrite = async (user: string) => {
+        try {
+          return await callLlm({
+            system: H3_AI_SYSTEM_PROMPT,
+            user,
+            ...(sendImages ? { images: imagePaths } : {}),
+            temperature: kind === 'optimize' ? 0.35 : 0.5,
+            maxTokens: 4000
+          })
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e)
+          if (sendImages && shouldFallbackWithoutImages(message)) {
+            sendImages = false
+            if (!imageFallbackNotified) {
+              imageFallbackNotified = true
+              toast('当前模型不能直接读取参考图或图片读取失败，已回退为标签文本模式继续处理', 'warn')
+            }
+            return await callLlm({
+              system: H3_AI_SYSTEM_PROMPT,
+              user,
+              temperature: kind === 'optimize' ? 0.35 : 0.5,
+              maxTokens: 4000
+            })
+          }
+          throw e
+        }
+      }
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const user = attempt === 0 ? baseUser : `${baseUser}\n\nFORMAT CORRECTION REQUIRED: Your previous answer failed these checks: ${problems.join('; ')}. Return a complete corrected H3 six-section English prompt only.`
-        const resp = await callLlm({
-          system: H3_AI_SYSTEM_PROMPT,
-          user,
-          temperature: kind === 'optimize' ? 0.35 : 0.5,
-          maxTokens: 4000
-        })
+        const resp = await requestRewrite(user)
         text = String(resp.text || '').trim()
         text = text.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```$/, '').trim()
         const start = text.indexOf('subject_definitions:')
@@ -2679,8 +2726,8 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                         <Icon name="compass" size={11} /> {selectedShot.trumanUpdatedAt ? '预演台（已保存）' : '3D 预演台'}
                       </button>
                     </div>
-                    <div className="text-[9.5px] leading-relaxed text-white/25">AI 优化 / 扩写都会输出 H3 官方六段式提示词（subject_definitions / summary / retention_analysis / detailed_description / overall_soundscape / non_diegetic_music）：镜头、动作、光线与声音描述转为英文；台词默认保留中文原文 &lt;d&gt;[Chinese] ...&lt;/d&gt;，只有原提示词明确要求英文台词时才翻译成英文。会保留原意与已添加的 &lt;Picture N&gt; / &lt;Audio N&gt; 引用。</div>
-                    {selectedShot.error ? <div className="rounded-lg border border-rose-400/25 bg-rose-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-rose-200/85">{selectedShot.error}</div> : null}
+                    <div className="text-[9.5px] leading-relaxed text-white/25">AI 优化 / 扩写都会输出 H3 官方六段式提示词（subject_definitions / summary / retention_analysis / detailed_description / overall_soundscape / non_diegetic_music）：镜头、动作、光线与声音描述转为英文；台词默认保留中文原文 &lt;d&gt;[Chinese] ...&lt;/d&gt;，只有原提示词明确要求英文台词时才翻译成英文。会保留原意与已添加的 &lt;Picture N&gt; / &lt;Audio N&gt; 引用；配置可看图的视觉模型时会直接读取参考图，不支持时自动回退为标签文本模式。</div>
+                    {selectedShot.error ? <div className="whitespace-pre-line rounded-lg border border-rose-400/25 bg-rose-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-rose-200/85">{selectedShot.error}</div> : null}
 
                     {selectedShot.previsVideo ? (
                       <div className="flex items-center gap-2 rounded-lg border border-[#7c5cff]/25 bg-[#7c5cff]/[0.08] px-2 py-1.5 text-[10px] text-[#cfc3ff]">

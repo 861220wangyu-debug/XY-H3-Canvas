@@ -271,47 +271,40 @@ const RECIPE_KEYS = [
   'color_match',
   'size',
   'shots_split_export',
-  'gpu_limit',
   'extra_args',
   'expert_override'
 ] as const
 
-const CLI_SIZE_RE = /^\d+(?:\.\d+)?(?:gb|mb)$/i
-
-function cliSizeArg(value: unknown): string {
-  const text = String(value ?? '').trim().toLowerCase().replace(/\s+/g, '')
-  if (!text || text === 'auto' || !CLI_SIZE_RE.test(text)) return ''
-  return text
+/**
+ * H3 总控里的引擎级 CLI 覆盖。显存/内存/溢出/GPU 限流由 Tela /api/settings
+ * 全局处理；这里只补 Tela 设置模型尚未持久化的参数。只接受白名单格式，避免配置注入额外 CLI。
+ */
+export interface GlobalEngineCli {
+  qkvChunk?: unknown
+  preloadCodecs?: unknown
 }
 
-/**
- * Tela Studio 0.5.6 的 VideoGenReq 还没有逐任务内存字段；这些引擎参数只能通过
- * 已支持的 extra_args 追加。只接受白名单格式，避免配方字符串注入额外 CLI。
- */
-function videoRuntimeCliArgs(raw: Record<string, unknown> | undefined): string[] {
-  if (!raw) return []
+function globalEngineCliArgs(cli: GlobalEngineCli | undefined): string[] {
+  if (!cli) return []
   const args: string[] = []
 
-  const vram = cliSizeArg(raw.vram_budget)
-  if (vram) args.push('--vram-budget', vram)
-
-  const ram = cliSizeArg(raw.ram_budget)
-  if (ram) args.push('--ram-budget', ram)
-
-  const spillDir = String(raw.spill_dir ?? '').trim()
-  if (spillDir) args.push('--spill-dir', `"${spillDir.replace(/"/g, '')}"`)
-
-  const qkv = String(raw.qkv_chunk ?? '').trim().toLowerCase()
+  const qkv = String(cli.qkvChunk ?? '').trim().toLowerCase()
   if (qkv === 'off' || (/^\d+$/.test(qkv) && Number(qkv) > 0)) {
     args.push('--qkv-chunk', qkv)
   }
 
-  const preloadCodecs = String(raw.preload_codecs ?? '').trim().toLowerCase()
+  const preloadCodecs = String(cli.preloadCodecs ?? '').trim().toLowerCase()
   if (preloadCodecs === 'on' || preloadCodecs === 'off') {
     args.push('--preload-codecs', preloadCodecs)
   }
 
   return args
+}
+
+function mergeGlobalEngineCliArgs(prev: unknown, cli: GlobalEngineCli | undefined): string | undefined {
+  const base = typeof prev === 'string' ? prev.trim() : ''
+  const runtime = globalEngineCliArgs(cli).join(' ')
+  return [base, runtime].filter(Boolean).join(' ') || undefined
 }
 
 function recipeBits(gen: NodeGen): Record<string, unknown> {
@@ -351,7 +344,12 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
 }
 
 /** 视频节点 → /api/generate/video（子模式自动判定，与 Tela 工作台口径一致） */
-export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaVideoRequest {
+export function buildVideoRequest(
+  gen: NodeGen,
+  prompt: string,
+  refs: RefBundle,
+  engineCli?: GlobalEngineCli
+): TelaVideoRequest {
   const images = refs.images.filter(Boolean)
   let submode = gen.submode || 'standard'
   /**
@@ -478,11 +476,8 @@ export function buildVideoRequest(gen: NodeGen, prompt: string, refs: RefBundle)
     const prev = typeof body.extra_args === 'string' ? body.extra_args.trim() : ''
     body.extra_args = `${prev ? prev + ' ' : ''}--first-frame "${softFF}"`
   }
-  const runtimeCliArgs = videoRuntimeCliArgs(gen.recipeParams)
-  if (runtimeCliArgs.length) {
-    const prev = typeof body.extra_args === 'string' ? body.extra_args.trim() : ''
-    body.extra_args = [prev, runtimeCliArgs.join(' ')].filter(Boolean).join(' ')
-  }
+  const mergedEngineArgs = mergeGlobalEngineCliArgs(body.extra_args, engineCli)
+  if (mergedEngineArgs) body.extra_args = mergedEngineArgs
   // 给了自定义尺寸就必须把画幅切成 custom，否则后端按「画幅 + 像素档」覆盖掉
   if (body.size) body.aspect = 'custom'
   return body
@@ -523,7 +518,12 @@ function capImageUpscale(body: TelaImageRequest): void {
   for (const k of UPSCALE_KEYS) delete b[k]
 }
 
-export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle): TelaImageRequest {
+export function buildImageRequest(
+  gen: NodeGen,
+  prompt: string,
+  refs: RefBundle,
+  engineCli?: GlobalEngineCli
+): TelaImageRequest {
   const images = refs.images.filter(Boolean)
   const body: TelaImageRequest = {
     prompt,
@@ -557,6 +557,8 @@ export function buildImageRequest(gen: NodeGen, prompt: string, refs: RefBundle)
   applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'image')
   Object.assign(body, proBits(gen, refs, 'image'))
   capImageUpscale(body)
+  const mergedEngineArgs = mergeGlobalEngineCliArgs(body.extra_args, engineCli)
+  if (mergedEngineArgs) body.extra_args = mergedEngineArgs
   if (body.size) body.aspect = 'custom'
   return body
 }

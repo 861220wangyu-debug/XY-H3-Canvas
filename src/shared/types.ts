@@ -102,6 +102,10 @@ export interface TelaConfig {
   modelsDir?: string
   /** 启动画布时自动拉起内置 Tela 服务 */
   launchOnStart?: boolean
+  /** H3 全局 QKV 分块参数（Tela /api/settings 未持久化该字段，由画布追加到图片/视频请求） */
+  engineQkvChunk?: string
+  /** H3 全局编解码器预加载策略（Tela /api/settings 未持久化该字段，由画布追加到图片/视频请求） */
+  enginePreloadCodecs?: '' | 'on' | 'off'
 }
 
 /** 提示词历史条目（节点设置卡「历史提示词」用） */

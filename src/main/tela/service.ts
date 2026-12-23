@@ -5,16 +5,37 @@ import type { TelaCaps } from '@shared/tela'
 import { mergeTelaCaps } from './caps'
 import { defaultGen } from '../store'
 import type { TelaClient } from './client'
-import { buildImageRequest, buildSwapRequest, buildUpscaleRequest, buildVideoRequest, type RefBundle } from './mapping'
+import {
+  buildImageRequest,
+  buildSwapRequest,
+  buildUpscaleRequest,
+  buildVideoRequest,
+  type GlobalEngineCli,
+  type RefBundle
+} from './mapping'
 import { hudToPng, kittyToPng, type HudImage } from './preview'
 import type { Repo } from '../repo'
 
 const uid = (prefix: string): string => `${prefix}_${Math.random().toString(36).slice(2, 10)}`
 
+function explainTaskError(jobKind: string | undefined, raw: string): string {
+  const message = String(raw || '').trim()
+  if (!/decoded .*frames|host RAM headroom/i.test(message)) return message
+
+  const stage = /image/i.test(jobKind || '') ? '高清图片解码/保存' : '视频解码、封装或长帧缓冲'
+  return [
+    `主机内存（RAM）安全余量不足，拦截发生在${stage}阶段；这不是显存（VRAM）不足，也通常不是提示词或 LoRA 参数错误。`,
+    '请重启 Tela 后端或画布以释放连续生成后的缓存，并关闭其他占内存程序；仍失败时降低分辨率、缩短时长或减少帧数。',
+    '16GB 内存机型可在 Tela 设置的「引擎性能」中把主机内存预算设为 12gb，并将溢出目录指到剩余空间充足的 SSD；该设置不会增加物理内存，可能变慢。',
+    `引擎原始信息：${message}`
+  ].join('\n')
+}
+
 export interface TelaRuntimeConfig {
   autoUploadRefs: boolean
   pollMs: number
   timeoutMs: number
+  engineCli?: GlobalEngineCli
 }
 
 /**
@@ -329,11 +350,12 @@ export class TelaService {
 
         // 预览参数完全交给 Studio（设置里保存的 preview_mode 决定 --preview 的值），
         // 画布不再往 extra_args 里塞 --preview-scale：放大一档就把 SSE 帧量抬到 200KB+，帧率直接崩
+        const engineCli = this.runtime().engineCli
         const res =
           args.kind === 'video'
-            ? await this.client.generateVideo(buildVideoRequest(gen, args.prompt, refs))
+            ? await this.client.generateVideo(buildVideoRequest(gen, args.prompt, refs, engineCli))
             : args.kind === 'image'
-              ? await this.client.generateImage(buildImageRequest(gen, args.prompt, refs))
+              ? await this.client.generateImage(buildImageRequest(gen, args.prompt, refs, engineCli))
               : args.kind === 'upscale'
                 ? await this.client.generateUpscale(buildUpscaleRequest(gen, (refs.video || refs.images[0]) as string))
                 : await this.client.generateSwap(buildSwapRequest(gen, args.prompt, refs))
@@ -462,7 +484,8 @@ export class TelaService {
   }
 
   private fail(job: Job, e: unknown): void {
-    const msg = e instanceof Error ? e.message : String(e)
+    const raw = e instanceof Error ? e.message : String(e)
+    const msg = explainTaskError(job.kind, raw)
     this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [...job.log, msg] })
     this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
   }
@@ -595,7 +618,8 @@ export class TelaService {
             return
           } else if (task.status === 'failed' || task.status === 'canceled') {
             missingTicks = 0
-            const msg = task.error || (task.status === 'canceled' ? '任务已取消' : '生成失败')
+            const rawMsg = task.error || (task.status === 'canceled' ? '任务已取消' : '生成失败')
+            const msg = task.status === 'failed' ? explainTaskError(job.kind, rawMsg) : rawMsg
             this.repo.updateJob(job.id, {
               status: task.status === 'canceled' ? 'canceled' : 'failed',
               error: msg
@@ -736,7 +760,8 @@ export class TelaService {
           continue
         }
         if (task?.status === 'failed' || task?.status === 'canceled') {
-          const msg = task.error || (task.status === 'canceled' ? '任务已取消' : '生成失败')
+          const rawMsg = task.error || (task.status === 'canceled' ? '任务已取消' : '生成失败')
+          const msg = task.status === 'failed' ? explainTaskError(job.kind, rawMsg) : rawMsg
           this.repo.updateJob(job.id, { status: task.status === 'canceled' ? 'canceled' : 'failed', error: msg })
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: task.status === 'canceled' ? 'canceled' : 'failed', error: msg })
           continue
