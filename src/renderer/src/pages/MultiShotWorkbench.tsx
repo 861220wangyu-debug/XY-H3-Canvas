@@ -162,7 +162,21 @@ const MP_LABELS: Record<string, string> = {
 }
 const PX_PER_SEC = 34
 const IMG_EXT_RE = /\.(png|jpe?g|webp|bmp|gif|avif)$/i
+const VID_EXT_RE = /\.(mp4|mov|webm|mkv|avi|h265)$/i
 const AUD_EXT_RE = /\.(wav|mp3|m4a|flac|ogg|aac)$/i
+
+type PickerTab = 'project' | 'global'
+type PickerOrigin = 'canvas' | 'storyboard' | 'upload' | 'reference' | 'library' | 'global'
+interface PickerRow {
+  path: string
+  label: string
+  scope: PickerTab
+  origin: PickerOrigin
+  media: 'image' | 'audio' | 'video'
+  createdAt: number
+  /** 视频素材在确认选择时需要先提取最后一帧，再作为图片参考加入 */
+  useTailFrame?: boolean
+}
 
 const uid = (p: string): string => `${p}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 const clampSec = (v: unknown): number => Math.max(1, Math.min(15, Math.round(Number(v) || 5)))
@@ -559,8 +573,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   const [dragOver, setDragOver] = useState<{ epId: string; shotId: string } | null>(null)
   /** 素材选择弹窗：全局图片 / 全局音色 / 本镜额外参考，统一支持外部文件与画布最终资产 */
   const [picker, setPicker] = useState<'' | 'globalImages' | 'globalAudios' | 'shotRefs'>('')
+  const [pickerTab, setPickerTab] = useState<PickerTab>('project')
   const [pickerLoading, setPickerLoading] = useState(false)
-  const [pickerItems, setPickerItems] = useState<Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio'; createdAt: number }>>([])
+  const [pickerBusy, setPickerBusy] = useState(false)
+  const [pickerItems, setPickerItems] = useState<PickerRow[]>([])
   const [pickerPicked, setPickerPicked] = useState<string[]>([])
   /** 参考素材缩略图卡片拖拽重排：全局图片 / 全局音色 / 本镜额外参考图 */
   const [assetDrag, setAssetDrag] = useState<{ kind: 'globalImages' | 'globalAudios' | 'shotRefs'; path: string } | null>(null)
@@ -1023,69 +1039,174 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     return valid.length
   }
 
-  /** 打开素材选择弹窗：加载「画布上的最终资产」+「项目素材库」中符合类型的素材 */
+  /** 打开素材选择弹窗：项目页只列最终产物、手动导入和当前工程已引用素材；全局页列跨项目素材库。 */
   const openPicker = (kind: 'globalImages' | 'globalAudios' | 'shotRefs'): void => {
     setPicker(kind)
+    setPickerTab('project')
     setPickerPicked([])
     setPickerItems([])
     setPickerLoading(true)
     void (async () => {
+      const currentDoc = docRef.current
       const wantAudio = kind === 'globalAudios'
-      const rows: Array<{ path: string; label: string; source: 'canvas' | 'library' | 'global'; kind: 'image' | 'audio'; createdAt: number }> = []
-      const rowByPath = new Map<string, (typeof rows)[number]>()
-      const push = (path: string, label: string, source: 'canvas' | 'library' | 'global', createdAt = 0): void => {
+      const rows: PickerRow[] = []
+      const rowMaps: Record<PickerTab, Map<string, PickerRow>> = {
+        project: new Map<string, PickerRow>(),
+        global: new Map<string, PickerRow>()
+      }
+      const finalKeys = new Set<string>()
+      const referencedKeys = new Set<string>()
+      const norm = (p: string): string => p.replace(/\\/g, '/').toLowerCase()
+      const mediaOf = (p: string): PickerRow['media'] | null => {
+        if (AUD_EXT_RE.test(p)) return 'audio'
+        if (VID_EXT_RE.test(p)) return 'video'
+        if (IMG_EXT_RE.test(p)) return 'image'
+        return null
+      }
+      const originRank: Record<PickerOrigin, number> = {
+        storyboard: 5,
+        canvas: 4,
+        upload: 3,
+        reference: 2,
+        library: 1,
+        global: 1
+      }
+      const registerReferenced = (p: unknown): void => {
+        if (typeof p === 'string' && p) referencedKeys.add(norm(p))
+      }
+      currentDoc.globalImages.forEach(registerReferenced)
+      currentDoc.globalAudios.forEach(registerReferenced)
+      currentDoc.episodes.forEach((ep) => ep.shots.forEach((s) => s.extraRefs.forEach(registerReferenced)))
+
+      const push = (
+        scope: PickerTab,
+        path: string,
+        label: string,
+        origin: PickerOrigin,
+        createdAt = 0
+      ): void => {
         if (!path) return
-        if (wantAudio ? !AUD_EXT_RE.test(path) : !IMG_EXT_RE.test(path)) return
-        const existing = rowByPath.get(path)
+        const media = mediaOf(path)
+        if (!media) return
+        if (wantAudio ? media !== 'audio' : media === 'audio') return
+        const key = norm(path)
+        if (origin === 'canvas' || origin === 'storyboard') finalKeys.add(key)
+        if (origin === 'reference') referencedKeys.add(key)
+        const map = rowMaps[scope]
+        const existing = map.get(key)
         if (existing) {
-          // 同一路径可能先作为画布节点加入，随后在项目/全局库中带入库时间；保留来源标签，只补最新时间用于排序。
           existing.createdAt = Math.max(existing.createdAt, createdAt)
+          if (originRank[origin] > originRank[existing.origin]) existing.origin = origin
           return
         }
-        const row = { path, label: label || fileName(path), source, kind: wantAudio ? 'audio' as const : 'image' as const, createdAt }
-        rowByPath.set(path, row)
+        const row: PickerRow = {
+          path,
+          label: label || fileName(path),
+          scope,
+          origin,
+          media,
+          createdAt,
+          useTailFrame: media === 'video' && !wantAudio
+        }
+        map.set(key, row)
         rows.push(row)
       }
+
       try {
         const canvas = (await window.api.project.loadCanvas(projectId)) as { nodes?: Array<Record<string, unknown>> } | null
         const nodes = Array.isArray(canvas?.nodes) ? (canvas?.nodes as Array<Record<string, unknown>>) : []
         for (const n of nodes) {
-          const refs = Array.isArray(n.refs) ? n.refs : []
-          const p = typeof n.assetPath === 'string' && n.assetPath
-            ? n.assetPath
-            : !wantAudio
-              ? ''
-              : typeof refs[0] === 'string'
-                ? refs[0]
-                : ''
-          if (!p) continue
-          const kindName = wantAudio ? '画布音频' : n.kind === 'video' ? '画布视频' : '画布资产'
-          const label = String(n.alias || n.assetName || kindName)
-          push(p, label, 'canvas')
+          const refs = Array.isArray(n.refs) ? n.refs.filter((x): x is string => typeof x === 'string') : []
+          const mentions = Array.isArray(n.mentions)
+            ? n.mentions
+                .map((m) => (m && typeof m === 'object' && 'path' in m ? (m as { path?: unknown }).path : undefined))
+                .filter((x): x is string => typeof x === 'string')
+            : []
+          refs.forEach(registerReferenced)
+          mentions.forEach(registerReferenced)
+
+          const nodeLabel = String(n.alias || n.assetName || (wantAudio ? '画布音频' : n.kind === 'video' ? '画布视频' : '画布图片'))
+          if (wantAudio) {
+            const audioCandidates: string[] = [
+              typeof n.assetPath === 'string' ? n.assetPath : '',
+              ...refs,
+              ...mentions
+            ]
+            const audioPath = audioCandidates.find((p) => AUD_EXT_RE.test(p))
+            if (audioPath) push('project', audioPath, nodeLabel, 'canvas')
+          } else {
+            if (typeof n.assetPath === 'string' && (IMG_EXT_RE.test(n.assetPath) || VID_EXT_RE.test(n.assetPath))) {
+              push('project', n.assetPath, nodeLabel, 'canvas')
+            }
+            for (const p of [...refs, ...mentions]) {
+              if (IMG_EXT_RE.test(p) || VID_EXT_RE.test(p)) push('project', p, fileName(p), 'reference')
+            }
+          }
         }
       } catch {
-        /* 读取画布失败时仍可使用素材库与本地文件 */
+        /* 读取画布失败时仍可使用分镜成片、项目素材与全局库 */
       }
+
+      if (!wantAudio) {
+        for (const ep of currentDoc.episodes) {
+          if (ep.mode === 'continuous') {
+            if (ep.resultPath) {
+              push('project', ep.resultPath, `连续段落成片 · ${ep.title}`, 'storyboard')
+            }
+            continue
+          }
+          for (const s of ep.shots) {
+            if (s.resultPath) {
+              push('project', s.resultPath, `分镜成片 · ${ep.title} / ${s.title}`, 'storyboard')
+            }
+          }
+        }
+      }
+
       try {
         const assets = await window.api.asset.list(projectId)
         for (const a of assets) {
-          if (wantAudio ? a.kind !== 'audio' : a.kind !== 'image') continue
-          push(a.filePath, a.fileName || fileName(a.filePath), 'library', a.createdAt || 0)
+          const media = mediaOf(a.filePath)
+          if (!media || (wantAudio ? media !== 'audio' : media === 'audio')) continue
+          const key = norm(a.filePath)
+          const isImport = a.source === 'upload'
+          const isReferenced = referencedKeys.has(key)
+          const isFinal = finalKeys.has(key)
+          // 自动生成的历史抽卡默认不展示；只有手动导入、当前工程仍引用或画布/分镜最终版本才进入项目页。
+          if (!isImport && !isReferenced && !isFinal) continue
+          const origin: PickerOrigin = isImport
+            ? 'upload'
+            : isReferenced
+              ? 'reference'
+              : isFinal
+                ? 'canvas'
+                : 'library'
+          push('project', a.filePath, a.fileName || fileName(a.filePath), origin, a.createdAt || 0)
         }
       } catch {
         /* ignore */
       }
+
+      const docRefPaths = wantAudio
+        ? currentDoc.globalAudios
+        : [
+            ...currentDoc.globalImages,
+            ...currentDoc.episodes.flatMap((ep) => ep.shots.flatMap((s) => s.extraRefs))
+          ]
+      for (const p of docRefPaths) push('project', p, fileName(p), 'reference')
+
       try {
         const globalItems = await window.api.library.list()
         for (const a of globalItems) {
-          if (wantAudio ? a.kind !== 'audio' : a.kind !== 'image') continue
-          push(a.filePath, a.fileName || fileName(a.filePath), 'global', a.createdAt || 0)
+          const media = mediaOf(a.filePath)
+          if (!media || (wantAudio ? media !== 'audio' : media === 'audio')) continue
+          push('global', a.filePath, a.fileName || fileName(a.filePath), 'global', a.createdAt || 0)
         }
       } catch {
         /* 全局库不可用时不阻塞项目选择 */
       }
-      // 候选网格按入库时间倒序；画布节点若同时存在于项目素材库，会在 push 合并时补上素材时间。
-      rows.sort((a, b) => b.createdAt - a.createdAt)
+
+      rows.sort((a, b) => b.createdAt - a.createdAt || a.label.localeCompare(b.label))
       setPickerItems(rows)
       setPickerLoading(false)
     })()
@@ -1093,40 +1214,96 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
 
   const pickLocalFiles = (): void => {
     const kind = picker
-    if (!kind) return
+    if (!kind || pickerBusy) return
+    const targetTab = pickerTab
     void (async () => {
-      const pick = await window.api.system.openFile({
-        multi: true,
-        filters:
-          kind === 'globalAudios'
-            ? [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg'] }]
-            : [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'] }]
-      })
-      if (!pick.length) return
-      let pathsToAppend = pick
+      setPickerBusy(true)
       try {
-        const imported = await window.api.library.importPaths(pick, projectId)
-        if (imported.items.length) pathsToAppend = imported.items.map((x) => x.filePath)
-      } catch {
-        /* 全局库复制失败时仍允许直接引用本次选择的原文件 */
-      }
-      const n = appendPaths(kind, pathsToAppend)
-      if (n) {
-        toast(`已加入全局库并添加 ${n} 个${kind === 'globalAudios' ? '音色' : kind === 'globalImages' ? '全局图片' : '本镜'}参考`, 'ok')
-        setPicker('')
+        const pick = await window.api.system.openFile({
+          multi: true,
+          filters:
+            kind === 'globalAudios'
+              ? [{ name: '音频', extensions: ['wav', 'mp3', 'm4a', 'flac', 'ogg'] }]
+              : [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'avif'] }]
+        })
+        if (!pick.length) return
+        let pathsToAppend = pick
+        try {
+          if (targetTab === 'project') {
+            const imported: string[] = []
+            for (const filePath of pick) {
+              try {
+                const asset = await window.api.asset.import(projectId, filePath)
+                imported.push(asset.filePath)
+              } catch {
+                /* 单个文件复制失败时保留原路径引用 */
+                imported.push(filePath)
+              }
+            }
+            pathsToAppend = imported
+            await refreshAssets()
+          } else {
+            const imported = await window.api.library.importPaths(pick, projectId)
+            if (imported.items.length) pathsToAppend = imported.items.map((x) => x.filePath)
+          }
+        } catch {
+          /* 入库失败时仍允许直接引用本次选择的原文件 */
+        }
+        const n = appendPaths(kind, pathsToAppend)
+        if (n) {
+          toast(`已导入${targetTab === 'project' ? '项目素材' : '全局库'}并添加 ${n} 个${kind === 'globalAudios' ? '音色' : kind === 'globalImages' ? '全局图片' : '本镜'}参考`, 'ok')
+          setPicker('')
+        }
+      } finally {
+        setPickerBusy(false)
       }
     })()
   }
 
-  const confirmPicker = (): void => {
-    if (!picker) return
-    const n = appendPaths(picker, pickerPicked)
-    if (!n) {
+  const confirmPicker = async (): Promise<void> => {
+    if (!picker || pickerBusy) return
+    if (!pickerPicked.length) {
       toast('请先勾选要添加的素材', 'warn')
       return
     }
-    toast(`已添加 ${n} 个${picker === 'globalAudios' ? '全局音色参考' : picker === 'globalImages' ? '全局图片参考' : '本镜额外参考'}`, 'ok')
-    setPicker('')
+    setPickerBusy(true)
+    try {
+      const selectedRows = pickerItems.filter((it) => pickerPicked.includes(it.path))
+      const resolvedPaths: string[] = []
+      let videoCount = 0
+      for (const row of selectedRows) {
+        if (row.media === 'video' || (row.useTailFrame && VID_EXT_RE.test(row.path))) {
+          videoCount += 1
+          const frame = await window.api.tela.lastFrame({ projectId, videoPath: row.path })
+          if (!frame?.ok || !frame.path) throw new Error(`无法从「${row.label}」提取视频尾帧`)
+          resolvedPaths.push(frame.path)
+        } else {
+          resolvedPaths.push(row.path)
+        }
+      }
+      const n = appendPaths(picker, resolvedPaths)
+      if (!n) {
+        toast('请先勾选要添加的素材', 'warn')
+        return
+      }
+      const targetLabel = picker === 'globalAudios' ? '全局音色参考' : picker === 'globalImages' ? '全局图片参考' : '本镜额外参考'
+      toast(videoCount ? `已提取 ${videoCount} 个视频尾帧并添加 ${n} 个${targetLabel}` : `已添加 ${n} 个${targetLabel}`, 'ok')
+      setPicker('')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '视频尾帧提取失败', 'error')
+    } finally {
+      setPickerBusy(false)
+    }
+  }
+
+  const visiblePickerItems = pickerItems.filter((it) => it.scope === pickerTab)
+  const pickerOriginMeta: Record<PickerOrigin, { label: string; className: string }> = {
+    canvas: { label: '画布最终', className: 'bg-[#7c5cff]/75 text-white' },
+    storyboard: { label: '分镜成片', className: 'bg-[#7c5cff]/75 text-white' },
+    upload: { label: '手动导入', className: 'bg-[#35e6c2]/80 text-[#06231f]' },
+    reference: { label: '已引用', className: 'bg-[#35e6c2]/25 text-[#a6f4e2]' },
+    library: { label: '项目素材', className: 'bg-black/60 text-white/65' },
+    global: { label: '全局库', className: 'bg-[#ffd166]/85 text-black' }
   }
 
   const removeGlobal = (kind: 'globalImages' | 'globalAudios', path: string): void => {
@@ -3188,52 +3365,78 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                 <div className="text-[13px] font-medium text-white/90">
                   {picker === 'globalAudios' ? '添加全局音色参考' : picker === 'globalImages' ? '添加全局图片参考' : '添加本镜额外参考图'}
                 </div>
-                <div className="text-[10.5px] text-white/35">可选择画布资产、项目素材或跨项目全局素材库；本地导入会自动入库</div>
+                <div className="text-[10.5px] text-white/35">
+                  {pickerTab === 'project'
+                    ? '仅显示画布/分镜当前最终版本、手动导入和本工程已引用素材；视频将提取尾帧作为参考图。'
+                    : '跨项目共享的全局素材库；在全局页导入会复制到全局库。'}
+                </div>
               </div>
               <div className="ml-auto flex items-center gap-1.5">
-                <button onClick={pickLocalFiles} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#35e6c2]/25 bg-[#35e6c2]/10 px-2.5 text-[11px] text-[#a6f4e2] hover:bg-[#35e6c2]/20">
-                  <Icon name="upload" size={12} /> 导入并入库
+                <button
+                  onClick={pickLocalFiles}
+                  disabled={pickerBusy}
+                  className="flex h-8 items-center gap-1.5 rounded-lg border border-[#35e6c2]/25 bg-[#35e6c2]/10 px-2.5 text-[11px] text-[#a6f4e2] hover:bg-[#35e6c2]/20 disabled:opacity-45"
+                >
+                  <Icon name="upload" size={12} /> {pickerTab === 'project' ? '导入到项目' : '导入到全局库'}
                 </button>
-                <button onClick={() => setPicker('')} className="flex h-8 w-8 items-center justify-center rounded-lg text-white/45 hover:bg-white/[0.08] hover:text-white" title="关闭"><Icon name="x" size={14} /></button>
+                <button onClick={() => setPicker('')} disabled={pickerBusy} className="flex h-8 w-8 items-center justify-center rounded-lg text-white/45 hover:bg-white/[0.08] hover:text-white disabled:opacity-40" title="关闭"><Icon name="x" size={14} /></button>
+              </div>
+            </div>
+            <div className="border-b border-white/[0.07] px-4 pt-3">
+              <div className="inline-flex rounded-xl border border-white/10 bg-black/25 p-1">
+                {([
+                  { id: 'global' as const, label: '全局素材', count: pickerItems.filter((it) => it.scope === 'global').length },
+                  { id: 'project' as const, label: '项目素材', count: pickerItems.filter((it) => it.scope === 'project').length }
+                ]).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setPickerTab(tab.id)}
+                    className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-[11.5px] transition-colors ${pickerTab === tab.id ? 'bg-[#35e6c2]/15 text-[#a6f4e2]' : 'text-white/45 hover:bg-white/[0.06] hover:text-white/75'}`}
+                  >
+                    {tab.label}
+                    <span className={`rounded-full px-1.5 text-[9.5px] ${pickerTab === tab.id ? 'bg-[#35e6c2]/20' : 'bg-white/[0.07]'}`}>{tab.count}</span>
+                  </button>
+                ))}
               </div>
             </div>
             <div className="scroll-area min-h-0 flex-1 overflow-y-auto p-4">
-              <div className="mb-2 flex items-center gap-2 text-[10.5px] text-white/35">
-                <span className="rounded bg-[#7c5cff]/20 px-1.5 py-0.5 text-[9.5px] text-[#cfc3ff]">画布最终资产</span>
-                <span>来自当前项目画布上已有最终产物的节点</span>
-                <span className="ml-2 rounded bg-[#35e6c2]/12 px-1.5 py-0.5 text-[9.5px] text-[#a6f4e2]">项目素材库</span>
-                <span>生成结果与导入素材</span>
-                <span className="ml-2 rounded bg-[#ffd166]/12 px-1.5 py-0.5 text-[9.5px] text-[#ffd166]">全局素材库</span>
-                <span>跨项目复用</span>
-              </div>
               {pickerLoading ? (
-                <div className="flex h-48 items-center justify-center text-[12px] text-white/30">正在读取画布资产与素材库…</div>
-              ) : pickerItems.length === 0 ? (
+                <div className="flex h-48 items-center justify-center text-[12px] text-white/30">正在读取画布最终版本、分镜成片与素材库…</div>
+              ) : visiblePickerItems.length === 0 ? (
                 <div className="flex h-48 flex-col items-center justify-center gap-2 text-[12px] text-white/30">
                   <Icon name={picker === 'globalAudios' ? 'audio' : 'image'} size={24} className="text-white/15" />
-                  当前项目的画布与素材库里还没有{picker === 'globalAudios' ? '音频' : '图片'}素材
-                  <button onClick={pickLocalFiles} className="mt-1 rounded-lg bg-white/[0.07] px-3 py-1.5 text-[11.5px] text-white/70 hover:bg-white/[0.12] hover:text-white">从本地文件导入</button>
+                  {pickerTab === 'project'
+                    ? `当前项目没有可展示的最终${picker === 'globalAudios' ? '音频' : '图片/视频'}、手动导入或已引用素材`
+                    : `全局素材库还没有${picker === 'globalAudios' ? '音频' : '图片/视频'}`}
+                  <button onClick={pickLocalFiles} disabled={pickerBusy} className="mt-1 rounded-lg bg-white/[0.07] px-3 py-1.5 text-[11.5px] text-white/70 hover:bg-white/[0.12] hover:text-white disabled:opacity-45">从本地文件导入</button>
                 </div>
               ) : (
                 <div className="grid grid-cols-4 gap-2.5">
-                  {pickerItems.map((it) => {
+                  {visiblePickerItems.map((it) => {
                     const on = pickerPicked.includes(it.path)
+                    const badge = pickerOriginMeta[it.origin]
                     return (
                       <button
-                        key={it.path}
+                        key={`${it.scope}:${it.path}`}
                         type="button"
-                        title={`${it.label}\n${it.path}`}
+                        title={`${it.label}\n${it.path}${it.useTailFrame ? '\n选择后自动提取视频最后一帧' : ''}`}
                         onClick={() => setPickerPicked((list) => (list.includes(it.path) ? list.filter((p) => p !== it.path) : [...list, it.path]))}
                         className={`group relative overflow-hidden rounded-xl border text-left transition-all ${on ? 'border-[#35e6c2]/70 bg-[#35e6c2]/[0.08] shadow-[0_0_0_1px_rgba(53,230,194,.25)]' : 'border-white/[0.07] bg-white/[0.025] hover:border-white/20 hover:bg-white/[0.05]'}`}
                       >
                         <div className="relative aspect-square overflow-hidden bg-black/35">
-                          {it.kind === 'audio' ? (
+                          {it.media === 'audio' ? (
                             <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#162a2b] to-[#10141c]"><Icon name="audio" size={28} className="text-[#35e6c2]/70" /></div>
                           ) : (
                             <Thumb path={it.path} size={260} className="h-full w-full object-cover" />
                           )}
                           <span className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-md border ${on ? 'border-[#35e6c2] bg-[#35e6c2] text-black' : 'border-white/30 bg-black/45 text-transparent'}`}><Icon name="check" size={11} /></span>
-                          <span className={`absolute right-1.5 top-1.5 rounded px-1.5 py-0.5 text-[9px] ${it.source === 'canvas' ? 'bg-[#7c5cff]/70 text-white' : it.source === 'global' ? 'bg-[#ffd166]/85 text-black' : 'bg-black/60 text-white/65'}`}>{it.source === 'canvas' ? '画布资产' : it.source === 'global' ? '全局库' : '项目库'}</span>
+                          <span className={`absolute right-1.5 top-1.5 rounded px-1.5 py-0.5 text-[9px] ${badge.className}`}>{badge.label}</span>
+                          {it.media === 'video' ? (
+                            <span className="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded bg-black/65 px-1.5 py-0.5 text-[9px] text-white/80">
+                              <Icon name="play" size={9} /> 选尾帧
+                            </span>
+                          ) : null}
                         </div>
                         <div className="px-2 py-1.5">
                           <div className="truncate text-[10.5px] text-white/70">{it.label}</div>
@@ -3246,11 +3449,13 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
               )}
             </div>
             <div className="flex h-14 shrink-0 items-center gap-2 border-t border-white/[0.07] px-4">
-              <span className="text-[11px] text-white/35">已选 <b className="text-white/75">{pickerPicked.length}</b> 项</span>
+              <span className="text-[11px] text-white/35">
+                {pickerBusy ? '正在提取视频尾帧…' : <>已选 <b className="text-white/75">{pickerPicked.length}</b> 项</>}
+              </span>
               <span className="text-[10px] text-white/20">全局图片最多 9 张 · 全局音色最多 16 条 · 本镜额外参考最多 9 张</span>
               <div className="ml-auto flex items-center gap-2">
-                <button onClick={() => setPicker('')} className="h-8 rounded-lg px-3 text-[11.5px] text-white/50 hover:bg-white/[0.07] hover:text-white">取消</button>
-                <button onClick={confirmPicker} disabled={!pickerPicked.length} className="flex h-8 items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#7c5cff] to-[#35e6c2] px-4 text-[12px] font-medium text-[#0b0d12] disabled:opacity-35"><Icon name="check" size={12} /> 添加所选{pickerPicked.length ? `（${pickerPicked.length}）` : ''}</button>
+                <button onClick={() => setPicker('')} disabled={pickerBusy} className="h-8 rounded-lg px-3 text-[11.5px] text-white/50 hover:bg-white/[0.07] hover:text-white disabled:opacity-40">取消</button>
+                <button onClick={() => void confirmPicker()} disabled={pickerBusy || !pickerPicked.length} className="flex h-8 items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#7c5cff] to-[#35e6c2] px-4 text-[12px] font-medium text-[#0b0d12] disabled:opacity-35"><Icon name="check" size={12} /> {pickerBusy ? '处理中…' : `添加所选${pickerPicked.length ? `（${pickerPicked.length}）` : ''}`}</button>
               </div>
             </div>
           </div>
