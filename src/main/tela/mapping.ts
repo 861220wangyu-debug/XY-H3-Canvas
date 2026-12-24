@@ -518,6 +518,44 @@ function capImageUpscale(body: TelaImageRequest): void {
   for (const k of UPSCALE_KEYS) delete b[k]
 }
 
+const PDD_IMAGE_CKPT_RE = /(?:^|[-_])h3[-_]?image(?:[-_.]|$)|pdd/i
+const REF2VA_ROUTE_LORA_RE = /(pika|anyflow|lightx2v|ref2v|fl2v|turbo|singularity|omniref|codecopsd)/i
+
+function stripCliOption(args: unknown, option: string): string | undefined {
+  if (typeof args !== 'string') return undefined
+  const escaped = option.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const stripped = args
+    .replace(new RegExp(`(?:^|\\s)${escaped}(?:=\\S+|\\s+\\S+)?`, 'g'), ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return stripped || undefined
+}
+
+/**
+ * 静帧局部重绘在 Tela 中走 Ref2VA/Pika 路线，不能沿用普通 PDD 生图的底座、风格 LoRA
+ * 和 Spectral 加速参数。这里在提交前统一归一，避免旧节点配方或全局默认把任务拦在编译期。
+ */
+function normalizeImageInpaintBody(body: TelaImageRequest): void {
+  if (body.image_submode !== 'inpaint' || !body.canvas_path) return
+
+  const record = body as unknown as Record<string, unknown>
+  delete record.spectral
+  if (typeof record.extra_args === 'string') {
+    record.extra_args = stripCliOption(record.extra_args, '--spectral')
+  }
+
+  const checkpoint = String(body.checkpoint ?? '').trim()
+  const checkpointFile = checkpoint.split(/[\\/]/).pop() ?? checkpoint
+  if (!checkpoint || checkpoint === 'auto' || PDD_IMAGE_CKPT_RE.test(checkpointFile)) {
+    body.checkpoint = 'auto'
+  }
+
+  const lora = String(body.lora ?? '').trim()
+  if (!REF2VA_ROUTE_LORA_RE.test(lora)) {
+    body.lora = 'auto_pika'
+  }
+}
+
 export function buildImageRequest(
   gen: NodeGen,
   prompt: string,
@@ -552,11 +590,13 @@ export function buildImageRequest(
     body.mask_path = refs.mask ?? ''
     body.mask_invert = !!gen.maskInvert
     body.mask_grow = gen.maskGrow ?? 0
-    body.mask_feather = gen.maskFeather ?? 0
+    // 对齐 Tela Studio 图片局部重绘默认值：硬边笔刷外再给 12px 羽化，减少拼接接缝。
+    body.mask_feather = gen.maskFeather ?? 12
   }
   applyRecipeBits(body as unknown as Record<string, unknown>, gen, 'image')
   Object.assign(body, proBits(gen, refs, 'image'))
   capImageUpscale(body)
+  normalizeImageInpaintBody(body)
   const mergedEngineArgs = mergeGlobalEngineCliArgs(body.extra_args, engineCli)
   if (mergedEngineArgs) body.extra_args = mergedEngineArgs
   if (body.size) body.aspect = 'custom'

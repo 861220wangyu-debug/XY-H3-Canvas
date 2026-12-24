@@ -12,6 +12,7 @@ Thumbs.db
 *.lnk
 # 运行时生成
 .vite/
+outputs/
 
 # 本地临时验证、场景备份与第三方工作副本缓存
 .tmp/

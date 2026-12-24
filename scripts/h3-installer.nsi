@@ -8,7 +8,12 @@ Unicode true
 
 !define APP_NAME "H3-Canvas"
 !define APP_EXE "H3-Canvas.exe"
-!define APP_VER "2.0.0"
+!ifndef APP_VER
+!define APP_VER "2.1.6"
+!endif
+!ifndef APP_VER_NUM
+!define APP_VER_NUM "2.1.6.0"
+!endif
 !define APP_PUBLISHER "H3-Canvas"
 !define APP_ID "H3Canvas"
 
@@ -21,7 +26,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 ShowInstDetails show
 
-VIProductVersion "2.0.0.0"
+VIProductVersion "${APP_VER_NUM}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey "ProductVersion" "${APP_VER}"

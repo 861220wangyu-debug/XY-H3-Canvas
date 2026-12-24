@@ -253,6 +253,11 @@ if ($rcedit) {
 }
 
 Write-Host '[8/8] 编译 NSIS 安装程序（可选）并生成 zip 发行包'
+$pkg = Get-Content (Join-Path $root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$appVer = [string]$pkg.version
+$appVerNumMatch = [regex]::Match($appVer, '^(\d+)\.(\d+)\.(\d+)')
+if (-not $appVerNumMatch.Success) { throw "package.json 版本号无法用于安装器：$appVer" }
+$appVerNum = "$($appVerNumMatch.Groups[1].Value).$($appVerNumMatch.Groups[2].Value).$($appVerNumMatch.Groups[3].Value).0"
 $makensis = 'C:\Users\Administrator\AppData\Local\electron-builder\Cache\nsis\nsis-3.0.4.1\Bin\makensis.exe'
 $nsiSrc = Join-Path $root 'scripts\h3-installer.nsi'
 $payload = Join-Path $root 'dist\payload'
@@ -269,7 +274,7 @@ if (-not $Installer) {
   $outExe = Join-Path $root 'dist\H3-Canvas-安装程序.exe'
   Push-Location (Split-Path $nsiSrc)
   try {
-    & $makensis '/V2' "/DH3_ICON=$root\resources\icon.ico" $nsiSrc
+    & $makensis '/V2' "/DH3_ICON=$root\resources\icon.ico" "/DAPP_VER=$appVer" "/DAPP_VER_NUM=$appVerNum" $nsiSrc
     $mkCode = $LASTEXITCODE
   } finally { Pop-Location }
   if ($mkCode -ne 0) {
@@ -281,7 +286,6 @@ if (-not $Installer) {
 
 # zip 发行包（README 的主分发格式）：dist\H3-Canvas-v<version>-windows-x64.zip
 # 解压后顶层是 H3-Canvas-win32-x64\，内含 H3-Canvas.exe 与官方 tela 运行时
-$pkg = Get-Content (Join-Path $root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $zipOut = Join-Path $root ("dist\H3-Canvas-v{0}-windows-x64.zip" -f $pkg.version)
 if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
 Write-Host "  · 生成 zip 发行包（约 2 GB，需要几分钟）..."

@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { existsSync } from 'node:fs'
 import type { TelaEvent, TelaGenerateArgs } from '@shared/ipc'
 import type { Asset, BackendStatus, Job, NodeGen } from '@shared/types'
 import type { TelaCaps } from '@shared/tela'
@@ -342,6 +343,17 @@ export class TelaService {
 
     void (async () => {
       try {
+        if ((args.kind === 'image' || args.kind === 'video') && gen.submode === 'inpaint') {
+          const canvasPath = args.canvasPath?.trim()
+          const maskPath = args.maskPath?.trim()
+          if (!canvasPath || !existsSync(canvasPath)) {
+            throw new Error('局部重绘缺少可读取的原图或原片，请重新打开遮罩编辑器并保存后再生成。')
+          }
+          if (!maskPath || !existsSync(maskPath)) {
+            throw new Error('局部重绘缺少遮罩文件，请重新涂抹并保存遮罩后再生成。')
+          }
+        }
+
         const refs = await this.prepareRefs(args, gen)
         if (args.kind === 'swap' && !refs.video) throw new Error('换人节点需要上游连入一段视频')
         if (args.kind === 'upscale' && !(refs.video || refs.images[0]))

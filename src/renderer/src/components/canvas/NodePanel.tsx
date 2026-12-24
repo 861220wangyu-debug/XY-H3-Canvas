@@ -649,6 +649,16 @@ function GeneratePanel({
   const [dragFrom, setDragFrom] = useState<number | null>(null)
   const projectId = useApp((s) => s.currentProjectId)
   const upAssets = (upstreamNodes ?? []).filter((u) => u.assetPath && (u.kind === 'image' || u.kind === 'video'))
+  const telaParams = node.tela ?? {}
+  const imageInpaint = !isVideo && telaParams.submode === 'inpaint'
+  const patchTela = (patch: Partial<NonNullable<CanvasNodeData['tela']>>): void => {
+    onPatch({ tela: { ...telaParams, ...patch } })
+  }
+  const exitImageInpaint = (): void => {
+    // 只解除节点与旧遮罩的绑定，不删除已落盘的遮罩 PNG，避免误删用户素材。
+    patchTela({ submode: 'standard', maskPath: '' })
+    toast('已退出局部重绘；遮罩文件仍保留在项目素材中', 'ok')
+  }
 
   const data = isVideo ? node.video : node.image
   const prompt = isVideo ? node.video?.prompt ?? '' : node.image?.prompt ?? ''
@@ -956,6 +966,81 @@ function GeneratePanel({
         />
       )}
 
+      {imageInpaint && (
+        <div
+          data-nodrag
+          className="mb-2 rounded-lg border border-[#13d5ff]/20 bg-[#13d5ff]/[0.06] px-2 py-1.5"
+        >
+          <div className="flex items-center gap-2">
+            <span className="text-[10.5px] font-medium text-[#7deaff]">局部重绘生效中</span>
+            <button
+              type="button"
+              className="ml-auto rounded border border-white/12 px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white/90"
+              onClick={exitImageInpaint}
+              title="清除当前节点的遮罩绑定并切回普通生图；磁盘上的遮罩文件不会删除"
+            >
+              退出重绘
+            </button>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <label className="flex items-center gap-1 text-[10px] text-white/55">
+              强度
+              <input
+                type="number"
+                min={0.05}
+                max={1}
+                step={0.05}
+                value={Number(telaParams.denoise ?? 0.75)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v)) patchTela({ denoise: Math.min(1, Math.max(0.05, v)) })
+                }}
+                className="h-6 w-12 rounded border border-white/10 bg-black/30 px-1 text-[10px] text-white/85 outline-none focus:border-[#13d5ff]/50"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[10px] text-white/55">
+              羽化
+              <input
+                type="number"
+                min={0}
+                max={64}
+                step={1}
+                value={Number(telaParams.maskFeather ?? 12)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v)) patchTela({ maskFeather: Math.min(64, Math.max(0, Math.round(v))) })
+                }}
+                className="h-6 w-12 rounded border border-white/10 bg-black/30 px-1 text-[10px] text-white/85 outline-none focus:border-[#13d5ff]/50"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[10px] text-white/55">
+              膨胀
+              <input
+                type="number"
+                min={0}
+                max={64}
+                step={1}
+                value={Number(telaParams.maskGrow ?? 0)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v)) patchTela({ maskGrow: Math.min(64, Math.max(0, Math.round(v))) })
+                }}
+                className="h-6 w-12 rounded border border-white/10 bg-black/30 px-1 text-[10px] text-white/85 outline-none focus:border-[#13d5ff]/50"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center gap-1 text-[10px] text-white/55">
+              <input
+                type="checkbox"
+                checked={!!telaParams.maskInvert}
+                onChange={(e) => patchTela({ maskInvert: e.target.checked })}
+                className="h-3 w-3 accent-[#13d5ff]"
+              />
+              反选
+            </label>
+          </div>
+        </div>
+      )}
+
       <div className="flex items-center gap-1 border-t border-white/[0.06] pt-2.5">
         <span className="truncate text-[11px] text-white/35">
           {comfyMode ? 'ComfyUI 预留通道：参数在生成默认值里配' : 'Tela 通道：参数在节点上方条里'}
@@ -972,7 +1057,7 @@ function GeneratePanel({
               title="涂抹要重画的区域，只改那一块"
             >
               <Icon name="wand" size={11} />
-              涂抹遮罩
+              {imageInpaint ? '重涂遮罩' : '涂抹遮罩'}
             </button>
           )}
           <GenerateButton

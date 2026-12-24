@@ -1897,6 +1897,14 @@ export default function Workspace({
       const videoFile = resources.find((r) => r.kind === 'video')?.assetPath
       // 局部重绘：节点上存过遮罩才走 inpaint，原图/原视频当 canvas 底板一并上传
       const inpaintMask = node.tela?.submode === 'inpaint' ? node.tela?.maskPath : undefined
+      if (kind === 'image' && node.tela?.submode === 'inpaint') {
+        if (!node.assetPath) {
+          return toast('局部重绘需要先有节点当前图片，请先生成、导入或选择一张图片。', 'warn')
+        }
+        if (!inpaintMask) {
+          return toast('请先点击「涂抹遮罩」并保存涂抹区域，或退出局部重绘后再生成。', 'warn')
+        }
+      }
       // 画幅自动识别：节点没手动定过 aspect 时，跟随首张参考图的真实比例（9:16 竖图不再被 16:9 裁）
       // 面板每一栏都是「节点值 ?? 设置里的默认值」显示的，所以这里必须先把默认值补齐：
       // 否则节点上没单独设过的项（尤其 steps / lora）会以空值发出去，后端按原生 25 步跑，
@@ -1932,7 +1940,12 @@ export default function Workspace({
       if (kind === 'image' && Number(node.genCount) > 1) params.batchCount = Number(node.genCount)
       // 只有节点自己没定过画幅时才自动识别，别把用户/默认值显式选的画幅再改掉
       if (node.tela?.aspect === undefined) {
-        const firstImage = refs.find((p) => IMAGE_EXT.test(p))
+        // 局部重绘的底板是节点当前图，不一定在 node.refs 上游列表里；自动画幅要优先跟随它。
+        const inpaintCanvasForAspect =
+          kind === 'image' && inpaintMask && node.assetPath && IMAGE_EXT.test(node.assetPath)
+            ? node.assetPath
+            : ''
+        const firstImage = inpaintCanvasForAspect || refs.find((p) => IMAGE_EXT.test(p))
         if (firstImage) {
           const size = await probeMediaSize(firstImage)
           if (size) {

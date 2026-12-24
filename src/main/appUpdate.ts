@@ -62,6 +62,74 @@ function projectRoot(): string {
   return p.includes('app.asar') ? path.dirname(p) : p
 }
 
+function readJsonFile(file: string): unknown | null {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as unknown
+  } catch {
+    return null
+  }
+}
+
+/** 更新脚本失败后会留下 last-result.json；设置页检查更新时把原因直接展示出来，避免静默回到旧版。 */
+function lastUpdateFailureReason(): string {
+  try {
+    const file = path.join(app.getPath('userData'), 'updates', 'last-result.json')
+    if (!fs.existsSync(file)) return ''
+    const data = readJsonFile(file) as
+      | { ok?: boolean; version?: string; error?: string; root?: string }
+      | null
+    if (
+      data?.ok === false &&
+      data.version &&
+      cmpVersion(data.version, app.getVersion()) > 0 &&
+      data.error
+    ) {
+      return `上次自动更新到 v${data.version} 未完成：${data.error}。请关闭仍在运行的画布进程或杀毒软件占用后重试；详细日志见 app-update.log。`
+    }
+  } catch {
+    /* ignore */
+  }
+  return ''
+}
+
+function pendingUpdateFile(): string {
+  return path.join(app.getPath('userData'), 'updates', 'pending-update.json')
+}
+
+function persistPendingUpdate(update: NonNullable<typeof pendingInstalledUpdate>): void {
+  try {
+    const file = pendingUpdateFile()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(update, null, 2), 'utf8')
+    fs.renameSync(tmp, file)
+  } catch {
+    /* 内存态仍可用于本次运行；磁盘暂存只用于重启应用后的兜底。 */
+  }
+}
+
+function isValidPendingUpdate(
+  update: unknown
+): update is NonNullable<typeof pendingInstalledUpdate> {
+  if (!update || typeof update !== 'object') return false
+  const p = update as Record<string, unknown>
+  return (
+    typeof p.installRoot === 'string' &&
+    typeof p.exePath === 'string' &&
+    typeof p.zipPath === 'string' &&
+    typeof p.version === 'string' &&
+    cmpVersion(p.version, app.getVersion()) > 0 &&
+    fs.existsSync(p.zipPath) &&
+    fs.existsSync(p.exePath) &&
+    fs.existsSync(path.join(p.installRoot, 'resources', 'app.asar'))
+  )
+}
+
+function readPendingUpdate(): NonNullable<typeof pendingInstalledUpdate> | null {
+  const update = readJsonFile(pendingUpdateFile())
+  return isValidPendingUpdate(update) ? update : null
+}
+
 function findGit(root: string): string {
   const cands = [
     path.join(path.dirname(root), 'Git', 'cmd', 'git.exe'),
@@ -121,7 +189,7 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
     remoteChannel: '',
     updateAvailable: false,
     canAutoUpdate: isSource && Boolean(lc),
-    reason: ''
+    reason: lastUpdateFailureReason()
   }
 
   // 分发版（zip 解压出来的目录）没有 .git，拿不到本地 commit，
@@ -136,12 +204,14 @@ export async function checkAppUpdate(): Promise<AppUpdateInfo> {
       info.remoteChannel = `发布 feed · ${channelLabel(rel.channel)}`
       info.remoteDate = rel.publishedAt
       info.updateAvailable = Boolean(info.remoteVersion && cmpVersion(info.remoteVersion, info.version) > 0)
-      // 版本号相同就是最新；读不到版本才报原因，避免"没 git 记录"这种误报
-      info.reason = info.remoteVersion ? '' : '发布 feed 里没解析出版本号'
+      // 版本号相同就是最新；读不到版本才报原因，避免"没 git 记录"这种误报。
+      // 若上次覆盖安装失败，保留失败原因，避免设置页只显示“有更新”却不知道重启后为什么仍是旧版。
+      const feedReason = info.remoteVersion ? '' : '发布 feed 里没解析出版本号'
+      info.reason = [feedReason, info.reason].filter(Boolean).join('；')
       releaseUrlCache = info.releaseUrl
       return info
     } catch (e) {
-      info.reason = `读取发布列表失败：${(e as Error).message}`
+      info.reason = [`读取发布列表失败：${(e as Error).message}`, info.reason].filter(Boolean).join('；')
       return info
     }
   }
@@ -639,15 +709,37 @@ export function buildInstalledUpdateScript(o: {
     `$stage = ${psQuote(stage)}`,
     `$updatesDir = ${psQuote(path.join(o.userData, 'updates'))}`,
     `$ffPreserve = Join-Path $updatesDir 'ffmpeg-preserve'`,
+    `$updateResult = Join-Path $updatesDir 'last-result.json'`,
     `$log = ${psQuote(log)}`,
     `function Write-UpdateLog($m) { try { "$((Get-Date).ToString('s')) $m" | Out-File -LiteralPath $log -Append -Encoding utf8 } catch {} }`,
+    `function Write-UpdateResult($ok, $message) {`,
+    `  try {`,
+    `    $resultObj = [ordered]@{ ok = [bool]$ok; version = ${psQuote(o.version)}; root = $root; error = [string]$message; at = (Get-Date).ToString('s') }`,
+    `    $resultObj | ConvertTo-Json | Out-File -LiteralPath $updateResult -Encoding utf8`,
+    `  } catch {}`,
+    `}`,
+    `function Assert-FileHashEqual($srcFile, $dstFile, $label) {`,
+    `  if (-not (Test-Path -LiteralPath $srcFile)) { throw "$label source missing: $srcFile" }`,
+    `  if (-not (Test-Path -LiteralPath $dstFile)) { throw "$label target missing: $dstFile" }`,
+    `  $srcHash = (Get-FileHash -LiteralPath $srcFile -Algorithm SHA256).Hash`,
+    `  $dstHash = (Get-FileHash -LiteralPath $dstFile -Algorithm SHA256).Hash`,
+    `  if ($srcHash -ne $dstHash) { throw "$label hash mismatch after robocopy" }`,
+    `  Write-UpdateLog "$label hash verified"`,
+    `}`,
     `Write-UpdateLog '=== canvas update to v${o.version} start ==='`,
     `try {`,
-    `  $p = Get-Process -Id ${Math.round(o.pid)} -ErrorAction SilentlyContinue`,
+    `  $appPid = ${Math.round(o.pid)}`,
+    `  $p = Get-Process -Id $appPid -ErrorAction SilentlyContinue`,
     `  if ($p) { [void]$p.WaitForExit(30000) }`,
-    `  Start-Sleep -Milliseconds 1200`,
-    `  Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessId -ne $PID } | ForEach-Object { & taskkill /PID $_.ProcessId /T /F 2>$null | Out-Null }`,
-    `  Start-Sleep -Milliseconds 700`,
+    `  Start-Sleep -Milliseconds 800`,
+    `  $killDeadline = (Get-Date).AddSeconds(15)`,
+    `  do {`,
+    `    $rootProcs = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessId -ne $PID })`,
+    `    if ($rootProcs.Count -eq 0) { break }`,
+    `    Write-UpdateLog ("waiting for file locks, killing " + $rootProcs.Count + " process(es)")`,
+    `    foreach ($proc in $rootProcs) { & taskkill /PID $proc.ProcessId /T /F 2>$null | Out-Null }`,
+    `    Start-Sleep -Milliseconds 900`,
+    `  } while ((Get-Date) -lt $killDeadline)`,
     `  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }`,
     `  New-Item -ItemType Directory -Force -Path $stage | Out-Null`,
     `  Write-UpdateLog 'extracting zip'`,
@@ -708,12 +800,17 @@ export function buildInstalledUpdateScript(o: {
     `  }`,
     `  $protectDirs = @($protectDirs | Where-Object { $_ } | Select-Object -Unique)`,
     `  Write-UpdateLog ("protect dirs: " + ($protectDirs -join '; '))`,
-    `  $roboArgs = @($src, $root, '/MIR', '/R:2', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD') + $protectDirs`,
+    `  $roboArgs = @($src, $root, '/MIR', '/R:3', '/W:2', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD') + $protectDirs`,
     `  if (Test-Path -LiteralPath $oldConfig) { $roboArgs += @('/XF', 'studio_config.json') }`,
     `  Write-UpdateLog 'replacing program files with robocopy /MIR (user data excluded)'`,
-    `  & robocopy @roboArgs | Out-Null`,
-    `  $rc = $LASTEXITCODE`,
-    `  Write-UpdateLog "robocopy exit $rc"`,
+    `  $rc = 16`,
+    `  for ($copyAttempt = 1; $copyAttempt -le 3; $copyAttempt += 1) {`,
+    `    & robocopy @roboArgs | Out-Null`,
+    `    $rc = $LASTEXITCODE`,
+    `    Write-UpdateLog "robocopy attempt $copyAttempt exit $rc"`,
+    `    if ($rc -lt 8) { break }`,
+    `    if ($copyAttempt -lt 3) { Start-Sleep -Seconds 2 }`,
+    `  }`,
     `  try {`,
     `    $newFfBin = Join-Path $root 'tela\\bin'`,
     `    $bundledFfBin = Join-Path $root 'tela\\tools\\ffmpeg\\bin'`,
@@ -732,9 +829,14 @@ export function buildInstalledUpdateScript(o: {
     `      }`,
     `    }`,
     `  } catch { Write-UpdateLog ('restore ffmpeg failed: ' + $_.Exception.Message) }`,
-    `  if ($rc -ge 8) { throw "robocopy failed: $rc" }`,
-    `  if (-not (Test-Path -LiteralPath (Join-Path $root 'resources\\app.asar'))) { throw 'new app.asar missing after replace' }`,
+    `  if ($rc -ge 8) { throw "robocopy failed after retries: $rc" }`,
+    `  $srcAsar = Join-Path $src 'resources\\app.asar'`,
+    `  $dstAsar = Join-Path $root 'resources\\app.asar'`,
+    `  if (-not (Test-Path -LiteralPath $dstAsar)) { throw 'new app.asar missing after replace' }`,
     `  if (-not (Test-Path -LiteralPath $exe)) { throw 'new H3-Canvas.exe missing after replace' }`,
+    `  Assert-FileHashEqual $srcAsar $dstAsar 'app.asar'`,
+    `  Assert-FileHashEqual (Join-Path $src 'H3-Canvas.exe') $exe 'H3-Canvas.exe'`,
+    `  Write-UpdateResult $true ''`,
     // 不保留旧版与安装包缓存：删除下载的 zip、解压暂存、FFmpeg 暂存和旧版本更新留下的备份目录
     `  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue`,
     `  Remove-Item -LiteralPath $ffPreserve -Recurse -Force -ErrorAction SilentlyContinue`,
@@ -745,9 +847,17 @@ export function buildInstalledUpdateScript(o: {
     `  Start-Process -FilePath $exe -WorkingDirectory $root`,
     `  Write-UpdateLog '=== canvas update finished ==='`,
     `} catch {`,
-    `  Write-UpdateLog ('UPDATE FAILED: ' + $_.Exception.Message)`,
-    // 不保存旧版、不回滚：仅记录失败并尝试重新打开当前目录中的程序
+    `  $failMessage = $_.Exception.Message`,
+    `  Write-UpdateLog ('UPDATE FAILED: ' + $failMessage)`,
+    `  Write-UpdateResult $false $failMessage`,
+    // 不保存旧版、不回滚：记录明确失败结果，重新打开当前目录中的程序，并弹窗提示不是“更新成功”。
     `  if (Test-Path -LiteralPath $exe) { try { Start-Process -FilePath $exe -WorkingDirectory $root } catch {} }`,
+    `  try {`,
+    `    Add-Type -AssemblyName System.Windows.Forms | Out-Null`,
+    `    $dialogLines = @('H3-Canvas 更新未完成，重启后仍可能是旧版本。', '', ('原因：' + $failMessage), '', ('请关闭画布、安全软件或占用安装目录的程序后重试；日志：' + $log))`,
+    `    $dialogMessage = $dialogLines -join [Environment]::NewLine`,
+    `    [System.Windows.Forms.MessageBox]::Show($dialogMessage, 'H3-Canvas 更新失败', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button1, [System.Windows.Forms.MessageBoxOptions]::ServiceNotification) | Out-Null`,
+    `  } catch {}`,
     `}`,
     ''
   ]
@@ -893,8 +1003,30 @@ async function installInstalledAppUpdate(
       emit('error', 0, m)
       return { ok: false, message: m }
     }
+
+    // 直接在压缩包预览里运行时，程序位于系统临时解压目录；覆盖它不能更新用户手里的 ZIP/快捷方式。
+    const tempRoot = path.join(app.getPath('temp'), path.sep).toLowerCase()
+    const installedWithSep = path.join(installRoot, path.sep).toLowerCase()
+    if (installedWithSep.startsWith(tempRoot)) {
+      const m = '当前画布似乎是直接在压缩包中打开的。请先把整个 ZIP 完整解压到固定目录，再从解压后的 H3-Canvas.exe 启动并更新。'
+      emit('error', 0, m)
+      return { ok: false, message: m }
+    }
+
+    // 提前发现 Program Files / 只读目录权限问题，避免退出画布后脚本覆盖失败又静默拉起旧版。
+    const writeProbe = path.join(installRoot, `.h3-update-write-test-${process.pid}.tmp`)
+    try {
+      fs.writeFileSync(writeProbe, 'ok', 'utf8')
+      fs.rmSync(writeProbe, { force: true })
+    } catch {
+      const m = `画布安装目录没有写入权限：${installRoot}。请把画布解压/安装到当前用户可写的目录，或以管理员身份运行后再更新。`
+      emit('error', 0, m)
+      return { ok: false, message: m }
+    }
+
     if (options.deferInstall) {
       pendingInstalledUpdate = { installRoot, exePath, zipPath, version: info.remoteVersion }
+      persistPendingUpdate(pendingInstalledUpdate)
       emit('verify', 100, `v${info.remoteVersion} 更新包已下载完成，重启画布后安装`)
       return {
         ok: true,
@@ -1017,21 +1149,26 @@ export async function downloadAppUpdate(
 export async function applyPreparedAppUpdate(
   onProgress?: (p: AppUpdateProgress) => void
 ): Promise<{ ok: boolean; message: string }> {
-  const pending = pendingInstalledUpdate
+  const memoryPending = isValidPendingUpdate(pendingInstalledUpdate) ? pendingInstalledUpdate : null
+  const pending = memoryPending ?? readPendingUpdate()
   if (!pending) return installAppUpdate(onProgress)
 
   const userData = app.getPath('userData')
   const log = path.join(userData, 'app-update.log')
-  const scriptPath = writeInstalledUpdateScript({ ...pending, userData })
   try {
-    onProgress?.({ phase: 'install', pct: 100, text: '正在退出并安装更新…' })
-  } catch {
-    /* ignore */
-  }
-  spawnInstallScript(scriptPath)
-  setTimeout(() => app.quit(), 700)
-  return {
-    ok: true,
-    message: `正在重启并安装 v${pending.version}；更新完成后会自动打开画布。日志：${log}`
+    const scriptPath = writeInstalledUpdateScript({ ...pending, userData })
+    try {
+      onProgress?.({ phase: 'install', pct: 100, text: '正在退出并安装更新…' })
+    } catch {
+      /* ignore */
+    }
+    spawnInstallScript(scriptPath)
+    setTimeout(() => app.quit(), 700)
+    return {
+      ok: true,
+      message: `正在重启并安装 v${pending.version}；更新完成后会自动打开画布。日志：${log}`
+    }
+  } catch (e) {
+    return { ok: false, message: `启动更新脚本失败：${msgOf(e)}` }
   }
 }
