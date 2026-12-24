@@ -726,6 +726,18 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
   ]
 
   return new Promise<string>((resolve, reject) => {
+    const childEnv = { ...process.env }
+    // fork 发行包自带一份静态 ffmpeg/ffprobe（约 260MB），与主包 tools/ffmpeg 重复。
+    // 打包时会删掉 fork 目录内的副本；这里显式把引擎的媒体工具覆盖到主包版本，并加入 PATH。
+    const bundledFfmpegDir = path.resolve(o.assetsDir, '..', '..', 'tools', 'ffmpeg', 'bin')
+    const bundledFfmpeg = path.join(bundledFfmpegDir, 'ffmpeg.exe')
+    const bundledFfprobe = path.join(bundledFfmpegDir, 'ffprobe.exe')
+    if (existsSync(bundledFfmpeg)) {
+      childEnv.TELA_FFMPEG = bundledFfmpeg
+      childEnv.PATH = `${bundledFfmpegDir}${path.delimiter}${childEnv.PATH ?? ''}`
+      if (existsSync(bundledFfprobe)) childEnv.TELA_FFPROBE = bundledFfprobe
+    }
+
     // 排障开关：设 H3_FORK_DEBUG=1 时把真正下发的命令行打进任务日志，并落一份到 %APPDATA%\H3-Canvas\fork-argv.log
     if (process.env.H3_FORK_DEBUG) {
       o.onLog?.(`[args] ${args.join(' ')}`)
@@ -737,7 +749,7 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
     }
     let proc: ChildProcess
     try {
-      proc = spawn(o.exe, args, { cwd: path.dirname(o.exe), windowsHide: true })
+      proc = spawn(o.exe, args, { cwd: path.dirname(o.exe), windowsHide: true, env: childEnv })
     } catch (e) {
       reject(e instanceof Error ? e : new Error(String(e)))
       return

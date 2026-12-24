@@ -144,8 +144,14 @@ Write-Host "  · Studio 文件来自官方 $StudioTag zip；引擎 bin/assets/pr
 $forkSrc = Join-Path $telaRoot 'fork'
 if (Test-Path (Join-Path $forkSrc 'bin\tela.exe')) {
   Copy-Item $forkSrc (Join-Path $telaDist 'fork') -Recurse -Force
+  # fork 自带的静态 ffmpeg/ffprobe 与主包 tools/ffmpeg 重复（压缩后约 114MB）。
+  # 画布直连 fork 时通过 TELA_FFMPEG/TELA_FFPROBE 指向主包版本，发行包不保留第二份。
+  foreach ($forkMediaTool in @('ffmpeg.exe', 'ffprobe.exe')) {
+    $forkMediaPath = Join-Path $telaDist "fork\bin\$forkMediaTool"
+    if (Test-Path -LiteralPath $forkMediaPath) { Remove-Item -LiteralPath $forkMediaPath -Force }
+  }
   $forkTok = @('qwen35-tokenizer', 'qwen3vl-tokenizer') | Where-Object { Test-Path (Join-Path $telaDist "fork\assets\$_") }
-  Write-Host "  · fork 引擎已随包：tela\fork（tokenizer：$($forkTok -join ', ')）"
+  Write-Host "  · fork 引擎已随包：tela\fork（复用主包 FFmpeg；tokenizer：$($forkTok -join ', ')）"
 } else {
   Write-Warning "未找到 $forkSrc\bin\tela.exe：本次发行包不含 MOSS-Image / Qwen-Image 2.1 / Krea 2 图片能力"
 }
@@ -183,7 +189,8 @@ if (Test-Path $sitePk) {
   $removedBytes = 0
 }
 Get-ChildItem $telaDist -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host '  · 已剔除 .venv 里无用的 nvidia-cublas/cuda-nvrtc 残留与 __pycache__（Studio/引擎文件未动）'
+Get-ChildItem $telaDist -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Write-Host '  · 已剔除 .venv 里无用的 nvidia-cublas/cuda-nvrtc 残留、__pycache__ 与 PDB 调试符号（Studio/引擎文件未动）'
 $runtimePy = Join-Path $telaDist 'runtime\python'
 $basePy = 'E:\Comfy-Desktop\ComfyUI-Installs\comfy\standalone-env'
 $venvCfgSrc = Join-Path $telaRoot '.venv\pyvenv.cfg'
