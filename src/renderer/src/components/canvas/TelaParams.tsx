@@ -187,6 +187,14 @@ export function TelaParams({
   const gen = node.tela ?? {}
   const backend = gen.backend ?? config?.gen.backend ?? 'tela'
   const expert = !!config?.gen.expertMode
+  // 真正下发的值 = 节点显式值 ?? 设置里的全局默认（提交时 genDefaults 也是这套兜底）：
+  // 面板必须按会发出去的值显示，否则节点没单独选过 LoRA 时会看到「未选」，实际却挂着默认 LoRA
+  const loraVal = gen.lora ?? config?.gen.lora ?? ''
+  /** 节点没显式设过 LoRA：当前值来自设置默认，需要在面板标明 */
+  const loraFromDefault = gen.lora === undefined || gen.lora === null
+  const loraStrengthVal = gen.loraStrength ?? config?.gen.loraStrength ?? 1
+  /** 强度同样可能来自设置默认：节点没单独填过时标明，避免面板值与下发值对不上 */
+  const strengthFromDefault = gen.loraStrength === undefined || gen.loraStrength === null
 
   useEffect(() => {
     // 面板一出现就拉一次：配方名要显示在按钮上，不能等下拉展开才知道自己选了什么
@@ -426,11 +434,14 @@ export function TelaParams({
           LoRA <span className="text-white/20">· 悬停名称看缩略图</span>
         </div>
         <LoraPicker
-          value={gen.lora ?? ''}
+          value={loraVal}
           loras={loraList}
           details={scan?.available_loras_detail}
           onChange={(v) => set({ lora: v })}
         />
+        {loraFromDefault && loraVal ? (
+          <div className="text-[9px] leading-tight text-white/25">跟随设置默认：{loraVal}</div>
+        ) : null}
       </div>
       <label className="w-[60px] shrink-0 space-y-0.5 text-[9.5px] text-white/40">
         强度
@@ -441,9 +452,12 @@ export function TelaParams({
           step={0.05}
           min={0}
           max={2}
-          value={gen.loraStrength ?? 1}
+          value={loraStrengthVal}
           onChange={(e) => set({ loraStrength: Number(e.target.value) })}
         />
+        {strengthFromDefault && loraVal ? (
+          <div className="text-[9px] leading-tight text-white/25">跟随默认</div>
+        ) : null}
       </label>
     </div>
   )

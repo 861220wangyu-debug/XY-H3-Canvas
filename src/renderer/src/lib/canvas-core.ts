@@ -34,6 +34,8 @@ export interface ResourceNode {
 /** 节点是否携带可引用资源（有内容就算资源节点） */
 export function resourceKindOf(node: { kind: string; assetPath?: string; text?: string }): ResourceKind | null {
   if (node.kind === 'image' && node.assetPath) return 'image'
+  // fork 引擎图片节点（MOSS-Image / Krea 2）：产物同样是图片，下游视频/换人节点要能当参考图吃进去
+  if (node.kind === 'fork' && node.assetPath) return 'image'
   if (node.kind === 'video' && node.assetPath) return 'video'
   if (node.kind === 'audio' && node.assetPath) return 'audio'
   if (node.kind === 'text' && (node.text ?? '').trim()) return 'text'

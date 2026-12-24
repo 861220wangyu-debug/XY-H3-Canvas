@@ -279,6 +279,29 @@ function isZipFile(file: string): boolean {
   }
 }
 
+/** 清理其他版本留下的完整 ZIP、分片和断点信息；当前目标版本的下载断点保留。 */
+function cleanupStaleUpdatePackages(updatesDir: string, currentZipPath: string): void {
+  let names: string[]
+  try {
+    names = fs.readdirSync(updatesDir)
+  } catch {
+    return
+  }
+
+  const currentName = path.basename(currentZipPath).toLowerCase()
+  for (const name of names) {
+    const lower = name.toLowerCase()
+    const isPackageFile = /^h3-canvas-v.+-windows-x64\.zip(?:\.part(?:\.resume\.json)?)?$/.test(lower)
+    const isCurrentVersion = lower === currentName || lower.startsWith(`${currentName}.`)
+    if (!isPackageFile || isCurrentVersion) continue
+    try {
+      fs.rmSync(path.join(updatesDir, name), { force: true })
+    } catch {
+      /* 文件被占用时留给更新成功后的安装脚本清理。 */
+    }
+  }
+}
+
 class RangeUnsupportedError extends Error {}
 
 const UPDATE_PARTS = 6
@@ -837,10 +860,11 @@ export function buildInstalledUpdateScript(o: {
     `  Assert-FileHashEqual $srcAsar $dstAsar 'app.asar'`,
     `  Assert-FileHashEqual (Join-Path $src 'H3-Canvas.exe') $exe 'H3-Canvas.exe'`,
     `  Write-UpdateResult $true ''`,
-    // 不保留旧版与安装包缓存：删除下载的 zip、解压暂存、FFmpeg 暂存和旧版本更新留下的备份目录
+    // 不保留旧版与安装包缓存：删除所有版本的 zip/分片、解压暂存、FFmpeg 暂存和旧备份目录。
+    // 走到这里说明新版关键文件已校验通过，当前安装包也可以一并删除；失败分支不会执行到这里，仍保留 zip 供重试。
     `  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue`,
     `  Remove-Item -LiteralPath $ffPreserve -Recurse -Force -ErrorAction SilentlyContinue`,
-    `  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue`,
+    `  Get-ChildItem -LiteralPath $updatesDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'H3-Canvas-v*-windows-x64.zip*' } | Remove-Item -Force -ErrorAction SilentlyContinue`,
     `  Get-ChildItem -LiteralPath $updatesDir -Directory -Filter 'backup-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue`,
     `  Start-Sleep -Milliseconds 400`,
     `  Write-UpdateLog "relaunch $exe"`,
@@ -919,6 +943,7 @@ async function installInstalledAppUpdate(
     fs.mkdirSync(updatesDir, { recursive: true })
     const zipName = `H3-Canvas-v${info.remoteVersion}-windows-x64.zip`
     const zipPath = path.join(updatesDir, zipName)
+    cleanupStaleUpdatePackages(updatesDir, zipPath)
 
     let ready = false
     try {

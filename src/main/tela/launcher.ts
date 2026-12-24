@@ -337,6 +337,14 @@ export class TelaLauncher {
    * 开发机的 E:\tela 只作最后兜底，装在别人机器上前面几项会先命中，不会误用本机路径。
    */
   resolveRoot(): string | null {
+    for (const c of this.rootCandidates()) {
+      if (fs.existsSync(path.join(c, 'run_tela.py'))) return c
+    }
+    return null
+  }
+
+  /** Tela 运行目录候选（顺序即优先级），配置在 resolveRoot / resolveForkRoot 之间共用 */
+  private rootCandidates(): string[] {
     const userData = (): string => {
       try {
         return app.getPath('userData')
@@ -344,7 +352,7 @@ export class TelaLauncher {
         return ''
       }
     }
-    const candidates = [
+    return [
       process.env['TWY_TELA_ROOT'] ?? '',
       app.isPackaged ? path.join(path.dirname(app.getPath('exe')), 'tela') : '',
       app.isPackaged ? path.join(process.resourcesPath, 'tela') : '',
@@ -352,10 +360,19 @@ export class TelaLauncher {
       path.join(app.getAppPath(), 'tela'),
       'E:\\tela'
     ].filter(Boolean)
-    for (const c of candidates) {
-      if (fs.existsSync(path.join(c, 'run_tela.py'))) return c
+  }
+
+  /**
+   * fork 引擎（MOSS-Image / Qwen-Image 2.1 / Krea 2）所在目录。
+   * 与 Studio 根不是同一个安装：随包的官方 tela 里没有 fork\，fork 引擎通常单独装在别处，
+   * 所以按同一份候选顺序找“真的带 fork\bin\tela.exe 的那一个”，一个都没有才退回 Studio 根（好让报错指向真实检查过的目录）。
+   */
+  resolveForkRoot(): string | null {
+    for (const c of this.rootCandidates()) {
+      if (fs.existsSync(path.join(c, 'fork', 'bin', 'tela.exe'))) return c
+      if (fs.existsSync(path.join(c, 'fork', 'tela.exe'))) return c
     }
-    return null
+    return this.resolveRoot()
   }
 
   /**

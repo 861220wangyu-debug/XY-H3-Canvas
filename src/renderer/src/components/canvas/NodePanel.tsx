@@ -20,6 +20,7 @@ import { AssetPicker } from './EffectsPanel'
 import { PromptEditor, type MentionCandidate, type MentionChip } from './PromptEditor'
 import { useAnimatedPresence } from '../../lib/useAnimatedPresence'
 import { MaskEditor } from './MaskEditor'
+import { ForkImageParams } from './ForkImageParams'
 import { Thumb } from '../Thumb'
 import { GenerateButton, MenuItem, MiniSelect, PillSelect, Popover, ToolButton } from './PanelControls'
 import { TelaParams } from './TelaParams'
@@ -178,6 +179,18 @@ function NodePanelInner({
           onClose={onClose}
           upstreamNodes={upstreamNodes}
           onReorderUpstream={onReorderUpstream}
+          onImportLocal={onImportLocal}
+        />
+      ) : node.kind === 'fork' ? (
+        // MOSS-Image / Krea 2：独立设置卡，不混 H3 的参考图/子模式/Spark 那套参数
+        <ForkImageParams
+          node={node}
+          onPatch={onPatch}
+          onRun={onRun}
+          onCancel={node.status === 'running' ? () => cancelJobOf(node, toast) : undefined}
+          onClose={onClose}
+          onDelete={onDelete}
+          upstreamNodes={upstreamNodes}
           onImportLocal={onImportLocal}
         />
       ) : node.kind === 'upscale' ? (

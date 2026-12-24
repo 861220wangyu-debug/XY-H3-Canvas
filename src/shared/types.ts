@@ -149,6 +149,23 @@ export interface NodeGen {
   /** 采样配方原始参数（knots / spark_* / step_cache / window_* 等）原样透传给 Tela */
   recipeParams?: Record<string, unknown>
   negative?: string
+  /** fork 图片节点（MOSS/Qwen/Krea）专用：是否开家族自带加速，MOSS = spectrum + 负向跳层 */
+  accelerate?: boolean
+  /**
+   * fork 图片节点专用生成模式：t2i = 文生图（默认），edit = 改图（用上游参考图跑 --ref，最多 8 张）。
+   * MOSS 缺 Edit LoRA 不支持 edit，面板会禁用；主进程按 refs 是否为空决定要不要下发 --ref。
+   */
+  forkMode?: 't2i' | 'edit'
+  /**
+   * fork 图片节点：改图模式下是否也把「画面辅助」的风格句拼进提示词。默认 false ——
+   * 改图以「保持原图」为主，风格句容易盖掉改图指令，只在用户显式勾选时才拼。
+   */
+  visionInEdit?: boolean
+  /**
+   * fork 图片节点：多 LoRA 列表（最多 4 个）。file = 模型目录里的 LoRA 文件名，strength 0–2。
+   * 旧工程只有单值 lora/loraStrength，主进程按「单值 = 一行」兼容读取。
+   */
+  loras?: Array<{ file: string; strength: number }>
   /** 超分节点专用（Tela --upscaler） */
   upscaler?: string
   upscalerScale?: number
@@ -320,6 +337,9 @@ export interface GenDefaults
       | 'swapImgRoles'
       | 'swapExtraRoles'
       | 'swapSceneNote'
+      // fork 图片节点专属：生成模式与「改图是否拼风格句」都是节点级选择，不进全局默认
+      | 'forkMode'
+      | 'visionInEdit'
       // 超分与遮罩参数是节点级选择，不进全局默认值
       | 'upscaler'
       | 'upscalerScale'
@@ -361,6 +381,10 @@ export interface GenDefaults
       | 'colorMatch'
       | 'sizeW'
       | 'sizeH'
+      // fork 图片节点的加速开关是节点级选择（MOSS 专用），不进全局默认
+      | 'accelerate'
+      // fork 图片节点的多 LoRA 列表是节点级选择，不进全局默认
+      | 'loras'
       | 'shotsSplitExport'
       | 'shotOnly'
       | 'shotsPlan'
@@ -504,8 +528,12 @@ export interface Job {
   backend?: BackendId
   /** 远端任务 id（Tela task id） */
   remoteId?: string
+  /** fork 引擎本地子进程任务：不经 Tela Studio 队列，无 remoteId */
+  local?: boolean
   /** 结果文件路径（Tela 通道） */
   resultPaths?: string[]
+  /** 本次实际下发的参考图（绝对路径，顺序即 <image1…N>）；fork 直连时落盘存证，便于核对 --ref */
+  refs?: string[]
   projectId: string
   status: JobStatus
   prompt: string

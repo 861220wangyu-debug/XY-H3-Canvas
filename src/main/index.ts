@@ -567,7 +567,33 @@ function registerIpc(): void {
     return false
   })
   // 第二个参数 force：只有用户点「刷新清单」才重扫，平时走 TelaClient 内部缓存
-  ipcMain.handle(IPC.telaModels, async (_e, force?: boolean) => telaClient.models(!!force))
+  ipcMain.handle(IPC.telaModels, async (_e, force?: boolean) => {
+    const scan = await telaClient.models(!!force)
+    // fork 引擎的三族（MOSS-Image / Qwen-Image 2.1 / Krea 2）Studio 扫不出来，按目录归类单独收进 scan.fork。
+    // 关键：不再并进 available_* —— Studio 自己的扫描也会把这些文件扫进通用清单，
+    // 一并列会把 H3 节点的底模/LoRA/VAE/编码器下拉搅混（moss底模、krea2_* LoRA、qwen_image_2.1_vae 混在 H3 里）。
+    const fork = await telaService.forkModelFiles()
+    // H3 侧要清干净的三个家族（含跑不了的 repack / 第三方 merge，它们既不属于 H3 也不在 fork 清单里）
+    const FORK_ANY = /moss|krea[_\s-]?2|qwen[_\s-]?image[_\s-]?2\.1|qwen21/i
+    const FORK_LORA_ANY = /moss|krea[_\s-]?2|qwen[_\s-]?image|qwen21|qwen_?2\.1/i
+    // fork 的 VAE 里 qwen_image_vae 是共用件（H3 侧的编辑链路也会用），只从 H3 清单里摘掉 fork 独占的那几个
+    const forkVae = fork.vaes.filter((n) => !/^qwen_image_vae\.safetensors$/i.test(n))
+    const dropList = (list: string[] | undefined, extra: string[], re?: RegExp): string[] => {
+      const s = new Set(extra)
+      return (list ?? []).filter((n) => !s.has(n) && !(re && re.test(n)))
+    }
+    scan.available_dit = dropList(scan.available_dit, fork.checkpoints, FORK_ANY)
+    scan.available_loras = dropList(scan.available_loras, fork.loras, FORK_LORA_ANY)
+    scan.available_image_vaes = dropList(scan.available_image_vaes, forkVae)
+    scan.available_text_encoders = dropList(scan.available_text_encoders, fork.textEncoders)
+    if (scan.available_loras_detail?.length) {
+      scan.available_loras_detail = scan.available_loras_detail.filter(
+        (d) => !fork.loras.includes(d.filename) && !FORK_LORA_ANY.test(d.filename)
+      )
+    }
+    scan.fork = fork
+    return scan
+  })
   ipcMain.handle(IPC.telaDownloadModels, async (_e, ids: string[]) => telaClient.downloadModels(ids))
   ipcMain.handle(
     IPC.telaDownloadBundle,
@@ -1323,6 +1349,10 @@ app.whenReady().then(() => {
     autoUploadRefs: store.all().tela.autoUploadRefs,
     pollMs: store.all().tela.pollMs,
     timeoutMs: store.all().tela.timeoutMs,
+    // fork 引擎（MOSS-Image / Qwen-Image 2.1 / Krea 2）与模型目录：直连引擎时自己拼 CLI
+    // fork 与官方 Studio 是两个安装目录（随包 tela 里没有 fork\），所以单独按“带 fork 引擎”找
+    forkRoot: () => telaLauncher.resolveForkRoot(),
+    modelsDir: store.all().tela.modelsDir || '',
     engineCli: {
       qkvChunk: store.all().tela.engineQkvChunk,
       preloadCodecs: store.all().tela.enginePreloadCodecs

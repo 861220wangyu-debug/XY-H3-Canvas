@@ -25,6 +25,7 @@ import { swapRolePlan } from '../lib/swap-roles'
 import { IMAGE_EXT, VIDEO_EXT, aspectOf, fitNodeSize, probeMediaSize } from '../lib/media'
 import { assetUrl, useApp } from '../lib/store'
 import { suggestBeats } from '../lib/prompt-segments'
+import { collectRefs } from '../lib/ai'
 import {
   getGenerationResourceNodes,
   findRetrySourceNode,
@@ -45,6 +46,14 @@ interface CanvasState {
   edges: Edge[]
   view: { x: number; y: number; k: number }
 }
+
+/** IPC 错误前缀剥除：主进程抛上来的 Error 带 `Error invoking remote method 'xxx': Error: 中文原因`，
+ *  落节点 error / toast 前统一只留后面的原因 */
+function cleanApiError(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e)
+  return raw.replace(/^Error invoking remote method '[^']+':\s*Error:\s*/, '').trim() || raw
+}
+
 
 const TITLE_H = 24
 /** 组框：左右下外扩 PAD，顶部留出 HEAD 给标题栏，让标题栏落在节点上方空白处、不压节点 */
@@ -171,6 +180,9 @@ function draftLinkPath(p1: { x: number; y: number }, p2: { x: number; y: number 
 
 type PanelSide = 'below'
 
+/** 卡片与节点底边的固定间距（屏幕像素） */
+const PANEL_GAP = 10
+
 /** 节点在世界坐标里的整体高度（含标题栏 + 标题下边距 6px） */
 function nodeWorldH(n: CanvasNodeData): number {
   const bodyH = n.assetPath && n.assetWidth && n.assetHeight ? n.w * (n.assetHeight / n.assetWidth) : n.h || n.w * RATIO(n.kind)
@@ -178,48 +190,69 @@ function nodeWorldH(n: CanvasNodeData): number {
 }
 
 /**
+ * 节点卡片在屏幕上的真实矩形（相对画布容器左上角）。
+ * 卡片距节点多远必须按真实渲染高度算：nodeWorldH 是按 n.h / 素材比例估的，
+ * 图还没出、或比例与实际渲染不一致时会偏大，卡片就被顶到很远（出现过 150px 的空白）。
+ * 找不到元素时返回 null，调用方退回 world 估算。
+ */
+function nodeCardRect(n: CanvasNodeData, area: HTMLElement | null): { left: number; top: number; w: number; h: number } | null {
+  if (!area) return null
+  const host = area.querySelector(`[data-node-id="${n.id}"]`) as HTMLElement | null
+  const card = (host?.firstElementChild as HTMLElement | null) ?? host
+  if (!card) return null
+  const r = card.getBoundingClientRect()
+  if (r.height < 8 || r.width < 8) return null
+  const a = area.getBoundingClientRect()
+  return { left: r.left - a.left, top: r.top - a.top, w: r.width, h: r.height }
+}
+
+/**
  * 选中节点后控制面板的落位（屏幕像素坐标，1:1 渲染）。
- * 铁律：面板完整显示、不裁不被压 —— 永远贴在节点正下方 12px、水平居中于节点。
- * 放不下不靠压缩面板解决，交给 focusView 缩放画布腾空间。
+ * 贴节点正下方 PANEL_GAP、水平居中于节点；节点底边用真实渲染矩形，
+ * 所以拖动/缩放/图片撑高时都跟着走。
  */
 function layoutPanel(
   n: CanvasNodeData,
   v: { x: number; y: number; k: number },
   cw: number,
   _ch: number,
-  _ph: number
+  _ph: number,
+  area?: HTMLElement | null
 ): { left: number; top: number; side: PanelSide } {
   const k = v.k
-  const nodeLeft = n.x * k + v.x
-  const nodeTop = n.y * k + v.y
-  const nodeH = nodeWorldH(n) * k
-  const centerX = nodeLeft + (n.w * k) / 2
+  const rect = nodeCardRect(n, area ?? null)
+  const nodeLeft = rect ? rect.left : n.x * k + v.x
+  const nodeTop = rect ? rect.top : n.y * k + v.y
+  const nodeW = rect ? rect.w : n.w * k
+  const nodeH = rect ? rect.h : nodeWorldH(n) * k
+  const centerX = nodeLeft + nodeW / 2
   const left = Math.min(Math.max(8, centerX - PANEL_W / 2), Math.max(8, cw - PANEL_W - 8))
-  const top = nodeTop + nodeH + 12
+  const top = nodeTop + nodeH + PANEL_GAP
   return { left, top, side: 'below' }
 }
 
 /**
- * 聚焦：让「节点 + 完整面板」整体落在视口内且不被节点遮挡。
- * 面板是 1:1 屏幕像素，高度与缩放无关，所以只能缩小画布给节点腾出竖直空间；
- * 之后把整体垂直居中、节点水平居中（面板跟着居中），节点图始终完整可见。
+ * 聚焦：把「节点 + 完整面板」带进视口。
+ * 高度按真实矩形算（不再用可能偏大的 world 预估），所以只在真的放不下时才缩画布；
+ * 放得下时整体垂直居中，放不下时节点顶到 PAD 处、卡片紧贴其下方（间距始终是 PANEL_GAP）。
  */
 function focusView(
   n: CanvasNodeData,
   v: { x: number; y: number; k: number },
   cw: number,
   ch: number,
-  ph: number
+  ph: number,
+  area?: HTMLElement | null
 ): { x: number; y: number; k: number } {
-  const wH = nodeWorldH(n)
-  const GAP = 12
   const PAD = 12
-  const panelH = Math.min(Math.max(ph, 120), ch - PAD * 2 - GAP)
-  const avail = ch - PAD * 2 - GAP - panelH
-  let k = v.k
-  if (wH * k > avail) k = Math.max(0.12, avail / wH)
-  const total = wH * k + GAP + panelH
-  const topPad = Math.max(PAD, (ch - total) / 2)
+  const k0 = Math.max(v.k, 0.01)
+  const rect = nodeCardRect(n, area ?? null)
+  const worldH = rect ? rect.h / k0 : nodeWorldH(n)
+  const panelH = Math.min(Math.max(ph, 120), ch - PAD * 2 - PANEL_GAP)
+  const avail = ch - PAD * 2 - PANEL_GAP - panelH
+  const k = worldH * k0 > avail ? Math.max(0.12, (avail / worldH)) : k0
+  const total = worldH * k + PANEL_GAP + panelH
+  const topPad = total >= ch - PAD * 2 ? PAD : Math.max(PAD, (ch - total) / 2)
   return { x: cw / 2 - (n.x + n.w / 2) * k, y: topPad - n.y * k, k }
 }
 
@@ -310,6 +343,8 @@ export default function Workspace({
   const linkRafRef = useRef(0)
   const linkDoneRef = useRef(true)
   const panelRef = useRef<HTMLDivElement>(null)
+  /** 选中节点在世界坐标里的真实高度（由真实矩形反算），供动画逐帧贴卡片用 */
+  const worldHRef = useRef<{ id: string; h: number }>({ id: '', h: 0 })
   /** 控制面板实测高度（决定面板放节点下方还是翻到上方） */
   const [panelH, setPanelH] = useState(480)
   /** 同一高度的 ref 副本：聚焦动画读取用，不参与 effect 依赖，避免高度变化重启动画 */
@@ -324,6 +359,10 @@ export default function Workspace({
   /** 多角度：变体连发的目标节点 id（供 MultiAngle 标签回读） */
   const multiAngleRef = useRef<{ sourceId: string; count: number } | null>(null)
   const jobNodeMap = useRef<Map<string, string>>(new Map())
+  /** 对账：某节点连续两轮不在后端队列才判中断（见下面 30 秒对账 effect） */
+  const reconcileMissRef = useRef<Map<string, number>>(new Map())
+  /** 提交请求在途中的节点 id：防同一节点连点并发起第二个任务 */
+  const submittingRef = useRef<Set<string>>(new Set())
   const stateRef = useRef({ nodes, edges, view })
   const historyRef = useRef<{ past: Array<{ nodes: CanvasNodeData[]; edges: Edge[] }>; future: Array<{ nodes: CanvasNodeData[]; edges: Edge[] }> }>({
     past: [],
@@ -341,6 +380,9 @@ export default function Workspace({
   const [toolMode, setToolMode] = useState<'select' | 'pan'>('select')
   const [searchOpen, setSearchOpen] = useState(false)
   stateRef.current = { nodes, edges, view }
+  /** 选中的节点 id 的 ref 副本（卡片逐帧定位用，避免进 effect 依赖） */
+  const panelSelRef = useRef<string | null>(null)
+  panelSelRef.current = selected
 
   /* ---------- 加载 ---------- */
   useEffect(() => {
@@ -374,7 +416,9 @@ export default function Workspace({
                     ? j.elapsedSec
                     : Math.max(0, Math.round((j.updatedAt - j.createdAt) / 1000))
                   : undefined
-              if (n.status !== 'running') {
+              // running / queued 都按未终态处理：重启后留在排队的节点以前会永远卡在「排队」
+              const busy = n.status === 'running' || (n.status as string) === 'queued'
+              if (!busy) {
                 if (!j || j.status !== 'succeeded') return n
                 const patch: Partial<CanvasNodeData> = {}
                 // 耗时以任务记录为准：节点上残留的旧值（历史 bug 写进去的「1秒」）要能纠正
@@ -644,6 +688,9 @@ export default function Workspace({
       if (live && asset.width && asset.height && (live.kind === 'image' || live.kind === 'video' || live.kind === 'config')) {
         patch.tela = { ...(live.tela ?? {}), aspect: aspectOf(asset.width, asset.height) }
       }
+      // fork 节点（MOSS/Qwen/Krea）的形态由底模 + 参数卡决定：素材导入只换内容，
+      // 不能像 H3 图片节点那样把 kind 改成 image，否则整张 fork 设置卡会被换成 H3 面板
+      if (live?.kind === 'fork') delete patch.kind
       patchNode(id, { ...patch, status: 'idle', progress: 0 })
       if (!(asset.width && asset.height) && asset.filePath) {
         probeNodeSizes([{ id, assetPath: asset.filePath } as CanvasNodeData])
@@ -712,6 +759,8 @@ export default function Workspace({
         }
       } else if (e.type === 'succeeded') {
         const path = e.assetPaths?.[0]
+        // 产物写回 assetPath：H3 的 collectRefs 第一顺位就是它，
+        // 所以本节点这次出的图，下次切改图不用再导入就能直接当第一张 --ref
         patchNode(nodeId, {
           status: 'done',
           progress: 1,
@@ -750,40 +799,100 @@ export default function Workspace({
     return off
   }, [patchNode, refreshAssets, applyNodeGeometry])
 
-  /* ---------- 运行中节点 vs 后端状态周期对账（意外退出的残留 running） ---------- */
+  /* ---------- 运行中/排队节点 vs 后端队列周期对账（意外退出的残留 running/queued） ---------- */
   useEffect(() => {
+    const missRef = reconcileMissRef.current
     const t = setInterval(() => {
-      const running = stateRef.current.nodes.filter((n) => n.status === 'running')
-      if (!running.length) return
+      const busy = stateRef.current.nodes.filter(
+        (n) => n.status === 'running' || (n.status as string) === 'queued'
+      )
+      if (!busy.length) return
       void (async () => {
+        let jobs: Job[] = []
+        try {
+          jobs = (await window.api.job.list(projectId ?? undefined)) as Job[]
+        } catch {
+          /* 任务索引读取失败：本轮不动节点状态，等下一轮 */
+          return
+        }
+        const byId = new Map(jobs.map((j) => [j.id, j]))
+        const latestByNode = new Map<string, Job>()
+        for (const j of jobs) {
+          if (!j.nodeId) continue
+          const prev = latestByNode.get(j.nodeId)
+          if (!prev || j.createdAt > prev.createdAt) latestByNode.set(j.nodeId, j)
+        }
+        // 先探后端队列：任一步查询异常（后端离线/重启）就不要动任何节点状态
+        let snapshot: { activeId?: string; pendingIds: Set<string> } | null = null
         try {
           const st = (await window.api.tela.task()) as { running?: boolean }
           const q = (await window.api.tela.queue?.().catch(() => null)) as {
             active?: { id?: string } | null
             pending?: Array<{ id?: string }>
           } | null
-          const activeId: string | undefined = q?.active?.id ?? undefined
-          const pendingIds = new Set((q?.pending ?? []).map((x) => x.id))
-          if (st.running || activeId) {
-            // 后端在跑任务：只处理远端已确认消失的 jobId
-            const jobs = (await window.api.job.list(projectId ?? undefined)) as Job[]
-            for (const n of running) {
-              const j = jobs.find((x) => x.id === n.jobId)
-              if (!j) continue
-              const rid = (j as { remoteId?: string }).remoteId
-              if (rid && rid !== activeId && !pendingIds.has(rid) && !pendingIds.size) {
-                // 保守：仅在队列快照为空且 rid 不在活动位 → 中断
-                patchNode(n.id, { status: 'error', error: '任务已不在后端队列（应用重启中断），请重新生成' })
-              }
+          if (q) {
+            snapshot = {
+              activeId: q.active?.id ?? undefined,
+              pendingIds: new Set((q.pending ?? []).map((x) => x.id).filter((id): id is string => !!id))
             }
-          } else {
-            // 后端空闲但节点还在 running → 全部判中断
-            for (const n of running) {
-              patchNode(n.id, { status: 'error', error: '后端无进行中的任务（应用重启中断），请重新生成' })
-            }
+          } else if (!st) {
+            snapshot = null
           }
         } catch {
-          /* 后端未起，等下一轮 */
+          /* 后端未起 / 查询异常：保持节点状态，下一轮再看 */
+          return
+        }
+        if (!snapshot) return
+        const now = Date.now()
+        for (const n of busy) {
+          const j = n.jobId ? byId.get(n.jobId) : latestByNode.get(n.id)
+          // 没有 jobId 或 job 记录不存在：应用重启时中断的残留
+          if (!j) {
+            missRef.delete(n.id)
+            patchNode(n.id, { status: 'error', error: '应用重启时任务中断，请重新生成' })
+            continue
+          }
+          // 本地 fork 任务由本地子进程跑、不进 Studio 队列：终态由主进程事件回写，对账一律跳过
+          if ((j as { local?: boolean }).local === true) {
+            missRef.delete(n.id)
+            continue
+          }
+          if (j.status === 'failed') {
+            missRef.delete(n.id)
+            patchNode(n.id, { status: 'error', error: j.error ?? '任务失败' })
+            continue
+          }
+          if (j.status === 'canceled') {
+            missRef.delete(n.id)
+            // 主动取消不是失败：回到空闲态，别在节点上留一条红字
+            patchNode(n.id, { status: 'idle', progress: 0, error: undefined })
+            continue
+          }
+          const rid = (j as { remoteId?: string }).remoteId
+          // 任务刚提交、还没拿到远端 id：5 分钟内视为提交/加载中，跳过
+          if (!rid && now - j.createdAt < 5 * 60 * 1000) {
+            missRef.delete(n.id)
+            continue
+          }
+          // 超过 5 分钟仍没拿到远端 id：后端一直没接上队列，不能再挂着 running/queued，判中断
+          if (!rid) {
+            if (now - j.createdAt >= 5 * 60 * 1000) {
+              missRef.delete(n.id)
+              patchNode(n.id, { status: 'error', error: '应用重启时任务中断（未进入后端队列），请重新生成' })
+            }
+            continue
+          }
+          if (rid && snapshot.activeId !== rid && !snapshot.pendingIds.has(rid)) {
+            const miss = (missRef.get(n.id) ?? 0) + 1
+            if (miss < 2) {
+              missRef.set(n.id, miss)
+              continue
+            }
+            missRef.delete(n.id)
+            patchNode(n.id, { status: 'error', error: '任务已不在后端队列（可能被删除或后端重启），请重新生成' })
+            continue
+          }
+          missRef.delete(n.id)
         }
       })()
     }, 30000)
@@ -810,6 +919,7 @@ export default function Workspace({
      */
     const applyView = (next: { x: number; y: number; k: number }): void => {
       stateRef.current = { ...stateRef.current, view: next }
+      placePanelAt(next)
       if (wheelRafRef.current) return
       wheelRafRef.current = requestAnimationFrame(() => {
         wheelRafRef.current = 0
@@ -906,6 +1016,7 @@ export default function Workspace({
         const next = { ...v0, x: v0.x + (ev.clientX - sx), y: v0.y + (ev.clientY - sy) }
         setView(next)
         stateRef.current = { ...stateRef.current, view: next }
+        placePanelAt(next)
       },
       () => persist(stateRef.current.nodes, stateRef.current.edges, stateRef.current.view)
     )
@@ -1402,6 +1513,11 @@ export default function Workspace({
       status: 'idle'
     }
     if (kind === 'image') base.image = defaultImageData(c)
+    if (kind === 'fork') {
+      // fork 家族：提示词与 H3 图片节点同一个字段，参数只留家族关心的几项（底模在面板里选）
+      base.image = defaultImageData(c)
+      base.tela = { steps: 25, cfg: 2.5, seed: -1, sizeW: 1024, sizeH: 1024, accelerate: true, recipeParams: {} }
+    }
     if (kind === 'video') base.video = defaultVideoData(c)
     if (kind === 'swap') {
       // 换人默认档位：经典 Ref2VA + 5 秒试片 + 保留原背景。先花十几分钟验证像不像，再跑全长
@@ -1755,15 +1871,31 @@ export default function Workspace({
 
   const runNode = async (nodeArg: CanvasNodeData): Promise<void> => {
     if (!projectId) return
-    // 生成通道：本地 Tela 服务（ComfyUI 通道已从画布移除）
+    // 同一节点防连点：提交请求在途期间重复点击直接拦截，不并发起第二个任务
+    if (submittingRef.current.has(nodeArg.id)) return toast('该节点正在提交中，请稍候', 'warn')
+    // 后端在线状态只在启动时拉过一次：后端晚于画布启动或中途重启，内存里仍是离线。
+    // 生成前先重新探一次，仍离线再提示，避免用户只看到「后端没启动」
     if (!tela?.online) {
-      return toast(`Tela 后端未连接：${config?.tela.baseUrl ?? ''}（设置 → Tela 后端）`, 'error')
+      try {
+        const s = await window.api.tela.status()
+        useApp.getState().setTelaStatus(s)
+        if (!s.online) {
+          return toast(`Tela 后端未连接：${s.baseUrl ?? config?.tela.baseUrl ?? ''}（设置 → Tela 后端 查看启动状态）`, 'error')
+        }
+      } catch {
+        return toast('Tela 后端未连接：请到「设置 → Tela 后端」查看启动状态', 'error')
+      }
     }
     // 按 id 重新查最新节点（防止面板/撤销后引用陈旧快照）
     const node = nodes.find((n) => n.id === nodeArg.id) ?? nodeArg
+    if (submittingRef.current.has(node.id)) return toast('该节点正在提交中，请稍候', 'warn')
     if (node.status === 'running') return toast('该节点正在生成中，请等当前任务完成', 'warn')
     // 对比节点只负责显示 A/B 两路结果，不产生新内容
     if (node.kind === 'compare') return toast('对比节点不参与生成：接两个结果进来对比即可', 'info')
+    submittingRef.current.add(node.id)
+    const releaseSubmit = (): void => {
+      submittingRef.current.delete(node.id)
+    }
     // 画面辅助预设（风格/构图/光影…）作为后缀追加到用户提示词之后：
     // 用户的主体与族裔描述（如“亚洲人/东亚女性”）优先占住文本编码窗口前段，预设只做风格修饰，不再抢在主体之前。
     const visionSuffix = buildVisionPrefix(node.vision).trim()
@@ -1783,19 +1915,96 @@ export default function Workspace({
     {
       if (
         node.kind !== 'image' &&
+        node.kind !== 'fork' &&
         node.kind !== 'video' &&
         node.kind !== 'config' &&
         node.kind !== 'upscale' &&
         node.kind !== 'swap'
       ) {
+        releaseSubmit()
         return toast('这个节点类型不需要生成', 'info')
+      }
+      // ── fork 引擎图片节点（MOSS-Image / Krea 2）：不管 H3 那套参数，只发底模+家族参数，
+      //    主进程按底模判定家族后直连 fork 引擎（TelaService.runFork）──
+      if (node.kind === 'fork') {
+        const basePrompt = stripPlaceholders(node.image?.prompt ?? '').trim()
+        if (!basePrompt) {
+          releaseSubmit()
+          return toast('请填写提示词', 'warn')
+        }
+        const ckpt = String((node.tela?.recipeParams ?? {})['checkpoint'] ?? '').trim()
+        if (!ckpt) {
+          releaseSubmit()
+          return toast('请先选择底模（MOSS-Image / Qwen-Image 2.1 / Krea 2）', 'warn')
+        }
+        // MOSS 缺 Edit LoRA 不支持改图：旧工程残留 edit 状态也按文生图下发
+        const mossFork = /moss_image/i.test(ckpt.split(/[\\/]/).pop() ?? ckpt)
+        const forkMode: 't2i' | 'edit' = mossFork ? 't2i' : node.tela?.forkMode === 'edit' ? 'edit' : 't2i'
+        // 改图参考图：与 H3 节点同一份 collectRefs（本节点内容 assetPath → 上游连线 → refs → @引用），
+        // 去重、只留图片、上限 8；顺序就是 <image1…N>。面板上取消勾选的（node.refPick）不下发；文生图不传 refs
+        const refAll = collectRefs(node, resources, 8)
+        const kept = (node.refPick ?? []).filter((p) => refAll.includes(p))
+        const refPicked = kept.length ? refAll.filter((p) => kept.includes(p)) : refAll
+        const forkRefs = forkMode === 'edit' ? mergeReferencePaths([], refPicked) : []
+        if (forkMode === 'edit' && !forkRefs.length) {
+          releaseSubmit()
+          return toast('改图需要至少 1 张参考图：素材导入、上游连线，或本节点先出一张图', 'warn')
+        }
+        // 画面辅助：与 H3 同一份 buildVisionPrefix。文生图追加在提示词后面（预设只做风格修饰，
+        // 不抢主体描述的前段窗口）；改图默认不拼——风格句会盖掉「保持原图」的指令，面板里勾了才拼
+        const forkVision = forkMode === 'edit' && node.tela?.visionInEdit !== true ? '' : visionSuffix
+        const forkPrompt = [basePrompt, forkVision].filter(Boolean).join(', ')
+        // 尺寸护栏：面板会把超上限的档位夹掉，但旧工程 / 手改数据可能留着超上限宽高。
+        // 本机实测 krea2 到 2M 就 OOM，这里按家族上限等比缩小再下发，绝不让它点下去才炸
+        const ckptBase = ckpt.split(/[\\/]/).pop() ?? ckpt
+        const capMp = /krea2/i.test(ckptBase) ? 1.5 : 4
+        const rawW = Number(node.tela?.sizeW ?? 1024)
+        const rawH = Number(node.tela?.sizeH ?? 1024)
+        let sendW = rawW
+        let sendH = rawH
+        if (rawW > 0 && rawH > 0 && (rawW * rawH) / 1_000_000 > capMp + 0.02) {
+          const k = Math.sqrt((capMp * 1_000_000) / (rawW * rawH))
+          sendW = Math.max(64, Math.round((rawW * k) / 32) * 32)
+          sendH = Math.max(64, Math.round((rawH * k) / 32) * 32)
+          patchNode(node.id, { tela: { ...(node.tela ?? {}), sizeW: sendW, sizeH: sendH } })
+          toast(`本机 ${capMp}M 上限：宽高从 ${rawW}×${rawH} 降到 ${sendW}×${sendH}`, 'warn')
+        }
+        void window.api.promptHistory
+          .add(projectId, { text: basePrompt, nodeId: node.id, kind: 'image' })
+          .catch(() => undefined)
+        try {
+          armGeneration(node.id)
+          const job = (await window.api.tela.generate({
+            projectId,
+            nodeId: node.id,
+            // 走图片通道：主进程见到 fork 家族底模就改道 fork 引擎
+            kind: 'image',
+            prompt: forkPrompt,
+            params: { ...(node.tela ?? {}), sizeW: sendW, sizeH: sendH },
+            refs: forkRefs,
+            title: `MOSS/Krea 图片节点 ${node.seq}`
+          })) as Job
+          jobNodeMap.current.set(job.id, node.id)
+          patchNode(node.id, { jobId: job.id })
+        } catch (e) {
+          patchNode(node.id, { status: 'error', error: cleanApiError(e) })
+        } finally {
+          releaseSubmit()
+        }
+        return
       }
       // ── 人物替换节点：上游图片=角色图（第一张当 role_image）+ 上游视频=引导视频 → /api/generate/swap ──
       if (node.kind === 'swap') {
         const upImgs = resources.filter((r) => r.assetPath && r.kind === 'image')
         const guide = resources.find((r) => r.assetPath && r.kind === 'video')
-        if (!guide?.assetPath) return toast('人物替换需要上游连入一段视频：动作、镜头、背景都取自它', 'warn')
-        if (!upImgs.length) return toast('人物替换需要上游连入角色参考图', 'warn')
+        if (!guide?.assetPath) {
+          releaseSubmit()
+          return toast('人物替换需要上游连入一段视频：动作、镜头、背景都取自它', 'warn')
+        }
+        if (!upImgs.length) {
+          releaseSubmit()
+          return toast('人物替换需要上游连入角色参考图', 'warn')
+        }
         // 主角色排第一（后端把 refs[0] 当 role_image），其余按面板顺序当额外参考；
         // 「哪张是角色、各自什么用途」统一由 swap-roles 判定，面板显示什么就发什么
         const plan = swapRolePlan(node.tela, upImgs)
@@ -1806,6 +2015,7 @@ export default function Workspace({
         const refs = [role.assetPath as string, ...extra.map((r) => r.assetPath as string)].slice(0, 9)
         const swapPrompt = stripPlaceholders(node.video?.prompt ?? '').trim()
         if ((node.tela?.submode ?? 'ref2va') === 'viggle_edit' && !swapPrompt) {
+          releaseSubmit()
           return toast('Viggle 视频编辑模式必须填写编辑指令', 'warn')
         }
         void window.api.promptHistory.add(projectId, { text: swapPrompt, nodeId: node.id, kind: 'video' }).catch(() => undefined)
@@ -1825,14 +2035,19 @@ export default function Workspace({
           jobNodeMap.current.set(job.id, node.id)
           patchNode(node.id, { jobId: job.id })
         } catch (e) {
-          patchNode(node.id, { status: 'error', error: e instanceof Error ? e.message : String(e) })
+          patchNode(node.id, { status: 'error', error: cleanApiError(e) })
+        } finally {
+          releaseSubmit()
         }
         return
       }
       // ── 超分节点：不吃提示词，只把上游的图/视频送去放大（Tela /api/generate/upscale）──
       if (node.kind === 'upscale') {
         const input = resources.find((r) => r.assetPath && (r.kind === 'image' || r.kind === 'video'))?.assetPath
-        if (!input) return toast('超分节点需要上游连入一张图片或一段视频', 'warn')
+        if (!input) {
+          releaseSubmit()
+          return toast('超分节点需要上游连入一张图片或一段视频', 'warn')
+        }
         try {
           armGeneration(node.id)
           const job = (await window.api.tela.generate({
@@ -1847,7 +2062,9 @@ export default function Workspace({
           jobNodeMap.current.set(job.id, node.id)
           patchNode(node.id, { jobId: job.id })
         } catch (e) {
-          patchNode(node.id, { status: 'error', error: e instanceof Error ? e.message : String(e) })
+          patchNode(node.id, { status: 'error', error: cleanApiError(e) })
+        } finally {
+          releaseSubmit()
         }
         return
       }
@@ -1859,7 +2076,10 @@ export default function Workspace({
           : node.kind === 'video'
             ? stripPlaceholders(node.video?.prompt ?? '')
             : (node.text ?? '')
-      if (!rawPrompt.trim()) return toast('请填写提示词', 'warn')
+      if (!rawPrompt.trim()) {
+        releaseSubmit()
+        return toast('请填写提示词', 'warn')
+      }
       // 历史提示词：按项目留一份（上限 9999），面板右上角「历史提示词」可填回
       void window.api.promptHistory.add(projectId, { text: rawPrompt, nodeId: node.id, kind }).catch(() => undefined)
       // 长视频：单窗约 8.7s、硬上限 22.1s。Tela 引擎自己不认 `||`（--prompt 原样进模型），
@@ -1899,9 +2119,11 @@ export default function Workspace({
       const inpaintMask = node.tela?.submode === 'inpaint' ? node.tela?.maskPath : undefined
       if (kind === 'image' && node.tela?.submode === 'inpaint') {
         if (!node.assetPath) {
+          releaseSubmit()
           return toast('局部重绘需要先有节点当前图片，请先生成、导入或选择一张图片。', 'warn')
         }
         if (!inpaintMask) {
+          releaseSubmit()
           return toast('请先点击「涂抹遮罩」并保存涂抹区域，或退出局部重绘后再生成。', 'warn')
         }
       }
@@ -1980,6 +2202,7 @@ export default function Workspace({
         const sub = String((params as { submode?: string }).submode ?? '')
         const wantsMulti = sub === 'multiref' || /<Picture\s*\d+>|<Subject\s*\d+>/i.test(finalPrompt)
         if (wantsMulti && refs.length === 0) {
+          releaseSubmit()
           return toast(
             '多参模式需要参考素材：上游图片还没生成出图片（或没有连入带图片的节点）。请先运行上游资产图节点，生成完成后再回来运行这个视频节点',
             'warn'
@@ -2004,7 +2227,9 @@ export default function Workspace({
         jobNodeMap.current.set(job.id, node.id)
         patchNode(node.id, { jobId: job.id })
       } catch (e) {
-        patchNode(node.id, { status: 'error', error: e instanceof Error ? e.message : String(e) })
+        patchNode(node.id, { status: 'error', error: cleanApiError(e) })
+      } finally {
+        releaseSubmit()
       }
       return
     }
@@ -2536,7 +2761,7 @@ export default function Workspace({
     if (!n) return null
     const cw = areaRef.current?.clientWidth ?? 1000
     const ch = areaRef.current?.clientHeight ?? 800
-    return layoutPanel(n, stateRef.current.view, cw, ch, panelH)
+    return layoutPanel(n, stateRef.current.view, cw, ch, panelH, areaRef.current)
   }, [nodes, selected, panelH])
 
   /** 面板位置跟随画布：直接改 style，不触发 React 渲染，和画布动画同帧对齐 */
@@ -2547,18 +2772,64 @@ export default function Workspace({
     if (!n) return
     const cw = areaRef.current?.clientWidth ?? 1000
     const ch = areaRef.current?.clientHeight ?? 800
-    const lay = layoutPanel(n, view, cw, ch, panelH)
+    const lay = layoutPanel(n, view, cw, ch, panelH, areaRef.current)
     const left = `${lay.left}px`
     const top = `${lay.top}px`
     if (el.style.left !== left) el.style.left = left
     if (el.style.top !== top) el.style.top = top
+    // 记下节点在世界坐标里的真实高度：动画/滚轮那几帧 DOM 还没提交，用它纯算卡片位置，不会落后一帧
+    const mm = nodeCardRect(n, areaRef.current)
+    if (mm && view.k > 0.001) worldHRef.current = { id: n.id, h: mm.h / view.k }
   }, [view, nodes, selected, panelH])
 
-  /** 面板内容高度实测：layout effect 保证绘制前就拿到真实高度，选中瞬间不会有错位帧 */
+  /** 节点自身的渲染高度变了（图片加载完、内容撑开）时也重贴一次卡片，别等状态变化 */
+  useEffect(() => {
+    if (!selected) return
+    const area = areaRef.current
+    const host = area?.querySelector(`[data-node-id="${selected}"]`) as HTMLElement | null
+    const card = (host?.firstElementChild as HTMLElement | null) ?? host
+    const el = panelRef.current
+    if (!card || !el || !area) return
+    const place = (): void => {
+      const n = stateRef.current.nodes.find((x) => x.id === selected)
+      const p = panelRef.current
+      if (!n || !p) return
+      const lay = layoutPanel(n, stateRef.current.view, area.clientWidth, area.clientHeight, panelHRef.current, area)
+      p.style.left = `${lay.left}px`
+      p.style.top = `${lay.top}px`
+    }
+    const ro = new ResizeObserver(place)
+    ro.observe(card)
+    return () => ro.disconnect()
+  }, [selected, nodes])
+
+  /** 按给定 view 立刻把卡片贴到节点下方（纯算，不读 DOM）：缩放/平移/聚焦动画逐帧调用，
+   *  避免「视口已经动了、卡片还停在上一帧」 */
+  const placePanelAt = useCallback((v: { x: number; y: number; k: number }): void => {
+    const el = panelRef.current
+    const id = panelSelRef.current
+    if (!el || !id) return
+    const n = stateRef.current.nodes.find((x) => x.id === id)
+    if (!n) return
+    const m = worldHRef.current
+    const worldH = m.id === n.id && m.h > 0 ? m.h : nodeWorldH(n)
+    const area = areaRef.current
+    const cw = area?.clientWidth ?? 1000
+    const centerX = (n.x + n.w / 2) * v.k + v.x
+    const left = Math.min(Math.max(8, centerX - PANEL_W / 2), Math.max(8, cw - PANEL_W - 8))
+    const top = (n.y + worldH) * v.k + v.y + PANEL_GAP
+    const l = `${left}px`
+    const t = `${top}px`
+    if (el.style.left !== l) el.style.left = l
+    if (el.style.top !== t) el.style.top = t
+  }, [])
+
+  /** 面板内容高度实测（取可视高度：max-h 已经夹住，再拿 scrollHeight 会让聚焦把画布缩得过头）
+   *  layout effect 保证绘制前就拿到真实高度，选中瞬间不会有错位帧 */
   useLayoutEffect(() => {
     const el = panelRef.current
     if (!el) return
-    const sync = (): void => setPanelH(el.scrollHeight)
+    const sync = (): void => setPanelH(el.clientHeight)
     sync()
     const ro = new ResizeObserver(sync)
     ro.observe(el)
@@ -2598,6 +2869,7 @@ export default function Workspace({
       }
       setView(next)
       stateRef.current = { ...stateRef.current, view: next }
+      placePanelAt(next)
       if (p < 1) animRef.current = requestAnimationFrame(step)
       else {
         animRef.current = null
@@ -2621,9 +2893,11 @@ export default function Workspace({
       const ch = el.clientHeight
       const cw = el.clientWidth
       const v = stateRef.current.view
-      const next = focusView(n, v, cw, ch, panelHRef.current)
+      const r0 = nodeCardRect(n, el)
+      const anchor = { wx: n.x + n.w / 2, wy: r0 ? n.y + r0.h / Math.max(v.k, 0.01) : n.y + nodeWorldH(n) }
+      const next = focusView(n, v, cw, ch, panelHRef.current, el)
       if (Math.abs(next.x - v.x) > 1 || Math.abs(next.y - v.y) > 1 || Math.abs(next.k - v.k) > 0.002)
-        animateView(next, { wx: n.x + n.w / 2, wy: n.y + nodeWorldH(n) })
+        animateView(next, anchor)
       // 兜底：图片/chip 撑开高度可能比首帧实测的更高，动画收尾后按真实高度再补一次（无则不动）
       timer = setTimeout(() => {
         const p = panelRef.current
@@ -2631,9 +2905,9 @@ export default function Workspace({
         const limit = el.clientHeight - 4
         if (p.getBoundingClientRect().top - el.getBoundingClientRect().top + p.scrollHeight <= limit) return
         const v2 = stateRef.current.view
-        const next2 = focusView(n, v2, el.clientWidth, el.clientHeight, p.scrollHeight)
+        const next2 = focusView(n, v2, el.clientWidth, el.clientHeight, p.clientHeight, el)
         if (Math.abs(next2.y - v2.y) > 1 || Math.abs(next2.k - v2.k) > 0.002)
-          animateView(next2, { wx: n.x + n.w / 2, wy: n.y + nodeWorldH(n) })
+          animateView(next2, anchor)
       }, 380)
     })
     return () => {
@@ -3021,7 +3295,9 @@ export default function Workspace({
           toast('先选中一个节点再连线', 'warn')
           return
         }
-        const next: NodeKind = n.kind === 'image' ? 'video' : n.kind === 'video' ? (EDITOR_ENABLED ? 'editor' : 'image') : 'image'
+        // fork 节点下游继续接 fork 图片节点（同引擎出图再改），别落到 H3 图片节点上
+        const next: NodeKind =
+          n.kind === 'image' ? 'video' : n.kind === 'video' ? (EDITOR_ENABLED ? 'editor' : 'image') : n.kind === 'fork' ? 'fork' : 'image'
         spawn(next, { x: n.x + n.w + 90, y: n.y }, { from: n.id, side: 'right' })
         return
       }

@@ -7,6 +7,7 @@ export type AddableKind =
   | 'script'
   | 'image'
   | 'video'
+  | 'fork'
   | 'compare'
   | 'swap'
   | 'editor'
@@ -17,7 +18,9 @@ export type AddableKind =
 const ITEMS: Array<{ kind: AddableKind; icon: string; label: string; badge?: string; badgeTone?: 'new' | 'h3'; sub?: boolean }> = [
   { kind: 'text', icon: 'chat', label: '文本' },
   { kind: 'script', icon: 'film', label: '脚本', sub: true },
-  { kind: 'image', icon: 'image', label: '图片' },
+  { kind: 'image', icon: 'image', label: '图片（H3）' },
+  // MOSS-Image / Krea 2 走 fork 引擎直连，参数体系与 H3 完全不同，单独一种节点，避免两套配置挤在一个面板里
+  { kind: 'fork', icon: 'sparkle', label: '图片（MOSS/Qwen/Krea）', badge: 'NEW', badgeTone: 'new' },
   { kind: 'video', icon: 'video', label: '视频', badge: 'New 本地 H3', badgeTone: 'h3' },
   { kind: 'compare', icon: 'layers', label: '对比（A/B）', badge: 'NEW', badgeTone: 'new' },
   { kind: 'swap', icon: 'wand', label: '人物替换', badge: 'NEW', badgeTone: 'new' },

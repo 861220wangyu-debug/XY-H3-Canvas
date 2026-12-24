@@ -6,6 +6,38 @@ import { resolveOutputDir } from './outputDir'
 
 const crypto = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
 
+const sleepSync = (ms: number): void => {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      /* 兜底忙等 */
+    }
+  }
+}
+
+/**
+ * 落盘重试。Windows 上 jobs.json / canvas.json 可能被外部进程短暂持有（杀软扫描、同步盘、备份工具、
+ * 其它进程以 FileShare.Read 打开），此时 writeFileSync 抛 EPERM/EBUSY/EACCES，整次提交会被打回失败。
+ * 这类锁都是瞬时的：短退避重试；磁盘满、路径非法等非锁错误照旧立刻抛。
+ */
+function writeTextRetry(file: string, text: string, attempts = 6): void {
+  let lastErr: unknown
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.writeFileSync(file, text, 'utf8')
+      return
+    } catch (e) {
+      lastErr = e
+      const code = (e as NodeJS.ErrnoException).code
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw e
+      sleepSync(25 * (i + 1))
+    }
+  }
+  throw lastErr
+}
+
 export class Repo {
   root: string
   private projectsFile: string
@@ -38,7 +70,7 @@ export class Repo {
     } catch {
       // 备份失败不挡主写入
     }
-    fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8')
+    writeTextRetry(file, JSON.stringify(data, null, 2))
   }
 
   projectDir(id: string): string {

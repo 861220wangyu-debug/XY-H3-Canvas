@@ -1,5 +1,7 @@
 import path from 'node:path'
-import { existsSync } from 'node:fs'
+import { app } from 'electron'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import type { TelaEvent, TelaGenerateArgs } from '@shared/ipc'
 import type { Asset, BackendStatus, Job, NodeGen } from '@shared/types'
 import type { TelaCaps } from '@shared/tela'
@@ -15,6 +17,14 @@ import {
   type RefBundle
 } from './mapping'
 import { hudToPng, kittyToPng, type HudImage } from './preview'
+import {
+  detectForkFamily,
+  forkEnginePath,
+  listForkModelFiles,
+  runForkImage,
+  type ForkFamily,
+  type ModelFileGroups
+} from './forkImage'
 import type { Repo } from '../repo'
 
 const uid = (prefix: string): string => `${prefix}_${Math.random().toString(36).slice(2, 10)}`
@@ -25,9 +35,10 @@ function explainTaskError(jobKind: string | undefined, raw: string): string {
 
   const stage = /image/i.test(jobKind || '') ? '高清图片解码/保存' : '视频解码、封装或长帧缓冲'
   return [
-    `主机内存（RAM）安全余量不足，拦截发生在${stage}阶段；这不是显存（VRAM）不足，也通常不是提示词或 LoRA 参数错误。`,
-    '请重启 Tela 后端或画布以释放连续生成后的缓存，并关闭其他占内存程序；仍失败时降低分辨率、缩短时长或减少帧数。',
-    '16GB 内存机型可在 Tela 设置的「引擎性能」中把主机内存预算设为 12gb，并将溢出目录指到剩余空间充足的 SSD；该设置不会增加物理内存，可能变慢。',
+    `主机内存（RAM）安全余量不足，拦截发生在${stage}阶段；这不是显存（VRAM）不足，也通常不是提示词、LoRA 或模型文件错误。`,
+    '同一组参数此前能成功、现在失败，通常是连续生成后的缓存、其他程序占用或当前可用物理内存下降，不是参数必然不兼容。',
+    '先重启 Tela 后端或画布释放生成进程缓存，并关闭浏览器、短视频、聊天软件等后台；Tela「引擎性能」的系统内存模式建议保持 auto，不要在 16GB 机型强制设为 15GB。',
+    '溢出目录只能增加磁盘缓冲，不能替代物理内存；仍失败时降低图片百万像素/分辨率，视频则缩短时长、减少帧数或降低分辨率。',
     `引擎原始信息：${message}`
   ].join('\n')
 }
@@ -37,6 +48,10 @@ export interface TelaRuntimeConfig {
   pollMs: number
   timeoutMs: number
   engineCli?: GlobalEngineCli
+  /** Tela 安装根（fork 引擎在 <root>/fork 下）；未安装时返回 null */
+  forkRoot?: () => string | null
+  /** 模型目录（fork 引擎直连时用它找 checkpoint / 文本编码器 / VAE） */
+  modelsDir?: string
 }
 
 /**
@@ -45,6 +60,8 @@ export interface TelaRuntimeConfig {
  */
 export class TelaService {
   private timers = new Map<string, NodeJS.Timeout>()
+  /** fork 引擎（MOSS / Qwen-Image / Krea 2）直连任务：取消靠 AbortController 结束子进程 */
+  private forkJobs = new Map<string, AbortController>()
   private streamOff: (() => void) | null = null
   private lastPreviewAt = 0
   /** 与「设置 → 实时预览解码」同一份 Studio 配置（/api/status 的 config.preview_mode），不另设工作台预览档位 */
@@ -301,6 +318,28 @@ export class TelaService {
     // 未显式给的采样参数仍用全局默认；空字符串 lora 代表不套
     if (!raw.lora) gen.lora = ''
 
+    // fork 引擎家族（MOSS-Image / Qwen-Image 2.1 / Krea 2）：官方 Studio 没有这些家族的编译入口，
+    // 且图片管线会固定注入 --image-vae（三族白名单不收），所以这里绕过 Studio 直连引擎跑 CLI。
+    const forkFamily = args.kind === 'image' ? detectForkFamily(this.pickedCheckpoint(gen)) : null
+
+    // 防重复提交：两个判断都在创建新 Job 之前完成，不造出立刻失败的脏 job。
+    // 同一节点已有 running/queued 任务 → 拦下，带上 job id 和处置方式
+    const nodeBusy = this.repo
+      .listJobs()
+      .find((j) => j.nodeId === args.nodeId && (j.status === 'running' || j.status === 'queued'))
+    if (nodeBusy) {
+      throw new Error(`该节点已有任务在跑（任务 ${nodeBusy.id}，状态 ${nodeBusy.status}），请等它完成或先点停止后再生成。`)
+    }
+    // fork 引擎每个子进程都要加载约 9GB 模型，本机 12G 显存 / 16G 内存不能同时起两个。
+    // 必须连同 queued 一起拦：createJob 后到置 running 之间还有 modelsDir / refs 上传的异步窗口，
+    // 只查 running 会让第二个进程在这期间放行。
+    const forkRunning = this.repo
+      .listJobs()
+      .find((j) => j.local === true && (j.status === 'running' || j.status === 'queued'))
+    if (forkRunning) {
+      throw new Error(`已有 fork 图片任务在跑（任务 ${forkRunning.id}），等它完成或先点停止；不要同时起多个 fork 子进程。`)
+    }
+
     // spark-reblock-reuse 是 tela v0.5.20 才认的参数。低版本引擎收到会当成未知开关，
     // 表现为「跑完但结果没变」，所以这里按能力位先判一次：没这个位就当没填。
     if (gen.sparkReblockReuse) {
@@ -326,6 +365,7 @@ export class TelaService {
       nodeId: args.nodeId,
       backend: 'tela',
       projectId: args.projectId,
+      local: !!forkFamily,
       status: 'queued',
       prompt: args.prompt,
       negative: gen.negative,
@@ -343,6 +383,13 @@ export class TelaService {
 
     void (async () => {
       try {
+        // fork 分支复用上面提交前算好的 forkFamily（不重复检测底模）；官方 Studio 没有这三族入口，
+        // 且图片管线会固定注入 --image-vae（三族白名单不收），所以这里绕过 Studio 直连引擎跑 CLI。
+        if (forkFamily) {
+          await this.runFork(job, gen, args, forkFamily)
+          return
+        }
+
         if ((args.kind === 'image' || args.kind === 'video') && gen.submode === 'inpaint') {
           const canvasPath = args.canvasPath?.trim()
           const maskPath = args.maskPath?.trim()
@@ -389,6 +436,227 @@ export class TelaService {
     })()
 
     return job
+  }
+
+  /** 图片节点选中的底模：专家参数落在 recipeParams.checkpoint，兜底读节点级同名字段 */
+  private pickedCheckpoint(gen: NodeGen): string {
+    const fromRecipe = gen.recipeParams?.['checkpoint']
+    const raw =
+      typeof fromRecipe === 'string' ? fromRecipe : (gen as unknown as Record<string, unknown>)['checkpoint']
+    return String(raw ?? '').trim()
+  }
+
+  /**
+   * fork 引擎直连：自己拼 CLI、自己收产物，不经 Studio。
+   * 这样 MOSS-Image / Qwen-Image 2.1 / Krea 2 才能用上（Studio 的图片管线会把这三族拒收的 --image-vae 塞进去）。
+   */
+  private async runFork(job: Job, gen: NodeGen, args: TelaGenerateArgs, family: ForkFamily): Promise<void> {
+    const cfg = this.runtime()
+    const root = cfg.forkRoot?.() ?? null
+    const exe = forkEnginePath(root)
+    if (!exe) {
+      throw new Error(
+        '没有找到 fork 引擎（应为 <Tela 目录>\\fork\\bin\\tela.exe）。MOSS-Image / Qwen-Image 2.1 / Krea 2 只有 fork 版 tela 支持，官方 tela.exe 里没有这三族。'
+      )
+    }
+    const modelsDir = await this.modelsDir()
+    if (!modelsDir) throw new Error('还没有配置模型目录，fork 引擎找不到模型文件（设置 → Tela 后端 → 模型目录）')
+
+    // 参考图改图：只接图片扩展名（引擎参考图不认 gif），顺序即 <image1..N>。
+    // MOSS 缺自带 Edit LoRA，supportsRef=false 的家族直接抛错。
+    const IMG_RE = /\.(png|jpe?g|webp|bmp)$/i
+    const allRefs = (args.refs ?? []).filter(Boolean)
+    const imageRefs = allRefs.filter((p) => IMG_RE.test(p))
+    // 被扩展名过滤掉的素材（视频 / gif 等）单独提示，别让用户以为已经生效
+    for (const p of allRefs.filter((p) => !IMG_RE.test(p))) {
+      this.notice(`非图片参考已忽略：${path.basename(p)}`)
+    }
+    if (imageRefs.length && !family.supportsRef) {
+      throw new Error(
+        family.id === 'moss'
+          ? 'MOSS 改图需要自带 Edit LoRA（本机缺 moss_image_edit_lora_rank_64_bf16.safetensors），不支持参考图改图；请改用 Qwen-Image 2.1 / Krea 2，或切回文生图。'
+          : `${family.label} 暂不支持参考图改图，请改用 Qwen-Image 2.1 / Krea 2，或切回文生图。`
+      )
+    }
+        // 含非 ASCII 的路径引擎直接读不了（实测 E:/TWY画布/… no such reference image），统一上传换成 ASCII 路径
+    const resolvedRefs: string[] = []
+    for (const p of imageRefs) {
+      if (/[^\x00-\x7F]/.test(p)) {
+        let upPath = ''
+        try {
+          const up = await this.client.upload(p)
+          upPath = up.path
+        } catch {
+          /* 上传失败或返回空 path 都落到下面统一抛错 */
+        }
+        // 上传返回空 path 时不能把中文原路径继续交给引擎，否则必失败
+        if (!upPath) {
+          throw new Error('参考图路径含中文/非 ASCII 字符，引擎直接读不了；上传到 Tela 也失败了，请把参考图放到英文目录后再生成，或确认 Tela 后端在线。')
+        }
+        resolvedRefs.push(upPath)
+      } else {
+        resolvedRefs.push(p)
+      }
+    }
+    const checkpoint = this.pickedCheckpoint(gen)
+    const projectId = args.projectId ?? job.projectId ?? ''
+    const controller = new AbortController()
+    this.forkJobs.set(job.id, controller)
+    this.repo.updateJob(job.id, {
+      status: 'running',
+      progress: { value: 0.06, max: 1 },
+      // 实际下发的参考图落盘存证（顺序即 --ref 顺序），面板/日志/排查都能对上
+      ...(resolvedRefs.length ? { refs: resolvedRefs } : {}),
+      log: [`${family.label}（fork 引擎）启动`]
+    })
+    this.emit({
+      jobId: job.id,
+      nodeId: job.nodeId ?? '',
+      type: 'progress',
+      progress: 0.06,
+      message: `${family.label}（fork 引擎）加载模型`
+    })
+
+    // 看门狗：onLog / onProgress 都刷新最后输出时间；连续 15 分钟无任何输出（显存/内存不足被系统挂起、
+    // 模型加载卡死等）就 abort 结束子进程并按 fail 落失败。定时器在 finally 里清掉，不泄漏。
+    let lastOutputAt = Date.now()
+    let timedOut = false
+    const watchdog = setInterval(() => {
+      // 超时后子进程往往卡死不退、close 迟迟不来，finally 清不掉定时器；
+      // 这里守住只落一次失败，避免 interval 每 60 秒反复 updateJob + emit failed 刷屏
+      if (timedOut) return
+      if (Date.now() - lastOutputAt > 15 * 60_000) {
+        timedOut = true
+        this.fail(
+          job,
+          new Error(
+            'fork 引擎连续 15 分钟无任何输出：可能是显存/内存不足、进程被系统挂起或模型加载卡死，子进程正在结束。请关闭其他占用显存/内存的程序后重新生成。'
+          )
+        )
+        controller.abort()
+      }
+    }, 60_000)
+
+    // 多 LoRA：优先 gen.loras 数组，旧工程的单值 lora 当一行；MOSS 分支不实现社区 LoRA，整组忽略
+    const loraRows = (
+      Array.isArray(gen.loras) && gen.loras.length
+        ? gen.loras.map((r) => ({ file: String(r?.file ?? '').trim(), strength: Number(r?.strength ?? 1) }))
+        : String(gen.lora ?? '').trim()
+          ? [{ file: String(gen.lora).trim(), strength: Number(gen.loraStrength ?? 1) }]
+          : []
+    )
+      .filter((r) => r.file)
+      .slice(0, 4)
+    let loraFile = loraRows[0]?.file ?? ''
+    let loras = loraRows
+    if (family.id === 'moss' && loras.length) {
+      const names = loras.map((r) => path.basename(r.file)).join('、')
+      this.notice(`MOSS 分支不实现社区 LoRA，本次已忽略 ${names}`)
+      this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'logline', line: `[fork] MOSS 分支不实现社区 LoRA，本次已忽略 ${names}` })
+      loraFile = ''
+      loras = []
+    }
+
+    try {
+      const png = await runForkImage({
+        exe,
+        modelsDir,
+        family,
+        checkpoint,
+        prompt: args.prompt,
+        width: Number(gen.sizeW ?? 0) || 1024,
+        height: Number(gen.sizeH ?? 0) || 1024,
+        seed: Number(gen.seed ?? -1),
+        steps: gen.steps,
+        cfg: gen.cfg,
+        negativePrompt: gen.negative,
+        accelerate: gen.accelerate !== false,
+        assetsDir: path.join(root as string, 'fork', 'assets'),
+        workDir: path.join(tmpdir(), 'h3-fork-image'),
+        // 图片节点自己选的 LoRA / VAE / 文本编码器：fork 家族的文件才生效（见 runForkImage 的家族判定）
+        lora: loraFile,
+        loras,
+        // 参考图改图（Qwen/Krea）；空数组＝纯文生图，命令行不下发 --ref
+        refs: resolvedRefs,
+        // lora_down/up 命名的 LoRA 转成引擎认的 lora_A/B，缓存放用户数据目录（别写进安装目录或系统盘临时区）
+        cacheDir: path.join(app.getPath('userData'), 'fork-lora-cache'),
+        textEncoder: String(
+          gen.recipeParams?.['text_encoder'] ?? (gen as unknown as Record<string, unknown>)['textEncoder'] ?? ''
+        ).trim(),
+        vae: String(
+          gen.recipeParams?.['image_vae'] ?? gen.recipeParams?.['vae'] ?? (gen as unknown as Record<string, unknown>)['imageVae'] ?? ''
+        ).trim(),
+        onLog: (line) => {
+          lastOutputAt = Date.now()
+          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'logline', line: `[fork] ${line}` })
+        },
+        onProgress: (value, message) => {
+          lastOutputAt = Date.now()
+          this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 } })
+          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message })
+        },
+        signal: controller.signal
+      })
+      const asset = this.repo.saveBuffer(projectId, readFileSync(png), '.png', {
+        kind: 'image',
+        prompt: args.prompt,
+        negativePrompt: gen.negative,
+        model: checkpoint,
+        seed: Number(gen.seed ?? -1),
+        source: 'tela',
+        fileNameHint: path.basename(png),
+        meta: { forkFamily: family.id, checkpoint }
+      })
+      this.repo.updateJob(job.id, {
+        status: 'succeeded',
+        progress: { value: 1, max: 1 },
+        assetIds: [asset.id],
+        resultPaths: [asset.filePath],
+        elapsedSec: Math.round((Date.now() - job.createdAt) / 1000)
+      })
+      this.emit({
+        jobId: job.id,
+        nodeId: job.nodeId ?? '',
+        type: 'succeeded',
+        progress: 1,
+        assetPaths: [asset.filePath],
+        elapsedSec: Math.round((Date.now() - job.createdAt) / 1000)
+      })
+      // fork 产出不进 Studio 历史，产物文件留给画布引用即可
+      try {
+        unlinkSync(png)
+      } catch {
+        /* 临时文件删不掉不影响结果 */
+      }
+    } catch (e) {
+      // 看门狗已落失败（timedOut），或已到终态（取消 / 成功）：abort 后这里只会收到「任务已取消」，
+      // 别再二次 fail 覆盖终态；只有既没超时、也没到终态的错误才向上抛给 submit 的 catch。
+      const latest = this.repo.listJobs().find((j) => j.id === job.id)
+      if (latest?.status !== 'canceled' && latest?.status !== 'succeeded' && !timedOut) throw e
+    } finally {
+      clearInterval(watchdog)
+      this.forkJobs.delete(job.id)
+    }
+  }
+
+  /** 画布可选的 fork 家族底模（MOSS-Image / Qwen-Image 2.1 / Krea 2），用于注入图片节点的底模清单 */
+  async forkModelFiles(): Promise<ModelFileGroups> {
+    const modelsDir = await this.modelsDir()
+    return modelsDir
+      ? listForkModelFiles(modelsDir)
+      : { checkpoints: [], loras: [], vaes: [], textEncoders: [] }
+  }
+
+  /** fork 引擎要的模型目录：优先画布设置里记的，没记就用 Studio 的 models_dir（与引擎共用一份模型） */
+  private async modelsDir(): Promise<string> {
+    const own = (this.runtime().modelsDir || '').trim()
+    if (own) return own
+    try {
+      const s = await this.client.status()
+      return String(s.config?.['models_dir'] ?? '').trim()
+    } catch {
+      return ''
+    }
   }
 
   private async prepareRefs(args: TelaGenerateArgs, gen: NodeGen): Promise<RefBundle> {
@@ -498,6 +766,12 @@ export class TelaService {
   private fail(job: Job, e: unknown): void {
     const raw = e instanceof Error ? e.message : String(e)
     const msg = explainTaskError(job.kind, raw)
+    // 已到终态（主动取消 / 已成功）：不再覆盖状态、不重复弹失败事件，只在日志补一行便于排查
+    const latest = this.repo.listJobs().find((j) => j.id === job.id)
+    if (latest?.status === 'canceled' || latest?.status === 'succeeded') {
+      this.repo.updateJob(job.id, { log: [...(latest.log ?? job.log), `终态后忽略的失败：${msg}`] })
+      return
+    }
     this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [...job.log, msg] })
     this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
   }
@@ -726,6 +1000,15 @@ export class TelaService {
         this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'succeeded', progress: 1, assetPaths: job.resultPaths || [], elapsedSec: typeof job.elapsedSec === 'number' ? job.elapsedSec : undefined })
         continue
       }
+      // fork 本地子进程任务不经 Studio 队列、没有 remoteId：重启后子进程已随画布退出，不查远端
+      if (job.local) {
+        const latest = this.repo.listJobs().find((j) => j.id === job.id)
+        if (latest?.status === 'canceled' || latest?.status === 'succeeded') continue
+        const msg = '应用重启时 fork 任务中断（本地子进程已随画布退出），请重新生成'
+        this.repo.updateJob(job.id, { status: 'failed', error: msg })
+        this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
+        continue
+      }
       // 没拿到远端 id（提交中途被打断）→ 直接失败
       if (!rid) {
         this.repo.updateJob(job.id, { status: 'failed', error: '应用重启时任务中断（未进入后端队列）' })
@@ -790,6 +1073,16 @@ export class TelaService {
   }
 
   async cancel(jobId: string): Promise<{ ok: boolean; reason?: string }> {
+    // fork 引擎任务没有远端 id，取消就是结束子进程
+    const forkCtl = this.forkJobs.get(jobId)
+    if (forkCtl) {
+      forkCtl.abort()
+      this.forkJobs.delete(jobId)
+      const nodeId = this.repo.listJobs().find((j) => j.id === jobId)?.nodeId ?? ''
+      this.repo.updateJob(jobId, { status: 'canceled', error: '已取消' })
+      this.emit({ jobId, nodeId, type: 'canceled', error: '已取消' })
+      return { ok: true }
+    }
     const job = this.repo.listJobs().find((j) => j.id === jobId)
     if (!job?.remoteId) return { ok: false, reason: '任务还没有远端 id' }
     const res = await this.client.cancel(job.remoteId)
@@ -813,6 +1106,9 @@ export class TelaService {
   dispose(): void {
     for (const t of this.timers.values()) clearTimeout(t)
     this.timers.clear()
+    // 关窗时结束所有 fork 子进程，不留孤儿 tela.exe
+    for (const ctl of this.forkJobs.values()) ctl.abort()
+    this.forkJobs.clear()
     this.streamOff?.()
     this.streamOff = null
   }

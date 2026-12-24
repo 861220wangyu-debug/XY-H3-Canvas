@@ -149,6 +149,8 @@ export function TelaTab(): JSX.Element {
     : undefined
   const rangeHint = `范围 ${presets?.min_custom_gb ?? '?'} ~ ${presets?.max_custom_gb ?? '?'} GB`
   const ramHint = ramTotal ? `本机 ${ramTotal}GB · 可用 ${ramAvail}GB` : undefined
+  const ramNearPhysical =
+    !!perf && perf.ramMode === 'custom' && ramTotal > 0 && perf.ramGb >= ramTotal - 1
 
   const pickModelsDir = async (): Promise<void> => {
     const dir = await window.api.system.pickDirectory()
@@ -614,6 +616,12 @@ export function TelaTab(): JSX.Element {
                 </Button>
               </div>
             </div>
+
+            {ramNearPhysical && (
+              <div className="mt-2 text-[10.5px] leading-relaxed text-amber-300/90">
+                手动内存上限已接近物理内存总量，Tela 解码阶段可能因系统预留不足而中止；16GB 机型建议切回 auto，并把溢出目录放在剩余空间充足的 SSD。
+              </div>
+            )}
 
             <div className="mt-3 grid grid-cols-3 gap-3">
               <Field label="Qwen3-VL 文本编码精度" hint="通用选 w4a8；50 系可用 nvfp4 系" className="col-span-2">

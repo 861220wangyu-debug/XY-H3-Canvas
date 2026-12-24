@@ -41,9 +41,9 @@ function LoraThumb({ absPath, name }: { absPath?: string; name: string }): JSX.E
   if (!candidates.length) {
     return (
       <div className="flex h-32 items-center justify-center px-2 text-center text-[10.5px] leading-relaxed text-white/30">
-        该选项不是扫描到的 LoRA 文件
+        该选项没有缩略图信息
         <br />
-        （配方别名 / 未安装），没有缩略图
+        （清单没带路径，或不是扫描到的 LoRA 文件）
       </div>
     )
   }

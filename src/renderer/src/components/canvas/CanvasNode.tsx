@@ -10,6 +10,8 @@ export type NodeKind =
   | 'text'
   | 'script'
   | 'image'
+  /** fork 引擎图片节点：MOSS-Image / Krea 2（独立参数体系，不走 H3 那套） */
+  | 'fork'
   | 'video'
   /** 历史类型：3D 导演台已从项目移除，仅用于兼容老画布里的残留节点 */
   | 'director'
@@ -50,6 +52,8 @@ export interface CanvasNodeData {
   vision?: Record<string, string | undefined>
   /** 节点级参考图（本地绝对路径） */
   refs?: string[]
+  /** 改图参考图里被取消勾选之外的保留集合（绝对路径）；空 = 全选 collectRefs 的结果 */
+  refPick?: string[]
   /** 提示词 @ 引用的 chip 列表（按出现顺序，与 {{Image N}} 占位符一一对应） */
   mentions?: Array<{ nodeId: string; type: 'image' | 'video' | 'audio' | 'text'; label: string; path?: string }>
   /** 最近一次提交的 ComfyUI 任务 id（重启后对账用） */
@@ -84,6 +88,7 @@ export const KIND_META: Record<NodeKind, { icon: string; label: string; ratio: n
   text: { icon: 'chat', label: '文本节点', ratio: 0.62, width: 320 },
   script: { icon: 'film', label: '脚本节点', ratio: 0.62, width: 320 },
   image: { icon: 'image', label: '图片节点', ratio: 9 / 16, width: 340 },
+  fork: { icon: 'sparkle', label: 'MOSS/Krea 图片', ratio: 1, width: 340 },
   video: { icon: 'video', label: '视频节点', ratio: 9 / 16, width: 340 },
   director: { icon: 'compass', label: '导演台（已移除）', ratio: 0.78, width: 360 },
   editor: { icon: 'scissors', label: '剪辑器', ratio: 0.62, width: 320 },
@@ -157,7 +162,12 @@ function NodeCardBase({
   // 框体跟随所选画幅：生成中/排队中，或还没有真实产物尺寸（assetWidth/Height 缺失）时，
   // 按画布统一「最长边 340」规则定框（9:16 → 191×340、16:9 → 340×191），
   // 与加载归一化后的已生成节点同尺寸；不再出现 340×604 长条导致节点忽大忽小。
-  const mediaLike = node.kind === 'image' || node.kind === 'video' || node.kind === 'swap' || node.kind === 'upscale'
+  const mediaLike =
+    node.kind === 'image' ||
+    node.kind === 'fork' ||
+    node.kind === 'video' ||
+    node.kind === 'swap' ||
+    node.kind === 'upscale'
   const aspectPair = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(node.tela?.aspect ?? ''))
   if (mediaLike && aspectPair) {
     const aw = Number(aspectPair[1])
@@ -496,6 +506,7 @@ function Handle({
 
 function EmptyPlaceholder({ kind }: { kind: NodeKind }): JSX.Element {
   const tries: Record<string, Array<{ icon: string; label: string }>> = {
+    fork: [{ icon: 'sparkle', label: '选底模 → 写提示词 → 生成' }],
     image: [
       { icon: 'upload', label: '图生图' },
       { icon: 'image', label: '图片高清' }

@@ -57,7 +57,7 @@ export function checkCanvas(nodes: CanvasNodeData[], edges: CanvasEdge[]): Canva
     }
 
     if (n.kind === 'video' && n.tela?.submode === 'multiref') {
-      const withMedia = inList.filter((u) => (u.kind === 'image' || u.kind === 'video') && u.assetPath)
+      const withMedia = inList.filter((u) => (u.kind === 'image' || u.kind === 'fork' || u.kind === 'video') && u.assetPath)
       if (!withMedia.length) {
         issues.push({ level: 'warn', nodeId: n.id, label, text: '子模式是 multiref，但上游没有已出图的素材', hint: '先跑出参考图并连到本节点，否则会退化成纯文生' })
       }
@@ -73,7 +73,7 @@ export function checkCanvas(nodes: CanvasNodeData[], edges: CanvasEdge[]): Canva
 
     if (n.kind === 'swap') {
       const videoIn = inList.find((u) => u.kind === 'video' && u.assetPath)
-      const imageIn = inList.find((u) => u.kind === 'image' && u.assetPath)
+      const imageIn = inList.find((u) => (u.kind === 'image' || u.kind === 'fork') && u.assetPath)
       if (!videoIn) {
         issues.push({ level: 'error', nodeId: n.id, label, text: '人物替换缺原视频：换人的动作和镜头全部取自它', hint: '把提供动作的视频节点连到本节点' })
       }
@@ -92,7 +92,7 @@ export function checkCanvas(nodes: CanvasNodeData[], edges: CanvasEdge[]): Canva
       issues.push({ level: 'info', nodeId: n.id, label, text: '素材尺寸没探到，节点比例可能不对', hint: '重新拖入素材或让 Agent 修一下尺寸' })
     }
 
-    if (n.kind === 'image' || n.kind === 'video') {
+    if (n.kind === 'image' || n.kind === 'fork' || n.kind === 'video') {
       if (n.tela?.aspect) aspects.add(n.tela.aspect)
     }
   }

@@ -517,6 +517,19 @@ export interface TelaScan {
   ready_for_latent_upscaler?: boolean
   ready_for_controlnet?: boolean
   search_roots?: Array<{ path?: string; exists?: boolean }>
+  /**
+   * fork 引擎（MOSS-Image / Qwen-Image 2.1 / Krea 2）的专用清单。
+   * 单独一栏、不并进上面那几组：H3 图片/视频节点只该看到 H3 自己的模型，
+   * fork 节点也只该看到自己三族，混在一起两边都不好找。
+   */
+  fork?: {
+    checkpoints: string[]
+    loras: string[]
+    vaes: string[]
+    textEncoders: string[]
+    /** 底模体检结果：实际精度（int8/bf16/fp16/fp8）与能不能跑，界面据此禁用并给原因 */
+    checkpointInfo?: Array<{ file: string; family: string; format: string; ok: boolean; reason?: string }>
+  }
   core_ready?: boolean
   ready_for_video?: boolean
   ready_for_image?: boolean

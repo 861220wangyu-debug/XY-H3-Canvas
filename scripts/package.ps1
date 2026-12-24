@@ -138,6 +138,18 @@ if (-not (Test-Path -LiteralPath $bundledFfmpeg) -or -not (Test-Path -LiteralPat
 }
 Write-Host "  · Studio 文件来自官方 $StudioTag zip；引擎 bin/assets/presets 来自 $EngineTag；内置 FFmpeg/FFprobe 已校验"
 
+# fork 引擎（MOSS-Image / Qwen-Image 2.1 / Krea 2）：官方 tela release 里没有这三族，
+# 所以单独带一份 fork 版，放在 tela\fork（官方引擎更新只替换 tela\bin|assets|presets，不会覆盖它）。
+# 画布侧 src/main/tela/forkImage.ts 按 <tela>\fork\bin\tela.exe 直连调用。
+$forkSrc = Join-Path $telaRoot 'fork'
+if (Test-Path (Join-Path $forkSrc 'bin\tela.exe')) {
+  Copy-Item $forkSrc (Join-Path $telaDist 'fork') -Recurse -Force
+  $forkTok = @('qwen35-tokenizer', 'qwen3vl-tokenizer') | Where-Object { Test-Path (Join-Path $telaDist "fork\assets\$_") }
+  Write-Host "  · fork 引擎已随包：tela\fork（tokenizer：$($forkTok -join ', ')）"
+} else {
+  Write-Warning "未找到 $forkSrc\bin\tela.exe：本次发行包不含 MOSS-Image / Qwen-Image 2.1 / Krea 2 图片能力"
+}
+
 # 配置模板：保留作者调优过的档位，但清空与本机绑定的值（models_dir 各人不同；API Key 不能随包分发）
 # 注意：studio_config.json 不在 Studio 签名清单里，属于用户配置；安装器升级时会保留用户已有的一份
 $srcCfg = Join-Path $telaRoot 'studio_config.json'

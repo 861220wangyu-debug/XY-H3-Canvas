@@ -22,3 +22,7 @@ vendor/**/node_modules/
 vendor/**/dist/
 vendor/*.zip
 vendor/director-desk/
+
+# 本地回滚备份与自动化验证脚本/截图
+_rollback/
+_verify/
