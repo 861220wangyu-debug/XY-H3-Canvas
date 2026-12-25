@@ -73,6 +73,8 @@ export class TelaService {
   /** 当前任务预览画质护栏：只允许清晰度不下降；kitty 真帧出现后禁止回退到 ANSI HUD 字符画 */
   private previewQuality = { jobId: '', nodeId: '', area: 0, kitty: false }
   private logSubs = 0
+  /** fork 引擎日志尾部：日志面板打开时通过 logsFull 补回启动/心跳行（Tela 自己的日志文件不收录 fork 引擎） */
+  private forkLogLines: string[] = []
   /** 任务未指定画幅时，用首帧比例锁定预览取景 */
   private ratioLock: number | undefined
   /**
@@ -205,6 +207,11 @@ export class TelaService {
       preview: `data:image/png;base64,${img.png.toString('base64')}`,
       previewSize: { w: img.width, h: img.height }
     })
+  }
+
+  /** 日志面板打开时取回最近的 fork 引擎日志（避免中途打开面板时看不到已经发生的启动/心跳行） */
+  recentForkLogs(): string[] {
+    return this.forkLogLines.slice(-300)
   }
 
   /** 日志面板打开时保活流；关闭后若没有任务则断开 */
@@ -462,41 +469,62 @@ export class TelaService {
     const modelsDir = await this.modelsDir()
     if (!modelsDir) throw new Error('还没有配置模型目录，fork 引擎找不到模型文件（设置 → Tela 后端 → 模型目录）')
 
-    // 参考图改图：只接图片扩展名（引擎参考图不认 gif），顺序即 <image1..N>。
-    // MOSS 缺自带 Edit LoRA，supportsRef=false 的家族直接抛错。
+    // 生成模式：局部重绘（inpaint）用 --canvas/--mask/--denoise；参考改图（edit）用 --ref；其余纯文生图
+    const forkMode: 't2i' | 'edit' | 'inpaint' =
+      gen.forkMode === 'inpaint' || !!args.canvasPath || !!args.maskPath
+        ? 'inpaint'
+        : gen.forkMode === 'edit'
+          ? 'edit'
+          : 't2i'
     const IMG_RE = /\.(png|jpe?g|webp|bmp)$/i
-    const allRefs = (args.refs ?? []).filter(Boolean)
-    const imageRefs = allRefs.filter((p) => IMG_RE.test(p))
+    const allRefs = forkMode === 'inpaint' ? [] : (args.refs ?? []).filter(Boolean)
+    let imageRefs = allRefs.filter((p) => IMG_RE.test(p))
     // 被扩展名过滤掉的素材（视频 / gif 等）单独提示，别让用户以为已经生效
     for (const p of allRefs.filter((p) => !IMG_RE.test(p))) {
       this.notice(`非图片参考已忽略：${path.basename(p)}`)
     }
     if (imageRefs.length && !family.supportsRef) {
-      throw new Error(
-        family.id === 'moss'
-          ? 'MOSS 改图需要自带 Edit LoRA（本机缺 moss_image_edit_lora_rank_64_bf16.safetensors），不支持参考图改图；请改用 Qwen-Image 2.1 / Krea 2，或切回文生图。'
-          : `${family.label} 暂不支持参考图改图，请改用 Qwen-Image 2.1 / Krea 2，或切回文生图。`
-      )
+      throw new Error(`${family.label} 暂不支持参考图改图；请改用支持改图的家族或切回文生图。`)
     }
-        // 含非 ASCII 的路径引擎直接读不了（实测 E:/TWY画布/… no such reference image），统一上传换成 ASCII 路径
-    const resolvedRefs: string[] = []
-    for (const p of imageRefs) {
-      if (/[^\x00-\x7F]/.test(p)) {
-        let upPath = ''
-        try {
-          const up = await this.client.upload(p)
-          upPath = up.path
-        } catch {
-          /* 上传失败或返回空 path 都落到下面统一抛错 */
-        }
-        // 上传返回空 path 时不能把中文原路径继续交给引擎，否则必失败
-        if (!upPath) {
-          throw new Error('参考图路径含中文/非 ASCII 字符，引擎直接读不了；上传到 Tela 也失败了，请把参考图放到英文目录后再生成，或确认 Tela 后端在线。')
-        }
-        resolvedRefs.push(upPath)
-      } else {
-        resolvedRefs.push(p)
+    // MOSS 参考改图依赖官方 Edit LoRA：缺件在启动引擎前就给出明确提示
+    if (forkMode === 'edit' && family.editLoraTest) {
+      const found = listForkModelFiles(modelsDir).loras.find((n) => family.editLoraTest!.test(n))
+      if (!found) {
+        throw new Error(
+          `${family.label} 参考改图需要官方 Edit LoRA（${family.editLoraFile ?? 'moss_image_edit_lora_rank_64_bf16.safetensors'}），请先放进模型目录的 loras 文件夹后重试。`
+        )
       }
+    }
+    // 含非 ASCII 的路径引擎直接读不了（实测 E:/TWY画布/… no such reference image），统一上传换成 ASCII 路径
+    const toAsciiPath = async (p: string, label: string): Promise<string> => {
+      if (!/[^\x00-\x7F]/.test(p)) return p
+      let upPath = ''
+      try {
+        const up = await this.client.upload(p)
+        upPath = up.path
+      } catch {
+        /* 上传失败或返回空 path 都落到下面统一抛错 */
+      }
+      if (!upPath) {
+        throw new Error(`${label}路径含中文/非 ASCII 字符，引擎直接读不了；上传到 Tela 也失败了，请把文件放到英文目录后再生成，或确认 Tela 后端在线。`)
+      }
+      return upPath
+    }
+    const resolvedRefs: string[] = []
+    for (const p of imageRefs) resolvedRefs.push(await toAsciiPath(p, '参考图'))
+    let canvasPath = ''
+    let maskPath = ''
+    if (forkMode === 'inpaint') {
+      const rawCanvas = String(args.canvasPath ?? '').trim()
+      const rawMask = String(args.maskPath ?? '').trim()
+      if (!rawCanvas || !existsSync(rawCanvas)) throw new Error('局部重绘缺少可读取的原图，请先在画布图片节点里生成或选择一张图。')
+      if (!rawMask || !existsSync(rawMask)) throw new Error('局部重绘缺少遮罩文件，请先点「涂抹遮罩」画好要重画的区域并保存。')
+      canvasPath = await toAsciiPath(rawCanvas, '局部重绘原图')
+      maskPath = await toAsciiPath(rawMask, '遮罩')
+    }
+    if (forkMode === 'inpaint' && imageRefs.length) {
+      this.notice('局部重绘只按遮罩重画原图，已忽略额外参考图')
+      imageRefs = []
     }
     const checkpoint = this.pickedCheckpoint(gen)
     const projectId = args.projectId ?? job.projectId ?? ''
@@ -509,6 +537,15 @@ export class TelaService {
       ...(resolvedRefs.length ? { refs: resolvedRefs } : {}),
       log: [`${family.label}（fork 引擎）启动`]
     })
+    const forkLog = (line: string): void => {
+      const full = `[fork] ${line}`
+      this.forkLogLines.push(full)
+      if (this.forkLogLines.length > 300) this.forkLogLines.splice(0, this.forkLogLines.length - 300)
+      // 也写进任务日志，任务列表/历史里能看到 fork 的启动、心跳和报错
+      const latest = this.repo.listJobs().find((j) => j.id === job.id)
+      this.repo.updateJob(job.id, { log: [...(latest?.log ?? job.log), full] })
+      this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'logline', line: full })
+    }
     this.emit({
       jobId: job.id,
       nodeId: job.nodeId ?? '',
@@ -516,10 +553,12 @@ export class TelaService {
       progress: 0.06,
       message: `${family.label}（fork 引擎）加载模型`
     })
+    forkLog(`${family.label} 任务已启动，正在加载模型…`)
 
     // 看门狗：onLog / onProgress 都刷新最后输出时间；连续 15 分钟无任何输出（显存/内存不足被系统挂起、
     // 模型加载卡死等）就 abort 结束子进程并按 fail 落失败。定时器在 finally 里清掉，不泄漏。
     let lastOutputAt = Date.now()
+    let lastBeatLogAt = 0
     let timedOut = false
     const watchdog = setInterval(() => {
       // 超时后子进程往往卡死不退、close 迟迟不来，finally 清不掉定时器；
@@ -550,9 +589,9 @@ export class TelaService {
     let loraFile = loraRows[0]?.file ?? ''
     let loras = loraRows
     if (family.id === 'moss' && loras.length) {
-      const names = loras.map((r) => path.basename(r.file)).join('、')
-      this.notice(`MOSS 分支不实现社区 LoRA，本次已忽略 ${names}`)
-      this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'logline', line: `[fork] MOSS 分支不实现社区 LoRA，本次已忽略 ${names}` })
+      const loraNames = loras.map((r) => path.basename(r.file)).join('、')
+      this.notice(`MOSS 仅支持官方 Edit LoRA（参考改图自动挂载），社区 LoRA 已忽略：${loraNames}`)
+      forkLog(`MOSS 仅支持官方 Edit LoRA（参考改图自动挂载），社区 LoRA 已忽略：${loraNames}`)
       loraFile = ''
       loras = []
     }
@@ -571,6 +610,13 @@ export class TelaService {
         cfg: gen.cfg,
         negativePrompt: gen.negative,
         accelerate: gen.accelerate !== false,
+        mode: forkMode,
+        canvasPath: canvasPath || undefined,
+        maskPath: maskPath || undefined,
+        maskInvert: gen.maskInvert === true,
+        maskGrow: gen.maskGrow,
+        maskFeather: gen.maskFeather,
+        denoise: gen.denoise,
         assetsDir: path.join(root as string, 'fork', 'assets'),
         workDir: path.join(tmpdir(), 'h3-fork-image'),
         // 图片节点自己选的 LoRA / VAE / 文本编码器：fork 家族的文件才生效（见 runForkImage 的家族判定）
@@ -588,10 +634,20 @@ export class TelaService {
         ).trim(),
         onLog: (line) => {
           lastOutputAt = Date.now()
-          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'logline', line: `[fork] ${line}` })
+          forkLog(line)
         },
         onProgress: (value, message) => {
           lastOutputAt = Date.now()
+          this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 } })
+          this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message })
+        },
+        onHeartbeat: (value, message, line) => {
+          // 心跳只负责让用户看到任务在跑，不刷新 lastOutputAt：引擎真卡死仍由 15 分钟看门狗兜底
+          const now = Date.now()
+          if (line && now - lastBeatLogAt >= 10_000) {
+            lastBeatLogAt = now
+            forkLog(line)
+          }
           this.repo.updateJob(job.id, { status: 'running', progress: { value, max: 1 } })
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'progress', progress: value, message })
         },
@@ -614,13 +670,20 @@ export class TelaService {
         resultPaths: [asset.filePath],
         elapsedSec: Math.round((Date.now() - job.createdAt) / 1000)
       })
+      const elapsedSec = Math.round((Date.now() - job.createdAt) / 1000)
       this.emit({
         jobId: job.id,
         nodeId: job.nodeId ?? '',
         type: 'succeeded',
         progress: 1,
         assetPaths: [asset.filePath],
-        elapsedSec: Math.round((Date.now() - job.createdAt) / 1000)
+        elapsedSec
+      })
+      this.emit({
+        jobId: job.id,
+        nodeId: job.nodeId ?? '',
+        type: 'logline',
+        line: `[fork] 进度 100% · 生成完成（${elapsedSec}s）：${asset.fileName}`
       })
       // fork 产出不进 Studio 历史，产物文件留给画布引用即可
       try {

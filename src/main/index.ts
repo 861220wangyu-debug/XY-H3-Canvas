@@ -882,7 +882,12 @@ function registerIpc(): void {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
-  ipcMain.handle(IPC.telaLogsFull, async () => telaClient.logsFull())
+  ipcMain.handle(IPC.telaLogsFull, async () => {
+    const base = await telaClient.logsFull().catch(() => ({ lines: [] as string[] }))
+    const forkLines = telaService.recentForkLogs()
+    if (!forkLines.length) return base
+    return { ...base, lines: [...(base.lines ?? []), ...forkLines].slice(-900) }
+  })
   ipcMain.handle(IPC.telaLogsStart, async () => {
     telaService.startLogs()
     return true

@@ -2,6 +2,7 @@ import React from 'react'
 import { Icon } from '../Icon'
 import { useApp } from '../../lib/store'
 import type { CanvasNodeData } from './CanvasNode'
+import { resourceKindOf } from '../../lib/canvas-core'
 import type { NodeGen } from '@shared/types'
 
 const SEL = 'h-6 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none'
@@ -39,7 +40,10 @@ export function UpscaleParams({
   const gen = node.tela ?? {}
   const caps = useApp((s) => s.tela?.caps)
   const running = node.status === 'running'
-  const upstream = (upstreamNodes ?? []).find((n) => n.assetPath)
+  const upstream = (upstreamNodes ?? []).find(
+    (n) => n.assetPath && (resourceKindOf(n) === 'image' || resourceKindOf(n) === 'video')
+  )
+  const upstreamKind = upstream ? resourceKindOf(upstream) : null
   const set = (patch: NodeGen): void => onPatch({ tela: { ...gen, ...patch } })
 
   const upscaler = gen.upscaler ?? 'relayvsr'
@@ -55,7 +59,7 @@ export function UpscaleParams({
           <>
             <span className="truncate text-[12px] text-white/70">{upstream.assetName ?? '上游内容'}</span>
             <span className="ml-auto shrink-0 text-[11.5px] text-white/40">
-              {upstream.kind === 'video' ? '视频 · 保留音轨' : '图片'}
+              {upstreamKind === 'video' ? '视频 · 保留音轨' : '图片'}
             </span>
           </>
         ) : (
@@ -231,7 +235,7 @@ export function UpscaleParams({
               onChange={(e) => set({ upscalerBatchSize: e.target.value === '' ? undefined : Number(e.target.value) })}
             />
           </label>
-          {upstream?.kind === 'video' && (
+          {upstreamKind === 'video' && (
             <>
               <label className="flex items-center gap-1 text-[10.5px] text-white/40" title="重编码质量，越小画质越好体积越大；默认 16">
                 CRF

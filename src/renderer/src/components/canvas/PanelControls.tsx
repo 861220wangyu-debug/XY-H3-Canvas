@@ -218,12 +218,15 @@ export function GenerateButton({
   running,
   progress,
   onClick,
-  onCancel
+  onCancel,
+  detail
 }: {
   running: boolean
   progress: number
   onClick: () => void
   onCancel?: () => void
+  /** 可选：运行中在百分比后显示一行截断的阶段文字（如 fork 的「采样 12/30」） */
+  detail?: string
 }): JSX.Element {
   if (running) {
     const pct = Math.max(0, Math.min(1, progress))
@@ -253,6 +256,11 @@ export function GenerateButton({
           <span className="h-1 w-1 rounded-[1px] bg-current" />
         </span>
         <span className="tabular-nums">{Math.round(pct * 100)}%</span>
+        {detail ? (
+          <span className="max-w-[104px] truncate text-[10.5px] font-normal text-white/40" title={detail}>
+            {detail}
+          </span>
+        ) : null}
         <span className="text-white/45 transition-colors group-hover:text-rose-200">取消</span>
       </button>
     )

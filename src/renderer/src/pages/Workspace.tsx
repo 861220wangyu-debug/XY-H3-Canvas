@@ -1937,38 +1937,64 @@ export default function Workspace({
           releaseSubmit()
           return toast('请先选择底模（MOSS-Image / Qwen-Image 2.1 / Krea 2）', 'warn')
         }
-        // MOSS 缺 Edit LoRA 不支持改图：旧工程残留 edit 状态也按文生图下发
-        const mossFork = /moss_image/i.test(ckpt.split(/[\\/]/).pop() ?? ckpt)
-        const forkMode: 't2i' | 'edit' = mossFork ? 't2i' : node.tela?.forkMode === 'edit' ? 'edit' : 't2i'
-        // 改图参考图：与 H3 节点同一份 collectRefs（本节点内容 assetPath → 上游连线 → refs → @引用），
-        // 去重、只留图片、上限 8；顺序就是 <image1…N>。面板上取消勾选的（node.refPick）不下发；文生图不传 refs
-        const refAll = collectRefs(node, resources, 8)
-        const kept = (node.refPick ?? []).filter((p) => refAll.includes(p))
-        const refPicked = kept.length ? refAll.filter((p) => kept.includes(p)) : refAll
-        const forkRefs = forkMode === 'edit' ? mergeReferencePaths([], refPicked) : []
-        if (forkMode === 'edit' && !forkRefs.length) {
-          releaseSubmit()
-          return toast('改图需要至少 1 张参考图：素材导入、上游连线，或本节点先出一张图', 'warn')
+        // 生成模式：t2i 文生图 / edit 参考改图（--ref）/ inpaint 图片原生局部重绘（--canvas + --mask + --denoise）
+        const ckptBase = ckpt.split(/[\\/]/).pop() ?? ckpt
+        const mossFork = /moss_image/i.test(ckptBase)
+        const kreaFork = /krea[_\s-]?2/i.test(ckptBase)
+        const forkMaxRefs = mossFork ? 1 : kreaFork ? 3 : 8
+        const rawForkMode = node.tela?.forkMode
+        const existingMaskPath = String(node.tela?.maskPath ?? '').trim()
+        // 残留 inpaint 状态但没有遮罩文件时按文生图处理，与设置卡呈现一致
+        const forkMode: 't2i' | 'edit' | 'inpaint' =
+          rawForkMode === 'inpaint' && existingMaskPath ? 'inpaint' : rawForkMode === 'edit' ? 'edit' : 't2i'
+        let sendW = Number(node.tela?.sizeW ?? 1024)
+        let sendH = Number(node.tela?.sizeH ?? 1024)
+        let canvasPath: string | undefined
+        let maskPath: string | undefined
+        let forkRefs: string[] = []
+        if (forkMode === 'inpaint') {
+          if (!node.assetPath) {
+            releaseSubmit()
+            return toast('局部重绘需要节点里先有一张图：先文生图/导入素材，或从上游接一张图', 'warn')
+          }
+          const mp = existingMaskPath
+          canvasPath = node.assetPath
+          maskPath = mp
+          // 局部重绘跟随原图尺寸：宽高按 16 对齐（引擎要求），不按节点面板里上次选的档位
+          const size =
+            node.assetWidth && node.assetHeight
+              ? { w: node.assetWidth, h: node.assetHeight }
+              : await probeMediaSize(node.assetPath)
+          if (size && size.w > 0 && size.h > 0) {
+            sendW = Math.max(64, Math.round(size.w / 16) * 16)
+            sendH = Math.max(64, Math.round(size.h / 16) * 16)
+          }
+        } else {
+          // 改图参考图：与 H3 节点同一份 collectRefs（本节点内容 assetPath → 上游连线 → refs → @引用），
+          // 去重、只留图片、候选收 8 张，实际下发按家族上限截断（MOSS 1 / Krea 3 / Qwen 8）。顺序就是 <image1…N>
+          const refAll = collectRefs(node, resources, 8)
+          const kept = (node.refPick ?? []).filter((p) => refAll.includes(p))
+          const refPicked = kept.length ? refAll.filter((p) => kept.includes(p)) : refAll
+          forkRefs = forkMode === 'edit' ? mergeReferencePaths([], refPicked).slice(0, forkMaxRefs) : []
+          if (forkMode === 'edit' && !forkRefs.length) {
+            releaseSubmit()
+            return toast(`改图需要至少 1 张参考图（${mossFork ? 'MOSS' : kreaFork ? 'Krea 2' : 'Qwen'} 最多 ${forkMaxRefs} 张）：素材导入、上游连线，或本节点先出一张图`, 'warn')
+          }
+          // MOSS 参考改图按官方编辑预设跟随参考图约 1MP（宽高 16 对齐）；其余家族用面板所选档位
+          if (forkMode === 'edit' && mossFork && forkRefs[0]) {
+            const srcSize = await probeMediaSize(forkRefs[0])
+            if (srcSize && srcSize.w > 0 && srcSize.h > 0) {
+              const factor = Math.sqrt((1024 * 1024) / (srcSize.w * srcSize.h))
+              sendW = Math.max(64, Math.round((srcSize.w * factor) / 16) * 16)
+              sendH = Math.max(64, Math.round((srcSize.h * factor) / 16) * 16)
+            }
+          }
         }
         // 画面辅助：与 H3 同一份 buildVisionPrefix。文生图追加在提示词后面（预设只做风格修饰，
         // 不抢主体描述的前段窗口）；改图默认不拼——风格句会盖掉「保持原图」的指令，面板里勾了才拼
         const forkVision = forkMode === 'edit' && node.tela?.visionInEdit !== true ? '' : visionSuffix
         const forkPrompt = [basePrompt, forkVision].filter(Boolean).join(', ')
-        // 尺寸护栏：面板会把超上限的档位夹掉，但旧工程 / 手改数据可能留着超上限宽高。
-        // 本机实测 krea2 到 2M 就 OOM，这里按家族上限等比缩小再下发，绝不让它点下去才炸
-        const ckptBase = ckpt.split(/[\\/]/).pop() ?? ckpt
-        const capMp = /krea2/i.test(ckptBase) ? 1.5 : 4
-        const rawW = Number(node.tela?.sizeW ?? 1024)
-        const rawH = Number(node.tela?.sizeH ?? 1024)
-        let sendW = rawW
-        let sendH = rawH
-        if (rawW > 0 && rawH > 0 && (rawW * rawH) / 1_000_000 > capMp + 0.02) {
-          const k = Math.sqrt((capMp * 1_000_000) / (rawW * rawH))
-          sendW = Math.max(64, Math.round((rawW * k) / 32) * 32)
-          sendH = Math.max(64, Math.round((rawH * k) / 32) * 32)
-          patchNode(node.id, { tela: { ...(node.tela ?? {}), sizeW: sendW, sizeH: sendH } })
-          toast(`本机 ${capMp}M 上限：宽高从 ${rawW}×${rawH} 降到 ${sendW}×${sendH}`, 'warn')
-        }
+        // 不再按本机显存/内存预判分辨率上限或自动降档：真遇到 OOM / 主机内存不足时由 fork 引擎失败并把日志回传到任务错误中
         void window.api.promptHistory
           .add(projectId, { text: basePrompt, nodeId: node.id, kind: 'image' })
           .catch(() => undefined)
@@ -1980,9 +2006,11 @@ export default function Workspace({
             // 走图片通道：主进程见到 fork 家族底模就改道 fork 引擎
             kind: 'image',
             prompt: forkPrompt,
-            params: { ...(node.tela ?? {}), sizeW: sendW, sizeH: sendH },
+            params: { ...(node.tela ?? {}), forkMode, sizeW: sendW, sizeH: sendH },
             refs: forkRefs,
-            title: `MOSS/Krea 图片节点 ${node.seq}`
+            ...(canvasPath ? { canvasPath } : {}),
+            ...(maskPath ? { maskPath } : {}),
+            title: `MOSS/Qwen/Krea 图片节点 ${node.seq}`
           })) as Job
           jobNodeMap.current.set(job.id, node.id)
           patchNode(node.id, { jobId: job.id })
@@ -2043,7 +2071,10 @@ export default function Workspace({
       }
       // ── 超分节点：不吃提示词，只把上游的图/视频送去放大（Tela /api/generate/upscale）──
       if (node.kind === 'upscale') {
-        const input = resources.find((r) => r.assetPath && (r.kind === 'image' || r.kind === 'video'))?.assetPath
+        // fork 图片节点在资源内核中归类为 image；不能再按 node.kind 写死白名单，否则面板看得到产物、提交却判无输入
+        const input = resources.find(
+          (r) => r.assetPath && (resourceKindOf(r) === 'image' || resourceKindOf(r) === 'video')
+        )?.assetPath
         if (!input) {
           releaseSubmit()
           return toast('超分节点需要上游连入一张图片或一段视频', 'warn')

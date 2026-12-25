@@ -152,10 +152,10 @@ export interface NodeGen {
   /** fork 图片节点（MOSS/Qwen/Krea）专用：是否开家族自带加速，MOSS = spectrum + 负向跳层 */
   accelerate?: boolean
   /**
-   * fork 图片节点专用生成模式：t2i = 文生图（默认），edit = 改图（用上游参考图跑 --ref，最多 8 张）。
-   * MOSS 缺 Edit LoRA 不支持 edit，面板会禁用；主进程按 refs 是否为空决定要不要下发 --ref。
+   * fork 图片节点专用生成模式：t2i = 文生图（默认），edit = 改图（用参考图跑 --ref，MOSS 1 张 / Krea 3 张 / Qwen 8 张），
+   * inpaint = 图片原生局部重绘（--canvas + --mask + --denoise）。MOSS 改图会自动挂官方 Edit LoRA。
    */
-  forkMode?: 't2i' | 'edit'
+  forkMode?: 't2i' | 'edit' | 'inpaint'
   /**
    * fork 图片节点：改图模式下是否也把「画面辅助」的风格句拼进提示词。默认 false ——
    * 改图以「保持原图」为主，风格句容易盖掉改图指令，只在用户显式勾选时才拼。

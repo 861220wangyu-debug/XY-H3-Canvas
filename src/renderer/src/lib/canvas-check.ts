@@ -63,8 +63,13 @@ export function checkCanvas(nodes: CanvasNodeData[], edges: CanvasEdge[]): Canva
       }
     }
 
-    if (n.kind === 'upscale' && (inDegree.get(n.id) ?? 0) === 0) {
-      issues.push({ level: 'warn', nodeId: n.id, label, text: '超分节点没有上游成片', hint: '把要放大的 video 节点连过来' })
+    if (n.kind === 'upscale') {
+      const hasUpscaleSource = inList.some(
+        (u) => u.assetPath && (resourceKindOf(u) === 'image' || resourceKindOf(u) === 'video')
+      )
+      if (!hasUpscaleSource) {
+        issues.push({ level: 'warn', nodeId: n.id, label, text: '超分节点没有可用的上游图片或视频', hint: '把已生成图片（含 MOSS/Qwen/Krea 节点）或视频节点连过来' })
+      }
     }
 
     if (n.kind === 'compare' && (!n.compare?.a || !n.compare?.b)) {

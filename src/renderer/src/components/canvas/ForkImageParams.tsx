@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../Icon'
 import { useTelaScan } from '../../lib/telaModels'
@@ -7,8 +7,11 @@ import { useAnimatedPresence } from '../../lib/useAnimatedPresence'
 import { LoraPicker } from './LoraPicker'
 import { aspectToSize, megapixelsOf } from './sizing'
 import { CAMERA_ANGLE_ITEMS, CAMERA_ITEMS, EFFECT_GROUPS, LIGHTING_ITEMS, SHOT_SIZE_ITEMS } from './effects'
-import { PillSelect, ToolButton } from './PanelControls'
+import { GenerateButton, PillSelect, ToolButton } from './PanelControls'
+import { MaskEditor } from './MaskEditor'
 import { AssetPicker } from './EffectsPanel'
+import { PromptEditor, type MentionCandidate, type MentionChip } from './PromptEditor'
+import { TextOverlay } from './NodePanel'
 import { collectRefs } from '../../lib/ai'
 import { Thumb } from '../Thumb'
 import type { PromptHistoryEntry } from '@shared/types'
@@ -39,6 +42,13 @@ type ForkFamily = {
   cfg: number
   /** 引擎自带加速（MOSS 的 spectrum + 负向跳层，作者 preset 口径） */
   accel?: boolean
+  /** 参考图上限（官方预设口径：MOSS 改图 1 / Krea 3 / Qwen 8） */
+  maxRefs: number
+  /** MOSS 官方 Edit LoRA：参考改图自动挂载，缺件时禁用改图并提示 */
+  editLoraTest?: RegExp
+  /** 编辑预设的推荐步数 / CFG */
+  editSteps?: number
+  editCfg?: number
 }
 
 const FAMILIES: ForkFamily[] = [
@@ -51,7 +61,11 @@ const FAMILIES: ForkFamily[] = [
     teAccept: /qwen3[._]?5|qwen35/i,
     steps: 25,
     cfg: 2.5,
-    accel: true
+    accel: true,
+    maxRefs: 1,
+    editLoraTest: /moss_image_edit_lora/i,
+    editSteps: 30,
+    editCfg: 4
   },
   {
     id: 'qwen',
@@ -61,7 +75,8 @@ const FAMILIES: ForkFamily[] = [
     vaes: ['qwen_image_2.1_vae_bf16.safetensors', 'qwen_image_vae.safetensors'],
     teAccept: /qwen3vl[_-]?8b|qwen_image_2\.1_pe/i,
     steps: 8,
-    cfg: 1
+    cfg: 1,
+    maxRefs: 8
   },
   {
     id: 'krea2',
@@ -71,7 +86,8 @@ const FAMILIES: ForkFamily[] = [
     vaes: ['qwen_image_vae.safetensors'],
     teAccept: /qwen3vl[_-]?4b/i,
     steps: 8,
-    cfg: 1
+    cfg: 1,
+    maxRefs: 3
   }
 ]
 
@@ -91,13 +107,6 @@ const FORK_TIERS = [
   { id: '4M', side: 2048 }
 ] as const
 
-/** 各家族能到哪一档 + 为什么（12G 显存 / 16G 内存本机实测，见 _verify/matrix/size-matrix*.csv） */
-const FAMILY_MP_CAP: Record<string, string> = { moss: '4M', qwen: '4M', krea2: '1.5M' }
-const FAMILY_CAP_NOTE: Record<string, string> = {
-  moss: '4M 实测可出图，但 25 步单张约 11 分钟，3M 约 6–7 分钟',
-  qwen: '4M 实测可出图（8 步约 2 分钟），靠 spill 到内存跑',
-  krea2: '2M/3M/4M 实测 OOM（13.5G int8 权重 + 12G 显存），上限 1.5M（约 2 分钟）'
-}
 /** 短边下限：低于 512 的组合出图质量会崩（21:9 在低档位就是这种） */
 const MIN_SIDE = 512
 
@@ -160,13 +169,22 @@ export function ForkImageParams({
   const ckpt = String(rp['checkpoint'] ?? '').trim()
   const family = familyOf(ckpt)
   const running = node.status === 'running'
-  /** 生成模式：文生图 / 改图（改图 = 底模 + --ref 参考图），默认文生图。
-   *  MOSS 不支持改图：即便旧工程残留 edit 状态，这里也按文生图呈现 */
-  const storedMode: 't2i' | 'edit' = tela.forkMode === 'edit' ? 'edit' : 't2i'
-  const forkMode: 't2i' | 'edit' = family?.id === 'moss' ? 't2i' : storedMode
+  const progressPct = Math.round(Math.max(0, Math.min(1, node.progress ?? 0)) * 100)
+  const progressLabel = node.progressText?.trim() ?? ''
+  /** 生成模式：文生图 / 改图（--ref 参考图）/ 局部重绘（--canvas + --mask）。
+   *  MOSS 参考改图走官方 Edit LoRA，主进程自动挂载；缺 LoRA 时改图按钮禁用并提示 */
+  const rawStoredMode: 't2i' | 'edit' | 'inpaint' =
+    tela.forkMode === 'inpaint' ? 'inpaint' : tela.forkMode === 'edit' ? 'edit' : 't2i'
+  // 没有遮罩文件的残留 inpaint 状态按文生图呈现，避免卡在无遮罩模式里
+  const storedMode: 't2i' | 'edit' | 'inpaint' =
+    rawStoredMode === 'inpaint' && !String(tela.maskPath ?? '').trim() ? 't2i' : rawStoredMode
+  const forkMode = storedMode
+  const inpaintActive = forkMode === 'inpaint' && !!String(tela.maskPath ?? '').trim() && !!node.assetPath
 
   /** 素材导入（照搬 H3 的 AssetPicker：本地文件 / 素材库两路；上游走连线，三路都进参考图列表） */
   const [pickerOpen, setPickerOpen] = useState(false)
+  /** 局部重绘遮罩：复用 H3 同一个 MaskEditor */
+  const [maskOpen, setMaskOpen] = useState(false)
   /** 提示词历史：与 H3 节点同一份数据（promptHistory kind='image'）、同一套弹层与交互（全选 / 删除选中 / 清空 / 填入）
    *  fork 生成时也会 add 一条，上限与去重规则由主进程统一管（9999 条） */
   const histKind = 'image' as const
@@ -177,6 +195,17 @@ export function ForkImageParams({
   const [histSel, setHistSel] = useState<Set<string>>(new Set())
   /** 画面辅助：默认收起，只留一行摘要（与 H3 节点一致，用同一批 PillSelect 与同一份预设表） */
   const [visionOpen, setVisionOpen] = useState(false)
+  /** 提示词大编辑器：与 H3 图片节点同一个 TextOverlay */
+  const [promptOverlay, setPromptOverlay] = useState(false)
+
+  const prompt = node.image?.prompt ?? ''
+  const mentions = node.mentions ?? []
+  const setPrompt = (text: string, chips: MentionChip[]): void => {
+    onPatch({
+      image: { ...(node.image ?? { prompt: '' }), prompt: text } as CanvasNodeData['image'],
+      mentions: chips
+    })
+  }
 
   const setTela = (patch: Record<string, unknown>): void => onPatch({ tela: { ...tela, ...patch } as CanvasNodeData['tela'] })
   const setRp = (key: string, value: string): void =>
@@ -225,7 +254,8 @@ export function ForkImageParams({
     toast('图片历史提示词已清空', 'ok')
   }
   const applyHistory = (text: string): void => {
-    onPatch({ image: { ...(node.image ?? { prompt: '' }), prompt: text } as CanvasNodeData['image'] })
+    // 历史文本不携带旧 chip：与 H3 节点一致，避免正文占位符和 mentions 错位
+    setPrompt(text, [])
     setHistOpen(false)
   }
 
@@ -237,6 +267,8 @@ export function ForkImageParams({
   const ckptInfo = ckpt ? infoOf(ckpt) : undefined
   const ckpts = (fk?.checkpoints ?? []).filter((n) => FAMILIES.some((f) => f.test.test(n)))
   const loras = family ? (fk?.loras ?? []).filter((n) => family.loraTest.test(n)) : []
+  const mossEditLora = family?.editLoraTest ? (fk?.loras ?? []).find((n) => family.editLoraTest!.test(n)) ?? '' : ''
+  const maxRefs = family?.maxRefs ?? 8
   const vaes = family ? (fk?.vaes ?? []).filter((n) => family.vaes.includes(n)) : []
   const encoders = family ? (fk?.textEncoders ?? []).filter((n) => family.teAccept.test(n)) : (fk?.textEncoders ?? [])
   // 多 LoRA：新字段 tela.loras（[{file,strength}]）；旧工程的单值 tela.lora 读成一行，不回写旧字段口径
@@ -263,7 +295,7 @@ export function ForkImageParams({
       return
     }
     if (loraBlocked) {
-      toast('MOSS 分支不实现社区 LoRA，挂了也会被引擎忽略', 'warn')
+      toast('MOSS 仅支持官方 Edit LoRA（参考改图自动挂载），社区 LoRA 挂了也会被引擎忽略', 'warn')
       return
     }
     const base = loraRows.length ? loraRows : [{ file: '', strength: 1 }]
@@ -295,15 +327,6 @@ export function ForkImageParams({
   }
   const activeTier = tierOf(storedW, storedH) ?? '1M'
   const legacySize = tierOf(storedW, storedH) === null
-  const mpCap = FAMILY_MP_CAP[family?.id ?? ''] ?? '2M'
-  const capNote = FAMILY_CAP_NOTE[family?.id ?? ''] ?? ''
-  /** 上限收档：超过 cap 的档位一律夹到 cap（面板上也会灰掉并写明原因） */
-  const clampTier = (tierId: string): string => {
-    const i = FORK_TIERS.findIndex((t) => t.id === tierId)
-    const ci = FORK_TIERS.findIndex((t) => t.id === mpCap)
-    if (i < 0) return '1M'
-    return FORK_TIERS[ci < 0 ? i : Math.min(i, ci)].id
-  }
   /** 该比例在当前档位下会不会把短边压到 512 以下（21:9 在 0.5M 及以下就是这种） */
   const ratioTooSmall = (ratioId: string): boolean => {
     const tier = FORK_TIERS.find((t) => t.id === activeTier) ?? FORK_TIERS[0]
@@ -318,9 +341,7 @@ export function ForkImageParams({
   }
 
   const pickMp = (tierId: string): void => {
-    const lv = clampTier(tierId)
-    if (lv !== tierId) toast(`${family?.label ?? '当前家族'} 在本机上限定 ${mpCap}，已自动降到 ${lv}`, 'warn')
-    applySize(lv, storedAspect)
+    applySize(tierId, storedAspect)
   }
 
   const pickRatio = (ratioId: string): void => applySize(activeTier, ratioId)
@@ -333,16 +354,15 @@ export function ForkImageParams({
     const nextRp = crossFamily
       ? { checkpoint: name }
       : { ...rp, checkpoint: name }
-    // 新家族上限更低时，当前档位自动降到上限档；MOSS 不支持改图，切过去退回文生图
-    const nextTier = clampTier(activeTier)
-    const [nextW, nextH] = aspectToSize(storedAspect, (Number(FORK_TIERS.find((t) => t.id === nextTier)?.side ?? 1024) ** 2) / 1_000_000)
+    // MOSS 编辑模式用官方 SFT 预设（30 步 / CFG 4）；文生图保持家族默认。分辨率档位保持用户选择，不按本机资源预判降档
+    const editing = fam?.id === 'moss' && forkMode === 'edit'
+    const [nextW, nextH] = aspectToSize(storedAspect, (Number(FORK_TIERS.find((t) => t.id === activeTier)?.side ?? 1024) ** 2) / 1_000_000)
     onPatch({
       tela: {
         ...tela,
-        ...(fam ? { steps: fam.steps, cfg: fam.cfg } : {}),
+        ...(fam ? { steps: editing ? fam.editSteps ?? fam.steps : fam.steps, cfg: editing ? fam.editCfg ?? fam.cfg : fam.cfg } : {}),
         // 跨家族切换：上一族的 LoRA 文件对新城不通用，整组清掉（含镜像的单值字段）
         ...(crossFamily ? { lora: '', loraStrength: 1, loras: [] } : {}),
-        ...(fam?.id === 'moss' ? { forkMode: 't2i' } : {}),
         sizeW: nextW,
         sizeH: nextH,
         aspect: storedAspect,
@@ -351,14 +371,51 @@ export function ForkImageParams({
     })
   }
 
+  /** 切生成模式：MOSS 改图 / 文生图对应不同的步数与 CFG 预设，和官方编辑/文生图工作流对齐 */
+  const switchForkMode = (m: 't2i' | 'edit'): void => {
+    const patch: Record<string, unknown> = { forkMode: m }
+    if (family) {
+      patch.steps = m === 'edit' ? family.editSteps ?? family.steps : family.steps
+      patch.cfg = m === 'edit' ? family.editCfg ?? family.cfg : family.cfg
+    }
+    setTela(patch)
+  }
+
   // ── 参考图：直接用 H3 节点的 collectRefs（lib/ai.ts），不再自拼一套 ──
   // 顺序＝本节点内容 assetPath（素材导入进来的图 / 上一次生成写回的图）→ 上游连线 → node.refs → @引用，
-  // 去重、只留图片、上限 8（引擎 --ref 上限）。这个顺序就是 <image1…N>，界面上的编号照它排。
+  // 去重、只留图片；候选最多收 8 张，实际下发再按家族上限截断（MOSS 改图 1 / Krea 3 / Qwen 8，与 TelaCanvas 官方预设一致）。
+  // 这样 MOSS 只下发 1 张时，面板仍能列出上游/本节点/参考候选让用户挑哪一张。这个顺序就是 <image1…N>
   const upstreamList = upstreamNodes ?? []
   const refAll = collectRefs(node, upstreamList, 8)
+
+  /** @ 候选与 H3 图片节点同口径：上游 → 本节点内容/refs → 项目素材库；fork 只接收图片，视频/音频不进候选 */
+  const atCandidates = useMemo<MentionCandidate[]>(() => {
+    const out: MentionCandidate[] = []
+    const seen = new Set<string>()
+    const isImagePath = (p?: string): p is string => !!p && /\.(png|jpe?g|webp|bmp|gif|avif)$/i.test(p)
+    const push = (nodeId: string, label: string, path: string | undefined, connected: boolean): void => {
+      if (!isImagePath(path) || seen.has(path)) return
+      seen.add(path)
+      out.push({ nodeId, type: 'image', label, path, connected })
+    }
+    upstreamList.forEach((u) => {
+      push(u.id, u.assetName ?? u.assetPath?.split(/[\\/]/).pop() ?? '上游素材', u.assetPath, true)
+      ;(u.refs ?? []).forEach((r) => push(u.id, `${u.assetName ?? `节点 ${u.seq}`} 参考图`, r, true))
+    })
+    const hasUpstream = upstreamList.some((u) => u.assetPath || (u.refs ?? []).length > 0)
+    if (hasUpstream) {
+      push(node.id, node.assetName ?? '节点内容', node.assetPath, true)
+      ;(node.refs ?? []).forEach((r, i) => push(node.id, `参考图 ${i + 1}`, r, true))
+    }
+    assets
+      .filter((a) => a.kind === 'image')
+      .forEach((a) => push(a.id, a.fileName, a.filePath, false))
+    return out
+  }, [upstreamList, node, assets])
+
   /** 面板上取消勾选的（node.refPick 里没有的不下发）；顺序永远是 collectRefs 顺序 */
   const refKept = (node.refPick ?? []).filter((p) => refAll.includes(p))
-  const refList = refKept.length ? refAll.filter((p) => refKept.includes(p)) : refAll
+  const refList = (refKept.length ? refAll.filter((p) => refKept.includes(p)) : refAll).slice(0, maxRefs)
   const ORIGIN_LABEL = { self: '本节点', up: '上游', ref: '参考' } as const
   const refOrigin = (p: string): keyof typeof ORIGIN_LABEL =>
     p === node.assetPath ? 'self' : upstreamList.some((u) => u.assetPath === p) ? 'up' : 'ref'
@@ -371,7 +428,18 @@ export function ForkImageParams({
   /** 勾 / 取消勾：只决定下发不下发；顺序不跟着勾选走动 */
   const toggleRef = (p: string): void => {
     if (forkMode !== 'edit') return
-    onPatch({ refPick: (refOn(p) ? refList.filter((x) => x !== p) : [...refList, p]).slice(0, 8) })
+    const on = refOn(p)
+    const next = on ? refList.filter((x) => x !== p) : [...refList, p]
+    if (!on && next.length > maxRefs) {
+      // MOSS 改图只吃 1 张参考图：点新图直接换成它，省得先手动取消
+      if (maxRefs === 1) {
+        onPatch({ refPick: [p] })
+        return
+      }
+      toast(`${family?.label ?? '当前模型'} 参考图最多 ${maxRefs} 张，先取消一张再勾选`, 'warn')
+      return
+    }
+    onPatch({ refPick: next })
   }
   /** 素材导入（素材库挑）：与 H3 的 AssetPicker 完全同一条语义 —— 变成节点内容，同时它就在项目素材库里 */
   const pickAsset = (a: { filePath: string; fileName: string; width?: number; height?: number }): void => {
@@ -380,12 +448,36 @@ export function ForkImageParams({
     toast('已设为节点内容（参考图第一张，也可给下游当输入）', 'ok')
   }
 
+  const familyDefaultSteps = forkMode === 'edit' ? family?.editSteps ?? family?.steps : family?.steps
+  const familyDefaultCfg = forkMode === 'edit' ? family?.editCfg ?? family?.cfg : family?.cfg
   // Qwen 细节强化档：9 步（另一套 knots，主进程下发）；关 = 家族默认 8 步
-  const qwenBoost = Number(tela.steps ?? family?.steps ?? 8) === 9
+  const qwenBoost = Number(tela.steps ?? familyDefaultSteps ?? 8) === 9
   const toggleBoost = (on: boolean): void => setTela({ steps: on ? 9 : 8 })
 
   const needRefs = forkMode === 'edit'
-  const runDisabled = !ckpt || (!!ckptInfo && !ckptInfo.ok) || (needRefs && refList.length === 0)
+  const maskPathNow = String(tela.maskPath ?? '').trim()
+  const needMossEditLora = needRefs && !!family?.editLoraTest && !mossEditLora
+  const needMask = forkMode === 'inpaint' && (!node.assetPath || !maskPathNow)
+  const runDisabled =
+    !ckpt ||
+    (!!ckptInfo && !ckptInfo.ok) ||
+    (needRefs && !needMossEditLora && refList.length === 0) ||
+    needMossEditLora ||
+    needMask ||
+    (forkMode === 'inpaint' && !node.assetPath)
+  const runHint = !ckpt
+    ? '先选底模'
+    : !!(ckptInfo && !ckptInfo.ok)
+      ? '当前底模不可用，看 01 下的原因'
+      : needMossEditLora
+        ? `MOSS 改图需要官方 Edit LoRA（moss_image_edit_lora_rank_64_bf16.safetensors），放进模型目录的 loras 后刷新清单`
+        : needRefs && refList.length === 0
+          ? `改图需要至少 1 张参考图（${family?.label ?? '当前模型'} 最多 ${maxRefs} 张）：点「素材导入」或从上游连一张图片进来`
+          : forkMode === 'inpaint' && !node.assetPath
+            ? '局部重绘需要节点里先有一张图（先文生图/导入素材，或接上游图片）'
+            : forkMode === 'inpaint' && !maskPathNow
+              ? '点「涂抹遮罩」画好要重画的区域并保存'
+              : undefined
 
   return (
     <div className="space-y-2">
@@ -498,9 +590,9 @@ export function ForkImageParams({
           <span className={LABEL + ' shrink-0'}>02 · 生成模式</span>
           <button
             type="button"
-            onClick={() => setTela({ forkMode: 't2i' })}
+            onClick={() => switchForkMode('t2i')}
             title="只按提示词出图"
-            className={`rounded-md border px-2 py-0.5 text-[11px] ${
+            className={`rounded-md border px-2 py-1 text-[11px] ${
               forkMode === 't2i'
                 ? 'border-[#13d5ff]/60 bg-[#13d5ff]/10 text-[#8ee9ff]'
                 : 'border-white/10 bg-white/[0.03] text-white/60 hover:bg-white/[0.07]'
@@ -510,10 +602,16 @@ export function ForkImageParams({
           </button>
           <button
             type="button"
-            disabled={!ckpt || family?.id === 'moss'}
-            title={family?.id === 'moss' ? 'MOSS 缺 Edit LoRA，暂不支持改图' : '用参考图改图（上游图片可直接当参考图）'}
-            onClick={() => setTela({ forkMode: 'edit' })}
-            className={`rounded-md border px-2 py-0.5 text-[11px] disabled:cursor-not-allowed disabled:opacity-40 ${
+            disabled={!ckpt || needMossEditLora}
+            title={
+              !ckpt
+                ? '先选底模'
+                : needMossEditLora
+                  ? 'MOSS 改图需要官方 Edit LoRA（moss_image_edit_lora_rank_64_bf16.safetensors），放进模型目录的 loras 后刷新清单'
+                  : `用参考图改图（${family?.label ?? '当前模型'} 最多 ${maxRefs} 张；MOSS 自动挂官方 Edit LoRA）`
+            }
+            onClick={() => switchForkMode('edit')}
+            className={`rounded-md border px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-40 ${
               forkMode === 'edit'
                 ? 'border-[#13d5ff]/60 bg-[#13d5ff]/10 text-[#8ee9ff]'
                 : 'border-white/10 bg-white/[0.03] text-white/60 hover:bg-white/[0.07]'
@@ -521,19 +619,34 @@ export function ForkImageParams({
           >
             改图
           </button>
+          {forkMode === 'inpaint' ? (
+            <span className="ml-auto rounded-md border border-[#13d5ff]/35 bg-[#13d5ff]/8 px-1.5 py-0.5 text-[10px] text-[#8ee9ff]/90">
+              局部重绘生效中
+            </span>
+          ) : null}
         </div>
-        {/* 素材 / 参考图：文生图、改图、MOSS 都常显（导入不是改图专属）；
-            列表就是 H3 的 collectRefs 结果，编号即 <image1…N> */}
+        {needMossEditLora ? (
+          <div className="rounded-md border border-amber-400/20 bg-amber-400/[0.06] px-1.5 py-1 text-[10px] leading-relaxed text-amber-200/80">
+            MOSS 参考改图需要官方 Edit LoRA（moss_image_edit_lora_rank_64_bf16.safetensors），当前 loras 清单里没找到。把文件放进模型目录的 loras 文件夹后，到设置里刷新清单即可启用改图。
+          </div>
+        ) : null}
+        {/* 素材 / 参考图：文生图、改图都常显（导入不是改图专属）；局部重绘只按遮罩重画原图，不用参考图 */}
         <div className="space-y-1 rounded-md bg-white/[0.03] px-1.5 py-1">
           <div className="flex items-center gap-1.5">
             <span
               className="text-[10px] text-white/35"
-              title="与 H3 节点同一份 collectRefs：本节点内容（导入的素材 / 上一次出的图）→ 上游连线 → 参考图 → @引用；去重、只留图片、最多 8 张，顺序即 <image1…N>"
+              title={
+                forkMode === 'inpaint'
+                  ? '局部重绘按下方遮罩重画原图，不向引擎下发 --ref'
+                  : `与 H3 节点同一份 collectRefs：本节点内容（导入的素材 / 上一次出的图）→ 上游连线 → 参考图 → @引用；去重、只留图片、${family?.label ?? '当前模型'}最多 ${maxRefs} 张，顺序即 <image1…N>`
+              }
             >
               {forkMode === 'edit' ? (
                 <>
-                  参考图 {refList.length}/{refAll.length} · 编号即 <code className="text-white/45">&lt;image1…N&gt;</code>
+                  参考图 {refList.length}/{maxRefs} · 编号即 <code className="text-white/45">&lt;image1…N&gt;</code>
                 </>
+              ) : forkMode === 'inpaint' ? (
+                <>局部重绘 · 不使用参考图</>
               ) : (
                 <>已挂素材 {refAll.length}/8 · 文生图不下发 --ref</>
               )}
@@ -542,10 +655,14 @@ export function ForkImageParams({
               <ToolButton icon="upload" label="素材导入" onClick={() => setPickerOpen(true)} />
             </div>
           </div>
-          {refAll.length === 0 ? (
+          {forkMode === 'inpaint' ? (
+            <div className="text-[10px] leading-relaxed text-white/35">
+              按遮罩重画节点内容图，未涂抹区域保持不变；点「文生图」可退出局部重绘。
+            </div>
+          ) : refAll.length === 0 ? (
             <div className={forkMode === 'edit' ? 'text-[10px] text-amber-300/80' : 'text-[10px] text-white/30'}>
               {forkMode === 'edit'
-                ? '改图至少 1 张参考图：点「素材导入」选本地文件/素材库，从上游连一张图，或先在本节点文生图出一张再回来'
+                ? `改图至少 1 张参考图（${family?.label ?? '当前模型'} 最多 ${maxRefs} 张）：点「素材导入」选本地文件/素材库，从上游连一张图，或先在本节点文生图出一张再回来`
                 : '还没有素材：点「素材导入」挑本地文件或素材库，导入后进项目素材库并挂在本节点'}
             </div>
           ) : (
@@ -570,7 +687,7 @@ export function ForkImageParams({
                       type="button"
                       onClick={() => toggleRef(p)}
                       disabled={forkMode !== 'edit'}
-                      title={forkMode === 'edit' ? (on ? '取消勾选（这张不下发 --ref）' : '勾选当参考图') : '切到改图后才能当 --ref'}
+                      title={forkMode === 'edit' ? (on ? '取消勾选（这张不下发 --ref）' : `勾选当参考图（${family?.label ?? '当前模型'} 最多 ${maxRefs} 张）`) : '切到改图后才能当 --ref'}
                       className="block h-full w-full disabled:cursor-default"
                     >
                       <Thumb path={p} size={160} className={`h-full w-full object-cover ${forkMode === 'edit' && !on ? 'opacity-40' : ''}`} />
@@ -617,20 +734,41 @@ export function ForkImageParams({
             <Icon name="clock" size={12} />
           </button>
         </div>
-        <textarea
-          value={node.image?.prompt ?? ''}
-          onChange={(e) => onPatch({ image: { ...(node.image ?? { prompt: '' }), prompt: e.target.value } as CanvasNodeData['image'] })}
-          rows={4}
-          placeholder="描述画面：主体、镜头、光线、质感…"
-          className="scroll-area w-full resize-y rounded-md border border-white/8 bg-white/[0.04] px-1.5 py-1 text-[11.5px] leading-snug text-white/85 outline-none placeholder:text-white/25 focus:border-white/25"
+        <PromptEditor
+          value={prompt}
+          chips={mentions}
+          candidates={atCandidates}
+          minRows={4}
+          maxRows={8}
+          placeholder={
+            forkMode === 'inpaint'
+              ? '描述涂抹区域里要改成什么（未涂抹区域保持不变）…'
+              : forkMode === 'edit'
+                ? family?.id === 'moss'
+                  ? '描述要在参考图上改什么；保持人物/脸/姿势/背景/构图的部分不用写…'
+                  : '描述要修改的地方与目标效果；输入 @ 引用素材'
+                : '描述画面：主体、镜头、光线、质感…；输入 @ 引用素材'
+          }
+          onChange={setPrompt}
+          onEdit={() => setPromptOverlay(true)}
         />
+        {promptOverlay ? (
+          <TextOverlay
+            title="编辑图片提示词"
+            value={prompt}
+            candidates={atCandidates}
+            chips={mentions}
+            onChange={(text, chips) => setPrompt(text, chips ?? mentions)}
+            onClose={() => setPromptOverlay(false)}
+          />
+        ) : null}
         {/* MOSS 默认 CFG 2.5，引擎对 CFG>1 强制要负向提示词；留空会自动补一条兜底，不会一生成就报错 */}
         <div className="flex items-center gap-1.5">
           <span className="shrink-0 text-[10px] text-white/30">负向</span>
           <input
             value={String(tela.negative ?? '')}
             onChange={(e) => setTela({ negative: e.target.value })}
-            placeholder={Number(tela.cfg ?? family?.cfg ?? 0) > 1 ? '留空自动用「低质量, 模糊, 畸形」' : '不用填'}
+            placeholder={Number(tela.cfg ?? familyDefaultCfg ?? 0) > 1 ? '留空自动用「低质量, 模糊, 畸形」' : '不用填'}
             title="MOSS 的 CFG>1 必须有负向提示词，留空会自动补一条兜底"
             className="h-6 w-full rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[11px] text-white/80 outline-none placeholder:text-white/25 focus:border-white/25"
           />
@@ -643,25 +781,24 @@ export function ForkImageParams({
         <div className="flex flex-wrap items-center gap-1.5">
           <span className={LABEL + ' shrink-0'}>04 · 画幅</span>
           <select
-            className={SEL_ROW + ' w-[104px] shrink-0'}
+            className={SEL_ROW + ' w-[104px] shrink-0 disabled:opacity-40'}
             value={activeTier}
+            disabled={inpaintActive}
             onChange={(e) => pickMp(e.target.value)}
-            title={`档位：${family?.label ?? '本家族'} 本机上限 ${mpCap}${capNote ? `（${capNote}）` : ''}，宽高按 32 对齐`}
+            title={inpaintActive ? '局部重绘跟随原图尺寸，不单独选档位' : '选择像素档位，宽高按 32 对齐；若引擎实际资源不足，会在任务日志中返回失败'}
           >
-            {FORK_TIERS.map((lv) => {
-              const capped = clampTier(lv.id) !== lv.id
-              return (
-                <option key={lv.id} value={lv.id}>
-                  {capped ? `${lv.id}（上限 ${mpCap}）` : `${lv.id} · ${lv.side}²`}
-                </option>
-              )
-            })}
+            {FORK_TIERS.map((lv) => (
+              <option key={lv.id} value={lv.id}>
+                {`${lv.id} · ${lv.side}²`}
+              </option>
+            ))}
           </select>
           <select
-            className={SEL_ROW + ' w-[104px] shrink-0'}
+            className={SEL_ROW + ' w-[104px] shrink-0 disabled:opacity-40'}
             value={storedAspect}
+            disabled={inpaintActive}
             onChange={(e) => pickRatio(e.target.value)}
-            title={`画幅比例（当前 ${storedW} × ${storedH}，${megapixelsOf(storedW, storedH).toFixed(2)} MP）`}
+            title={inpaintActive ? '局部重绘跟随原图比例' : `画幅比例（当前 ${storedW} × ${storedH}，${megapixelsOf(storedW, storedH).toFixed(2)} MP）`}
           >
             {FORK_RATIOS.map((id) => {
               const tooSmall = ratioTooSmall(id)
@@ -690,7 +827,7 @@ export function ForkImageParams({
               <input
                 type="number"
                 className={NUM_ROW + ' w-[52px] shrink-0'}
-                value={Number(tela.steps ?? family?.steps ?? 25)}
+                value={Number(tela.steps ?? familyDefaultSteps ?? 25)}
                 min={1}
                 max={80}
                 onChange={(e) => setTela({ steps: Math.max(1, Math.min(80, Number(e.target.value) || 1)) })}
@@ -702,7 +839,7 @@ export function ForkImageParams({
             <input
               type="number"
               className={NUM_ROW + ' w-[50px] shrink-0'}
-              value={Number(tela.cfg ?? family?.cfg ?? 2.5)}
+              value={Number(tela.cfg ?? familyDefaultCfg ?? 2.5)}
               min={0}
               max={20}
               step={0.1}
@@ -711,10 +848,28 @@ export function ForkImageParams({
           </label>
           <span
             className="ml-auto shrink-0 text-[9.5px] tabular-nums text-white/35"
-            title={legacySize ? '这张卡存的是旧尺寸，会按当前档位换算' : `${family?.label ?? '本家族'} 本机上限 ${mpCap}${capNote ? `：${capNote}` : ''}（宽高按 32 对齐）`}
+            title={
+              inpaintActive
+                ? '局部重绘跟随原图尺寸，按 16 对齐后传给引擎；实际生成失败时查看任务日志'
+                : legacySize
+                  ? '这张卡存的是旧尺寸，会按当前档位换算'
+                  : '宽高按 32 对齐；实际生成失败时查看任务日志'
+            }
           >
-            {storedW}×{storedH} · {megapixelsOf(storedW, storedH).toFixed(2)}MP
-            {legacySize ? <span className="ml-1 text-amber-300/60">旧尺寸</span> : null}
+            {inpaintActive ? (
+              node.assetWidth && node.assetHeight ? (
+                <>
+                  {node.assetWidth}×{node.assetHeight} · 跟随原图
+                </>
+              ) : (
+                <>跟随原图尺寸</>
+              )
+            ) : (
+              <>
+                {storedW}×{storedH} · {megapixelsOf(storedW, storedH).toFixed(2)}MP
+                {legacySize ? <span className="ml-1 text-amber-300/60">旧尺寸</span> : null}
+              </>
+            )}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -745,10 +900,14 @@ export function ForkImageParams({
               随机
             </button>
           </label>
-          {family?.accel ? (
+          {family?.accel && !inpaintActive ? (
             <label
               className="flex items-center gap-1.5 text-[10px] text-white/40"
-              title="作者 preset 口径：25 步压到 13 步，约 1.9 倍；关掉更接近原图细节"
+              title={
+                family.id === 'moss' && forkMode === 'edit'
+                  ? 'MOSS 编辑预设的 Spectrum 加速；关掉更接近参考图细节'
+                  : '作者 preset 口径：25 步压到 13 步，约 1.9 倍；关掉更接近原图细节'
+              }
             >
               <input
                 type="checkbox"
@@ -767,13 +926,13 @@ export function ForkImageParams({
         <div className="flex items-center gap-1.5">
           <span className={LABEL + ' shrink-0'}>06 · 可选</span>
           <span className="text-[10px] text-white/25">
-            {loraBlocked ? 'MOSS 不支持社区 LoRA' : `LoRA 最多 4 个`}
+            {loraBlocked ? 'MOSS 自动挂官方 Edit LoRA，不支持社区 LoRA' : `LoRA 最多 4 个`}
           </span>
           <button
             type="button"
             onClick={addRow}
             className="ml-auto rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-white/60 hover:bg-white/[0.08] hover:text-white"
-            title={loraBlocked ? 'MOSS 分支不实现社区 LoRA' : '追加一个 LoRA（同一文件不会重复下发，--lora 按顺序叠加）'}
+            title={loraBlocked ? 'MOSS 参考改图会自动挂载官方 Edit LoRA，不支持叠加社区 LoRA' : '追加一个 LoRA（同一文件不会重复下发，--lora 按顺序叠加）'}
           >
             + 添加 LoRA
           </button>
@@ -830,7 +989,11 @@ export function ForkImageParams({
             </div>
           ))}
           {loraBlocked ? (
-            <span className="text-[10px] text-amber-300/60">MOSS 分支不实现社区 LoRA，这里挂了引擎也会忽略</span>
+            <span className="text-[10px] text-amber-300/60">
+              {mossEditLora
+                ? `MOSS 参考改图会自动挂载官方 LoRA：${mossEditLora}；这里不能叠加社区 LoRA`
+                : 'MOSS 参考改图需要 moss_image_edit_lora_rank_64_bf16.safetensors；放进 loras 目录并刷新清单后自动挂载'}
+            </span>
           ) : null}
           {!fk?.loras?.length ? (
             <span className="text-[10px] text-white/25">清单里没有 LoRA 文件，点设置里「刷新清单」重扫</span>
@@ -882,25 +1045,138 @@ export function ForkImageParams({
         </div>
       ) : null}
 
-      <div className="flex items-center gap-2">
-        {running ? (
-          <button
-            onClick={onCancel}
-            className="flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/10 text-[12px] text-rose-200 hover:bg-rose-500/20"
-          >
-            <Icon name="stop" size={12} /> 停止生成
-          </button>
-        ) : (
-          <button
+      {inpaintActive ? (
+        <div
+          data-nodrag
+          className="rounded-lg border border-[#13d5ff]/20 bg-[#13d5ff]/[0.06] px-2 py-1.5"
+        >
+          <div className="flex items-center gap-2">
+            <span className="text-[10.5px] font-medium text-[#7deaff]">局部重绘生效中</span>
+            <button
+              type="button"
+              className="ml-auto rounded border border-white/12 px-1.5 py-0.5 text-[10px] text-white/65 hover:bg-white/10 hover:text-white/90"
+              onClick={() => setTela({ forkMode: 't2i', maskPath: undefined })}
+              title="清除当前节点的遮罩绑定并切回普通生图；磁盘上的遮罩文件不会删除"
+            >
+              退出重绘
+            </button>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <label className="flex items-center gap-1 text-[10px] text-white/55">
+              强度
+              <input
+                type="number"
+                min={0.05}
+                max={1}
+                step={0.05}
+                value={Number(tela.denoise ?? 0.75)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v)) setTela({ denoise: Math.min(1, Math.max(0.05, v)) })
+                }}
+                className="h-6 w-12 rounded border border-white/10 bg-black/30 px-1 text-[10px] text-white/85 outline-none focus:border-[#13d5ff]/50"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[10px] text-white/55">
+              羽化
+              <input
+                type="number"
+                min={0}
+                max={64}
+                step={1}
+                value={Number(tela.maskFeather ?? 12)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v)) setTela({ maskFeather: Math.min(64, Math.max(0, Math.round(v))) })
+                }}
+                className="h-6 w-12 rounded border border-white/10 bg-black/30 px-1 text-[10px] text-white/85 outline-none focus:border-[#13d5ff]/50"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[10px] text-white/55">
+              膨胀
+              <input
+                type="number"
+                min={0}
+                max={64}
+                step={1}
+                value={Number(tela.maskGrow ?? 0)}
+                onChange={(e) => {
+                  const v = Number(e.target.value)
+                  if (Number.isFinite(v)) setTela({ maskGrow: Math.min(64, Math.max(0, Math.round(v))) })
+                }}
+                className="h-6 w-12 rounded border border-white/10 bg-black/30 px-1 text-[10px] text-white/85 outline-none focus:border-[#13d5ff]/50"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center gap-1 text-[10px] text-white/55">
+              <input
+                type="checkbox"
+                checked={!!tela.maskInvert}
+                onChange={(e) => setTela({ maskInvert: e.target.checked })}
+                className="h-3 w-3 accent-[#13d5ff]"
+              />
+              反选
+            </label>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="flex items-center gap-1 border-t border-white/[0.06] pt-2.5">
+        <span className="truncate text-[11px] text-white/35" title={runHint ?? 'fork 引擎直连：参数在本节点设置卡里配置'}>
+          {runDisabled && runHint ? runHint : 'fork 引擎直连：参数在本节点设置卡里配置'}
+        </span>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {node.assetPath && projectId && (
+            <button
+              className={`flex h-8 items-center gap-1 rounded-lg px-2 text-[11.5px] ${
+                inpaintActive
+                  ? 'bg-[#13d5ff]/15 text-[#13d5ff]'
+                  : 'text-white/45 hover:bg-white/8 hover:text-white/80'
+              }`}
+              onClick={() => setMaskOpen(true)}
+              title={
+                forkMode === 'edit'
+                  ? '切到局部重绘：涂抹要重画的区域，只改那一块（会退出参考改图模式）'
+                  : '涂抹要重画的区域，只改那一块'
+              }
+            >
+              <Icon name="wand" size={11} />
+              {inpaintActive ? '重涂遮罩' : '涂抹遮罩'}
+            </button>
+          )}
+          <GenerateButton
+            running={running}
+            progress={node.progress ?? 0}
             onClick={onRun}
-            disabled={runDisabled}
-            title={needRefs && refList.length === 0 ? '改图需要参考图：点「素材导入」选本地图或素材库图，或从上游连一张图片进来' : undefined}
-            className="flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#7c5cff] text-[12px] font-medium text-white hover:bg-[#8b6dff] disabled:cursor-not-allowed disabled:bg-white/8 disabled:text-white/35"
-          >
-            <Icon name="play" size={12} /> 开始生成
-          </button>
-        )}
+            onCancel={onCancel}
+            detail={running ? progressLabel || undefined : undefined}
+          />
+        </div>
       </div>
+      {running ? (
+        <div className="h-1 overflow-hidden rounded-full bg-white/10" aria-label={`生成进度 ${progressPct}%`}>
+          <div
+            className="h-full rounded-full bg-[#8b6dff] transition-[width] duration-300 ease-out"
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+      ) : null}
+
+      {maskOpen &&
+        node.assetPath &&
+        projectId &&
+        createPortal(
+          <MaskEditor
+            projectId={projectId}
+            imagePath={node.assetPath}
+            onClose={() => setMaskOpen(false)}
+            onSaved={(savedMaskPath) => {
+              setTela({ forkMode: 'inpaint', maskPath: savedMaskPath })
+              setMaskOpen(false)
+              toast('遮罩已存好，点生成就只重画涂抹区域', 'ok')
+            }}
+          />,
+          document.body
+        )}
 
       {/* 历史提示词弹层：结构与交互照搬 H3 节点（同项目、同 kind='image'、同 9999 上限与去重） */}
       {histShown &&

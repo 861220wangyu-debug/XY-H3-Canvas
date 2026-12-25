@@ -191,11 +191,15 @@ function NodeCardBase({
         </span>
         {isBusy && (
           <span
-            className="ml-auto min-w-0 max-w-[62%] truncate text-right text-[11px] tabular-nums text-[#13d5ff]"
+            className="ml-auto min-w-0 max-w-[72%] truncate text-right text-[11px] tabular-nums text-[#13d5ff]"
             title={node.progressText}
           >
-            {node.progressText || `${Math.round((node.progress ?? 0) * 100)}%`}
-            {typeof node.genStepsTotal === 'number' && node.genStepsTotal > 0 ? ` · ${node.genStepsTotal}步` : ''}
+            {`${Math.round(pct * 100)}%`}
+            {node.progressText
+              ? ` · ${node.progressText}`
+              : typeof node.genStepsTotal === 'number' && node.genStepsTotal > 0
+                ? ` · ${node.genStepsTotal}步`
+                : ''}
           </span>
         )}
         {node.status === 'error' && (

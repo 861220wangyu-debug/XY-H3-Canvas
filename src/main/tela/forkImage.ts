@@ -46,8 +46,18 @@ export interface ForkFamily {
   knots?: number[]
   /** 9 步细节强化档采样曲线；steps=9 且本家族有 knots9 时生效 */
   knots9?: number[]
-  /** 是否支持参考图改图（--ref，最多 8 张）；MOSS 缺自带 Edit LoRA，不支持 */
+  /** 是否支持参考图改图（--ref） */
   supportsRef: boolean
+  /** 参考图上限：按 TelaCanvas 官方预设口径（MOSS 编辑 1 张 / Krea 3 张 / Qwen 8 张） */
+  maxRefs: number
+  /** 官方编辑 LoRA 的文件名与识别规则：MOSS 参考改图自动挂载，不要求用户手动选 */
+  editLoraFile?: string
+  editLoraTest?: RegExp
+  /** 官方编辑预设的步数 / CFG / Spectrum / 采样器（未填时沿用家族文生图默认） */
+  editSteps?: number
+  editCfg?: number
+  editSpectrum?: string
+  editSampler?: string
 }
 
 export const FORK_FAMILIES: ForkFamily[] = [
@@ -69,8 +79,15 @@ export const FORK_FAMILIES: ForkFamily[] = [
     // 作者 MOSS「文生图（Spectrum 加速）」preset 原样搬过来：自适应预测 + 负向跳第 22 层
     spectrum: 'on:mode=adaptive:warmup=7:tail=1:guard=1:cap=2:tol=1.0:window=2:flex=0.5:history=8:degree=4:lambda=0.1:blend=0.5',
     skipLayer: 22,
-    // MOSS 改图要自带 Edit LoRA（moss_image_edit_lora_rank_64_bf16），本机缺件，不接参考图
-    supportsRef: false
+    // MOSS 参考改图：官方 Edit LoRA + SFT 预设（30 步 / CFG 4 / 1MP 跟随参考图）。LoRA 由 runForkImage 自动挂载
+    supportsRef: true,
+    maxRefs: 1,
+    editLoraFile: 'moss_image_edit_lora_rank_64_bf16.safetensors',
+    editLoraTest: /moss_image_edit_lora/i,
+    editSteps: 30,
+    editCfg: 4,
+    editSampler: 'euler',
+    editSpectrum: 'on:warmup=8:tail=1:window=2:flex=0.75:max-consecutive=2:history=8:degree=4:lambda=0.1:blend=0.5'
   },
   {
     id: 'qwen',
@@ -88,7 +105,8 @@ export const FORK_FAMILIES: ForkFamily[] = [
     knots: [1, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0],
     // 9 步细节强化档：在 8 步曲线 0.414568 之后插 0.15
     knots9: [1, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0.15, 0],
-    supportsRef: true
+    supportsRef: true,
+    maxRefs: 8
   },
   {
     id: 'krea2',
@@ -102,7 +120,8 @@ export const FORK_FAMILIES: ForkFamily[] = [
     sampler: 'euler',
     steps: 8,
     cfg: 1,
-    supportsRef: true
+    supportsRef: true,
+    maxRefs: 3
   }
 ]
 
@@ -336,19 +355,21 @@ function scaleInPlace(buf: Buffer, dtype: string, s: number): void {
   throw new Error(`LoRA 权重是 ${dtype}，无法自动按 alpha/rank 缩放`)
 }
 
-/** 引擎能直接读 lora_A/lora_B；lora_down/lora_up 转一份缓存，alpha/rank 折进 lora_B，参数不用手调 */
-export function probeLoraFormat(file: string): 'ab' | 'downup' | 'unknown' {
+/** 引擎能直接读 lora_A/lora_B（含 MOSS Edit LoRA 的 `layers.N.proj.q.lora_A` 原生格式）；
+ *  lora_down/lora_up 转一份缓存，alpha/rank 折进 lora_B，参数不用手调 */
+export function probeLoraFormat(file: string): 'ab' | 'native' | 'downup' | 'unknown' {
   const h = readStHeader(file)
   if (!h) return 'unknown'
   const ks = Object.keys(h.map)
   if (ks.some((k) => k.endsWith('.lora_A.weight'))) return 'ab'
+  if (ks.some((k) => k.endsWith('.lora_A') || k.endsWith('.lora_B'))) return 'native'
   if (ks.some((k) => k.endsWith('.lora_down.weight'))) return 'downup'
   return 'unknown'
 }
 
 export function ensureEngineLora(file: string, cacheDir: string, onLog?: (line: string) => void): string {
   const fmt = probeLoraFormat(file)
-  if (fmt === 'ab') return file
+  if (fmt === 'ab' || fmt === 'native') return file
   if (fmt !== 'downup') {
     throw new Error(
       `LoRA 格式引擎不认识：${path.basename(file)}（既没有 lora_A/lora_B，也没有 lora_down/lora_up，可能是 LyCORIS/DoRA 之类）`
@@ -566,6 +587,16 @@ export interface ForkImageOptions {
   negativePrompt?: string
   /** 是否开家族自带的加速（MOSS 的 spectrum + 负向跳层）；不传＝开，false 关闭 */
   accelerate?: boolean
+  /** 生成模式：t2i 文生图 / edit 参考改图 / inpaint 局部重绘；不传时按 refs/canvas 自动判断 */
+  mode?: 't2i' | 'edit' | 'inpaint'
+  /** 局部重绘原图（--canvas）与遮罩（--mask）绝对路径；二者都给才算 inpaint */
+  canvasPath?: string
+  maskPath?: string
+  maskInvert?: boolean
+  maskGrow?: number
+  maskFeather?: number
+  /** 局部重绘重绘强度（--denoise，0–1） */
+  denoise?: number
   /** tokenizer 资源根（<telaRoot>/fork/assets） */
   assetsDir: string
   /** 该家族自己的 LoRA（文件名或绝对路径）；非 fork 家族的文件会被忽略 */
@@ -586,6 +617,11 @@ export interface ForkImageOptions {
   workDir: string
   onLog?: (line: string) => void
   onProgress?: (value: number, message: string) => void
+  /**
+   * 父进程定时心跳：fork 引擎采样期间不输出步进（实测管道下只在阶段结束打印一行），
+   * 用它给节点/日志续时报进度；不计入引擎存活看门狗，真卡死仍按 15 分钟超时处理。
+   */
+  onHeartbeat?: (value: number, message: string, line: string) => void
   signal?: AbortSignal
 }
 
@@ -632,7 +668,9 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
   // LoRA 只认本家族自己的文件；别的家族的 LoRA 塞进来会被引擎报错或静默无效，这里直接不带。
   // 另外引擎只读 lora_A/lora_B 命名的权重，ComfyUI 常见的 lora_down/lora_up 先转一份（alpha 折进 lora_B）。
   // 多 LoRA：引擎 --lora 可重复（实测一条命令加载两个都生效），强度按 file:s 下发；老的单值 lora 视为一行。
-  const loraRows = (
+  const isInpaint = !!(o.canvasPath && o.maskPath) && o.mode !== 'edit' && o.mode !== 't2i'
+  const mode: 't2i' | 'edit' | 'inpaint' = isInpaint ? 'inpaint' : (o.mode ?? ((o.refs ?? []).filter(Boolean).length ? 'edit' : 't2i'))
+  let loraRows = (
     o.loras?.length
       ? o.loras
       : String(o.lora ?? '').trim()
@@ -642,6 +680,19 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
     .map((r) => ({ file: String(r?.file ?? '').trim(), strength: Number(r?.strength ?? 1) }))
     .filter((r) => r.file)
     .slice(0, 4)
+  // MOSS 参考改图自动挂官方 Edit LoRA（TelaCanvas 预设口径 strength=1）：用户只要把 LoRA 放进 loras 目录即可
+  if (mode === 'edit' && o.family.editLoraTest) {
+    const editBase = [...idx.files.keys()].find((n) => o.family.editLoraTest!.test(n)) ?? o.family.editLoraFile ?? ''
+    const editPath = editBase ? idx.it(editBase) : null
+    if (!editPath) {
+      throw new Error(
+        `${o.family.label} 参考改图需要官方 Edit LoRA（${o.family.editLoraFile ?? 'moss_image_edit_lora_rank_64_bf16.safetensors'}），请先放进模型目录的 loras 文件夹`
+      )
+    }
+    if (!loraRows.some((r) => o.family.editLoraTest!.test(path.basename(r.file)))) {
+      loraRows = [{ file: editBase, strength: 1 }, ...loraRows].slice(0, 4)
+    }
+  }
   const loraArgs: string[] = []
   const loraCache = o.cacheDir ?? path.join(os.tmpdir(), 'h3-fork-lora')
   for (const row of loraRows) {
@@ -664,8 +715,10 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
 
   mkdirSync(o.workDir, { recursive: true })
   const out = path.join(o.workDir, `${o.family.id}_${Date.now()}.png`)
-  const steps = Math.max(1, Math.round(o.steps || o.family.steps))
-  const cfg = o.cfg ?? o.family.cfg
+  const defaultSteps = mode === 'edit' && o.family.editSteps ? o.family.editSteps : o.family.steps
+  const defaultCfg = mode === 'edit' && typeof o.family.editCfg === 'number' ? o.family.editCfg : o.family.cfg
+  const steps = Math.max(1, Math.round(o.steps || defaultSteps))
+  const cfg = o.cfg ?? defaultCfg
   // 精度按文件实际形态下发（不是按名字猜）：int8 → dit=int8，bf16 → dit=bf16；
   // 引擎这三族只注册了 int8，真有 bf16 档时不至于因为我们硬写 int8 而读错。
   const ckptAbs = idx.it(path.basename(o.checkpoint)) ?? o.checkpoint
@@ -674,17 +727,30 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
   const quantFlag = probe.format === 'int8' ? 'int8' : probe.format === 'bf16' ? 'bf16' : probe.format === 'fp16' ? 'bf16' : ''
   // CFG>1 必须带负向提示词，否则引擎直接 usage 报错；留空时给一条无害的默认，避免小白一生成就失败
   const neg = (o.negativePrompt ?? '').replace(/[\r\n]+/g, ' ').trim() || (cfg > 1 ? '低质量, 模糊, 畸形' : '')
-  // 加速：MOSS 的 spectrum（自适应跳步）+ 负向跳 layer，作者 preset 原样；画布上可关（accelerate=false）
-  const accel = o.accelerate !== false && !!o.family.spectrum
+  // 加速：MOSS 文生图用 t2i spectrum + 跳层 22，参考改图用官方编辑预设 spectrum，局部重绘关闭（避免与遮罩重绘冲突）
+  const spectrum = mode === 'edit' ? (o.family.editSpectrum ?? o.family.spectrum) : mode === 't2i' ? o.family.spectrum : undefined
+  const accel = mode !== 'inpaint' && o.accelerate !== false && !!spectrum
+  const skipLayer = mode === 't2i' ? o.family.skipLayer : undefined
   // knots 跟步数绑定：默认步数走 knots，9 步细节强化档走 knots9；其余步数不传，避免曲线长度对不上
   const knots = o.family.knots && steps === o.family.steps
     ? o.family.knots
     : o.family.knots9 && steps === 9
       ? o.family.knots9
       : null
-  // 参考图最多 8 张（presets input.images min1/max8）；超出截断并在日志说明
-  const refPaths = (o.refs ?? []).filter(Boolean).slice(0, 8)
-  if ((o.refs ?? []).length > 8) o.onLog?.('[fork] 参考图最多 8 张，超出部分已截断')
+  // 参考图按家族预设上限（MOSS 1 / Krea 3 / Qwen 8）；局部重绘不使用参考图，超出截断并在日志说明
+  const maxRefs = o.family.maxRefs || 8
+  const allRefs = mode === 'inpaint' ? [] : (o.refs ?? []).filter(Boolean)
+  const refPaths = allRefs.slice(0, maxRefs)
+  if (allRefs.length > maxRefs) o.onLog?.(`[fork] ${o.family.label} 参考图最多 ${maxRefs} 张，超出部分已截断`)
+  const denoise = Math.max(0.05, Math.min(1, Number.isFinite(Number(o.denoise)) ? Number(o.denoise) : 0.75))
+  const outW = Math.max(64, Math.round(o.width / 16) * 16)
+  const outH = Math.max(64, Math.round(o.height / 16) * 16)
+  let maskSpec = isInpaint ? (o.maskPath as string) : ''
+  if (isInpaint) {
+    if (o.maskInvert) maskSpec += ':invert'
+    if (Number(o.maskGrow) > 0) maskSpec += `:grow=${Math.round(Number(o.maskGrow))}`
+    if (Number(o.maskFeather) > 0) maskSpec += `:feather=${Math.round(Number(o.maskFeather))}`
+  }
   const args = [
     'render',
     '--models',
@@ -699,26 +765,28 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
     '--quant',
     'text=auto',
     '--sampler',
-    o.family.sampler,
+    (mode === 'edit' && o.family.editSampler) || o.family.sampler,
     '--steps',
     String(steps),
     ...(knots ? ['--knots', knots.join(',')] : []),
     '--cfg',
     String(cfg),
     ...(typeof o.family.shift === 'number' ? ['--shift', String(o.family.shift)] : []),
-    ...(accel && o.family.spectrum ? ['--spectrum', o.family.spectrum] : []),
-    ...(accel && typeof o.family.skipLayer === 'number' ? ['--skip-layer', String(o.family.skipLayer)] : []),
+    ...(accel && spectrum ? ['--spectrum', spectrum] : []),
+    ...(accel && typeof skipLayer === 'number' ? ['--skip-layer', String(skipLayer)] : []),
     '--width',
-    String(Math.max(64, Math.round(o.width / 16) * 16)),
+    String(outW),
     '--height',
-    String(Math.max(64, Math.round(o.height / 16) * 16)),
+    String(outH),
     '--seed',
     String(Number.isFinite(o.seed) && o.seed >= 0 ? Math.round(o.seed) : Math.floor(Math.random() * 2 ** 31)),
     '--vae',
     vae,
-    ...loraArgs,
-    // 参考图改图：--ref <绝对路径>，可重复传；不用 -i/--input
-    ...(refPaths.length ? refPaths.flatMap((p) => ['--ref', p]) : []),
+    ...(loraArgs),
+    // 参考改图：--ref <绝对路径>，可重复传；局部重绘改用 --canvas + --mask + --denoise
+    ...(isInpaint
+      ? ['--canvas', o.canvasPath as string, '--mask', maskSpec, '--denoise', String(denoise)]
+      : refPaths.flatMap((p) => ['--ref', p])),
     `--prompt=${o.prompt.replace(/[\r\n]+/g, ' ').trim()}`,
     ...(neg ? [`--prompt-neg=${neg}`] : []),
     '-o',
@@ -756,21 +824,78 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
     }
     const stderr: string[] = []
     let settled = false
+    // 进度条可能每秒刷新多次：节点事件可以高频更新，但文本日志按 3 秒或每 10% 收一条。
+    let lastProgressLogAt = 0
+    let lastProgressLogPct = -1
+    // 实测 fork 引擎在管道下采样期间不输出任何步进（只在阶段结束打印一行），
+    // 这里由父进程按耗时做心跳，避免节点一直停在启动的 6%、日志也一片空白。
+    const startedAt = Date.now()
+    const areaMP = (outW * outH) / 1_000_000
+    const activeSteps = accel && spectrum ? steps * 0.6 : steps
+    const estSec = Math.max(
+      20,
+      o.family.id === 'moss'
+        ? 25 + activeSteps * 3.0 * Math.max(0.5, areaMP)
+        : 18 + activeSteps * 1.5 * Math.max(0.5, areaMP)
+    )
+    let beatTimer: ReturnType<typeof setInterval> | null = null
+    let lastBeatLogAt = 0
     const finish = (err: Error | null, png?: string): void => {
       if (settled) return
       settled = true
+      if (beatTimer) {
+        clearInterval(beatTimer)
+        beatTimer = null
+      }
       if (err) reject(err)
       else resolve(png as string)
     }
+    const fmtClock = (sec: number): string => {
+      const s = Math.max(0, Math.floor(sec))
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+    }
     const onLine = (chunk: string): void => {
-      for (const raw of chunk.split(/\r?\n/)) {
+      // tqdm 等进度条用 \r 在同一行刷新；只按 \n 切会把一整段刷新当成一条旧日志，百分比不更新。
+      for (const raw of chunk.split(/\r\n|\n|\r/)) {
         const line = raw.trim()
         if (!line) continue
-        o.onLog?.(line)
-        const m = /(?:step|steps)?\s*(\d+)\s*\/\s*(\d+)/i.exec(line)
-        if (m && Number(m[2]) > 1) {
-          const v = Math.min(0.98, Math.max(0.06, Number(m[1]) / Number(m[2])))
-          o.onProgress?.(v, `采样 ${m[1]}/${m[2]}`)
+
+        // 只在像采样/进度条的行里认分数或百分号，避免把模型路径、日期等 a/b 文本误判成进度。
+        const looksLikeProgress = /(?:step|sampl|denois|it\/s|s\/it|%\s*[|▏▎▍▌▋▊▉█▓▒░]|[█▓▒░]{2,})/i.test(line)
+        if (!looksLikeProgress) {
+          o.onLog?.(line)
+          continue
+        }
+
+        const fraction = [...line.matchAll(/(\d+)\s*\/\s*(\d+)/g)].pop()
+        const percent = line.match(/(\d+(?:\.\d+)?)\s*%/)
+        let ratio: number | null = null
+        let message = '采样中'
+
+        if (fraction && Number(fraction[2]) > 1) {
+          ratio = Number(fraction[1]) / Number(fraction[2])
+          message = `采样 ${fraction[1]}/${fraction[2]}`
+        } else if (percent) {
+          ratio = Number(percent[1]) / 100
+        }
+
+        if (ratio === null || !Number.isFinite(ratio)) {
+          // 像进度条但没有可解析数字（例如纯块状刷新）时不把整段控制字符灌进日志。
+          continue
+        }
+
+        // 与 Studio 轮询口径一致：模型加载/编码占前 8%，采样最多映射到 96%，完成事件再补满 100%。
+        const value = Math.min(0.96, 0.08 + Math.max(0, Math.min(1, ratio)) * 0.88)
+        const pct = Math.round(value * 100)
+        o.onProgress?.(value, message)
+
+        const now = Date.now()
+        const milestone = lastProgressLogPct < 0 || pct - lastProgressLogPct >= 10
+        const timed = now - lastProgressLogAt >= 3000
+        if (milestone || timed) {
+          lastProgressLogAt = now
+          lastProgressLogPct = pct
+          o.onLog?.(`进度 ${pct}% · ${message}`)
         }
       }
     }
@@ -798,5 +923,26 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
       const head = stderr.join('').split(/\r?\n/).filter(Boolean).slice(0, 12).join('\n')
       finish(new Error(explainForkFailure(o, head, code)))
     })
+
+    const modeLabel = mode === 'inpaint' ? '局部重绘' : mode === 'edit' ? '参考改图' : '文生图'
+    o.onLog?.(
+      `${o.family.label} ${modeLabel} · ${steps} 步 · ${outW}×${outH}（约 ${areaMP.toFixed(2)}MP）；采样期间引擎不输出步进，改由画布定时续时报进度`
+    )
+    if (o.onHeartbeat) {
+      beatTimer = setInterval(() => {
+        if (settled || o.signal?.aborted) return
+        const elapsed = (Date.now() - startedAt) / 1000
+        const frac = 1 - Math.exp(-elapsed / Math.max(25, estSec * 1.1))
+        const value = Math.min(0.95, 0.07 + 0.88 * frac)
+        const pct = Math.round(value * 100)
+        const stage = elapsed < 20 ? '加载模型 / 编码提示词' : '采样中'
+        const message = `${stage}（引擎无实时步进，已用 ${fmtClock(elapsed)}）`
+        o.onHeartbeat?.(
+          value,
+          message,
+          `运行中 ${fmtClock(elapsed)} · ${steps} 步 · ${outW}×${outH}（约 ${areaMP.toFixed(2)}MP）· ${stage}（约 ${pct}%）`
+        )
+      }, 3000)
+    }
   })
 }
