@@ -5,10 +5,11 @@ import { app } from 'electron'
 import { runtimeIntegrity } from './integrity'
 import { ensurePreviewBridge } from './previewBridge'
 import { prepareTelaOutputLink } from '../outputDir'
+import { ensureModelsLayout, resolveModelsDir } from '../modelDir'
 
 /**
  * 内置 Tela 服务启动器：打包后 tela 运行时随应用一起分发（<应用目录>\tela 或 resources\tela）。
- * 只拉起 Studio（FastAPI），模型目录由用户在设置里选；不选则沿用 tela/studio_config.json 的 models_dir。
+ * 只拉起 Studio（FastAPI），模型目录由用户在设置里选；不选则统一使用应用目录下的 models。
  */
 /** applyStudioUpdate 结果：verified=true 表示已经确认新版本在线 */export interface StudioApplyResult {
   ok: boolean
@@ -240,70 +241,8 @@ export class TelaLauncher {
     }
   }
 
-  private looksLikeModelLibrary(dir: string): boolean {
-    try {
-      return (
-        fs.existsSync(dir) &&
-        fs.statSync(dir).isDirectory() &&
-        ['diffusion_models', 'text_encoders', 'vae', 'loras', 'checkpoints'].some((name) =>
-          fs.existsSync(path.join(dir, name))
-        )
-      )
-    } catch {
-      return false
-    }
-  }
-
-  /**
-   * 手动解压新版到新目录时，默认模型库会随安装目录变化。
-   * 只在常见的同级解压目录里找最近使用过的 tela/models，不做整盘扫描。
-   */
-  private discoverSiblingModelDir(root: string): string {
-    if (!app.isPackaged) return ''
-    const currentModels = path.resolve(root, 'models').toLowerCase()
-    const versionParent = path.dirname(path.dirname(path.resolve(root)))
-    const seen = new Set<string>()
-    let best = ''
-    let bestMtime = 0
-
-    const considerInstallDir = (installDir: string): void => {
-      const modelDir = path.join(installDir, 'tela', 'models')
-      const key = path.resolve(modelDir).toLowerCase()
-      if (!key || key === currentModels || seen.has(key) || !this.looksLikeModelLibrary(modelDir)) return
-      seen.add(key)
-      let mtime = 0
-      try {
-        mtime = fs.statSync(modelDir).mtimeMs
-      } catch {
-        /* ignore */
-      }
-      if (!best || mtime >= bestMtime) {
-        best = modelDir
-        bestMtime = mtime
-      }
-    }
-
-    try {
-      for (const entry of fs.readdirSync(versionParent, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
-        const child = path.join(versionParent, entry.name)
-        considerInstallDir(child)
-        try {
-          for (const nested of fs.readdirSync(child, { withFileTypes: true })) {
-            if (nested.isDirectory()) considerInstallDir(path.join(child, nested.name))
-          }
-        } catch {
-          /* 无权限读取的解压目录直接跳过 */
-        }
-      }
-    } catch {
-      /* 父目录不可读时使用当前安装目录默认值 */
-    }
-    return best
-  }
-
-  /** 把最终模型目录写进内置 Tela 的 studio_config.json（服务没起也能生效） */
-  private applyModelsDir(root: string): void {
+  /** 把最终模型目录写进内置 Tela 的 studio_config.json（服务没起也能生效），返回实际目录 */
+  private applyModelsDir(root: string): string {
     const cfgPath = path.join(root, 'studio_config.json')
     let cfg: Record<string, unknown> = {}
     try {
@@ -312,11 +251,8 @@ export class TelaLauncher {
       cfg = {}
     }
 
-    const canvasDir = (this.modelsDir() ?? '').trim()
-    const telaDir = typeof cfg['models_dir'] === 'string' ? cfg['models_dir'].trim() : ''
-    // 画布显式选择优先；否则保留用户在 Tela 原生界面写入的目录；
-    // 两者都为空时，尝试继承相邻旧解压目录，最后才落到当前包内 models。
-    const dir = canvasDir || telaDir || this.discoverSiblingModelDir(root) || path.join(root, 'models')
+    // 画布显式选择优先；未选择时统一落到应用目录下的 models，不再继承 Tela 旧配置或安装目录外的模型库。
+    const dir = ensureModelsLayout(resolveModelsDir(this.modelsDir()))
 
     try {
       cfg['models_dir'] = dir
@@ -324,11 +260,7 @@ export class TelaLauncher {
     } catch {
       /* 配置写不进去就让用户到工作台里改 */
     }
-    try {
-      this.persistResolvedModelsDir?.(dir)
-    } catch {
-      /* 全局记忆失败不影响 Tela 启动 */
-    }
+    return dir
   }
 
   /**
@@ -521,10 +453,28 @@ export class TelaLauncher {
 
     const port = this.portNum()
 
-    // 已经在跑（用户自己开的或上一次启动的）就直接复用，避免起第二个端口
+    // 已经在跑（用户自己开的或上一次启动的）就直接复用，避免起第二个端口。
+    // 但仍要把画布解析出的模型目录同步给在线服务，否则旧进程会继续沿用它启动时的旧目录。
     try {
       const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
-      if (alive.ok) return { ok: true, message: 'Tela 服务已在线，直接复用', root }
+      if (alive.ok) {
+        const dir = this.applyModelsDir(root)
+        try {
+          const status = (await alive.json()) as { config?: Record<string, unknown> }
+          const current = String(status.config?.['models_dir'] ?? '').trim()
+          if (current.toLowerCase() !== dir.toLowerCase()) {
+            await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/settings`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ models_dir: dir }),
+              signal: AbortSignal.timeout(120_000)
+            })
+          }
+        } catch {
+          /* 在线服务暂时拒绝写配置时不影响复用，用户仍可在设置页手动保存 */
+        }
+        return { ok: true, message: 'Tela 服务已在线，直接复用', root }
+      }
     } catch {
       /* 未在线，继续启动 */
     }

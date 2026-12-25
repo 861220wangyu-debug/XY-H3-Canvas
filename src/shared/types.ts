@@ -1,4 +1,5 @@
 import type { CustomWorkflow } from './workflow'
+import type { TelaGenerateArgs } from './ipc'
 
 export type ProviderKind = 'openai-compatible'
 export interface Provider {
@@ -98,7 +99,7 @@ export interface TelaConfig {
   timeoutMs: number
   /** 参考素材先走 /api/upload 换成绝对路径再提交 */
   autoUploadRefs: boolean
-  /** 上次在画布里选的模型目录（空 = 用 Tela 自己的 models_dir） */
+  /** 上次在画布里手动选的模型目录（空 = 默认使用应用目录下的 models） */
   modelsDir?: string
   /** 启动画布时自动拉起内置 Tela 服务 */
   launchOnStart?: boolean
@@ -454,6 +455,8 @@ export interface AppConfig {
   ui: UiPrefs
   /** 视频/图像生成默认落盘目录，空则用项目目录 */
   outputDir?: string
+  /** 删除资产库条目时是否同步删除本地文件；默认关闭，避免误删原文件 */
+  syncLocalAssets: boolean
   /** ffmpeg 路径（剪辑导出用） */
   ffmpegPath?: string
   /** 用户上传的自定义工作流 */
@@ -530,6 +533,8 @@ export interface Job {
   remoteId?: string
   /** fork 引擎本地子进程任务：不经 Tela Studio 队列，无 remoteId */
   local?: boolean
+  /** 尚未开始执行的画布队列参数（应用重启后恢复排队用；开始执行后清空） */
+  queueArgs?: TelaGenerateArgs
   /** 结果文件路径（Tela 通道） */
   resultPaths?: string[]
   /** 本次实际下发的参考图（绝对路径，顺序即 <image1…N>）；fork 直连时落盘存证，便于核对 --ref */

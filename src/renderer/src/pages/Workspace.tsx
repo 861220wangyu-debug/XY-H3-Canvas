@@ -313,6 +313,9 @@ export default function Workspace({
   if (rail !== 'none') lastRailRef.current = rail
   const railShown = rail !== 'none' ? rail : lastRailRef.current
   const [railMounted, setRailMounted] = useState(false)
+  const [libSelect, setLibSelect] = useState(false)
+  const [libPicked, setLibPicked] = useState<Set<string>>(new Set())
+  const syncLocalAssets = config?.syncLocalAssets === true
   useEffect(() => {
     if (rail !== 'none') {
       setRailMounted(true)
@@ -321,6 +324,25 @@ export default function Workspace({
     const t = window.setTimeout(() => setRailMounted(false), 270)
     return () => window.clearTimeout(t)
   }, [rail])
+  useEffect(() => {
+    setLibSelect(false)
+    setLibPicked(new Set())
+  }, [rail, projectId])
+  const deleteLibraryAssets = async (ids: string[]): Promise<void> => {
+    if (!projectId || !ids.length) return
+    const name = ids.length === 1 ? `「${assets.find((a) => a.id === ids[0])?.fileName ?? '素材'}」` : `选中的 ${ids.length} 项`
+    const effect = syncLocalAssets ? '同时删除对应的本地文件，已引用这些路径的节点可能失效。' : '只移除资产库记录，本地文件会保留。'
+    if (!window.confirm(`确定从资产库删除${name}？${effect}`)) return
+    try {
+      const res = await window.api.asset.removeMany(projectId, ids)
+      await refreshAssets()
+      setLibPicked(new Set())
+      setLibSelect(false)
+      toast(`已删除 ${res.removed} 项${res.failed.length ? `，${res.failed.length} 项失败` : ''}`, res.failed.length ? 'warn' : 'ok')
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    }
+  }
   const [addMenu, setAddMenu] = useState<null | { x: number; y: number; link?: { from: string; side: 'left' | 'right' } }>(null)
   const [pendingPoint, setPendingPoint] = useState<{ x: number; y: number } | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
@@ -854,6 +876,11 @@ export default function Workspace({
           }
           // 本地 fork 任务由本地子进程跑、不进 Studio 队列：终态由主进程事件回写，对账一律跳过
           if ((j as { local?: boolean }).local === true) {
+            missRef.delete(n.id)
+            continue
+          }
+          // 画布统一队列里尚未派发的 H3 任务：没有远端 id 是正常的，等主进程按队列顺序启动
+          if (j.status === 'queued' && (j as { queueArgs?: unknown }).queueArgs) {
             missRef.delete(n.id)
             continue
           }
@@ -4049,6 +4076,7 @@ export default function Workspace({
                     )
                   ).filter(Boolean)}
                   onAssetsChanged={refreshAssets}
+                  syncLocalAssets={syncLocalAssets}
                   notify={(message, type) => toast(message, type ?? 'ok')}
                   kind={(selectedNode?.kind as 'image' | 'video' | null) ?? null}
                   activeIds={[
@@ -4099,19 +4127,75 @@ export default function Workspace({
                 />
               )}
               {railShown === 'library' && (
-                <div className="space-y-1">
-                  {assets.map((a) => (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1">
                     <button
-                      key={a.id}
-                      onClick={() => void window.api.system.showItem(a.filePath)}
-                      className="flex w-full items-center gap-2 rounded-lg px-1 py-1.5 text-left text-[12px] text-white/60 hover:bg-white/5"
+                      onClick={() => {
+                        setLibSelect((v) => !v)
+                        setLibPicked(new Set())
+                      }}
+                      className={`h-7 rounded-md px-2 text-[10.5px] ${libSelect ? 'bg-white/[0.14] text-white' : 'bg-white/[0.06] text-white/55 hover:text-white'}`}
                     >
-                      <span className="h-8 w-8 shrink-0 overflow-hidden rounded bg-white/5">
-                        <Thumb path={a.filePath} size={160} className="h-full w-full object-cover" />
-                      </span>
-                      <span className="truncate">{a.fileName}</span>
+                      {libSelect ? '完成管理' : '批量管理'}
                     </button>
-                  ))}
+                    {libSelect && (
+                      <button
+                        disabled={!libPicked.size}
+                        onClick={() => void deleteLibraryAssets(Array.from(libPicked))}
+                        className="flex h-7 items-center gap-1 rounded-md bg-rose-500/15 px-2 text-[10.5px] text-rose-200 hover:bg-rose-500/25 disabled:opacity-35"
+                      >
+                        <Icon name="trash" size={11} /> 删除{libPicked.size ? `（${libPicked.size}）` : ''}
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-[10px] leading-4 text-white/30">
+                    {syncLocalAssets ? '已开启同步管理本地资产：删除会同时移除本地文件。' : '未开启同步管理本地资产：删除只移除资产库记录，本地文件保留。'}
+                  </div>
+                  <div className="space-y-1">
+                    {assets.map((a) => {
+                      const active = libSelect && libPicked.has(a.id)
+                      return (
+                        <div
+                          key={a.id}
+                          className={`group flex items-center gap-1 rounded-lg ${active ? 'bg-white/10' : 'hover:bg-white/5'}`}
+                        >
+                          <button
+                            onClick={() => {
+                              if (libSelect) {
+                                setLibPicked((prev) => {
+                                  const next = new Set(prev)
+                                  if (next.has(a.id)) next.delete(a.id)
+                                  else next.add(a.id)
+                                  return next
+                                })
+                              } else {
+                                void window.api.system.showItem(a.filePath)
+                              }
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-2 px-1 py-1.5 text-left text-[12px] text-white/60 hover:text-white/85"
+                            title={libSelect ? '选择该资产' : '在文件夹中显示'}
+                          >
+                            {libSelect && (
+                              <span className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border ${active ? 'border-[#35e6c2] bg-[#35e6c2] text-[#07110f]' : 'border-white/25'}`}>
+                                {active && <Icon name="check" size={9} />}
+                              </span>
+                            )}
+                            <span className="h-8 w-8 shrink-0 overflow-hidden rounded bg-white/5">
+                              <Thumb path={a.filePath} size={160} className="h-full w-full object-cover" />
+                            </span>
+                            <span className="truncate">{a.fileName}</span>
+                          </button>
+                          <button
+                            onClick={() => void deleteLibraryAssets([a.id])}
+                            className="mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-white/25 hover:bg-rose-500/15 hover:text-rose-200"
+                            title={syncLocalAssets ? '删除资产并删除本地文件' : '从资产库移除，不删除本地文件'}
+                          >
+                            <Icon name="trash" size={12} />
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
                   {!assets.length && <div className="px-2 py-6 text-center text-[12px] text-white/30">资产库为空</div>}
                 </div>
               )}

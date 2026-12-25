@@ -292,14 +292,33 @@ export class Repo {
     return list[idx]
   }
 
-  deleteAsset(projectId: string, assetId: string): void {
+  deleteAsset(projectId: string, assetId: string, deleteFile = true): void {
+    this.deleteAssets(projectId, [assetId], deleteFile)
+  }
+
+  /** 批量移除项目资产；deleteFile=false 时仅移除资产库索引，保留本地文件 */
+  deleteAssets(projectId: string, assetIds: string[], deleteFile = true): { removed: number; failed: Array<{ id: string; error: string }> } {
+    const ids = new Set(assetIds)
     const list = this.assetsIndex(projectId)
-    const target = list.find((a) => a.id === assetId)
-    if (target) fs.rmSync(target.filePath, { force: true })
-    this.writeAssets(
-      projectId,
-      list.filter((a) => a.id !== assetId)
-    )
+    const targets = list.filter((a) => ids.has(a.id))
+    const failed: Array<{ id: string; error: string }> = []
+    const removedIds = new Set<string>()
+    for (const target of targets) {
+      try {
+        if (deleteFile && target.filePath && fs.existsSync(target.filePath)) {
+          const st = fs.statSync(target.filePath)
+          if (st.isFile()) fs.rmSync(target.filePath, { force: true })
+        }
+        removedIds.add(target.id)
+      } catch (e) {
+        failed.push({ id: target.id, error: e instanceof Error ? e.message : String(e) })
+      }
+    }
+    if (removedIds.size) {
+      this.writeAssets(projectId, list.filter((a) => !removedIds.has(a.id)))
+      this.updateProject(projectId, {})
+    }
+    return { removed: removedIds.size, failed }
   }
 
   // ---------- 任务 ----------

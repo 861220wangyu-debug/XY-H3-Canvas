@@ -26,6 +26,7 @@ import {
   type ModelFileGroups
 } from './forkImage'
 import type { Repo } from '../repo'
+import { resolveModelsDir } from '../modelDir'
 
 const uid = (prefix: string): string => `${prefix}_${Math.random().toString(36).slice(2, 10)}`
 
@@ -60,8 +61,14 @@ export interface TelaRuntimeConfig {
  */
 export class TelaService {
   private timers = new Map<string, NodeJS.Timeout>()
-  /** fork 引擎（MOSS / Qwen-Image / Krea 2）直连任务：取消靠 AbortController 结束子进程 */
-  private forkJobs = new Map<string, AbortController>()
+  /** 画布级任务队列：同一时间只执行一个 Tela 任务（H3 官方管线与 fork 引擎共用） */
+  private activeJobId: string | null = null
+  private activeController: AbortController | null = null
+  /** 官方远端任务轮询结束回调：取消/完成时释放队列占用 */
+  private pollDone = new Map<string, () => void>()
+  private disposed = false
+  /** 服务启动时刻：只对账本次启动前遗留的任务，不误伤启动后刚提交的新任务 */
+  private readonly startedAt = Date.now()
   private streamOff: (() => void) | null = null
   private lastPreviewAt = 0
   /** 与「设置 → 实时预览解码」同一份 Studio 配置（/api/status 的 config.preview_mode），不另设工作台预览档位 */
@@ -313,38 +320,99 @@ export class TelaService {
     }
   }
 
-  async submit(args: TelaGenerateArgs): Promise<Job> {
-    // 新任务重置取景比例锁：上一次 16:9 任务的比例不能带到这次竖图任务上
-    this.ratioLock = undefined
-    const raw = (args.params ?? {}) as NodeGen
+  private normalizeGen(raw: Record<string, unknown> | undefined): NodeGen {
+    const source = raw ?? {}
     const gen: NodeGen = {
       ...defaultGen,
-      ...Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== undefined && v !== null && v !== '')),
-      submode: raw.submode ?? ''
+      ...Object.fromEntries(Object.entries(source).filter(([, v]) => v !== undefined && v !== null && v !== '')),
+      submode: (source.submode as string) ?? ''
     }
     // 未显式给的采样参数仍用全局默认；空字符串 lora 代表不套
-    if (!raw.lora) gen.lora = ''
+    if (!source.lora) gen.lora = ''
+    return gen
+  }
+
+  private queuedTelaJobs(): Job[] {
+    return this.repo
+      .listJobs()
+      .filter((j) => j.backend === 'tela' && j.status === 'queued' && j.queueArgs)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  private hasRunningTelaJob(): boolean {
+    return this.repo.listJobs().some((j) => j.backend === 'tela' && j.status === 'running')
+  }
+
+  private queueAheadCount(jobId?: string): number {
+    const jobs = this.repo.listJobs()
+    const waiting = jobs.filter((j) => j.backend === 'tela' && j.status === 'queued' && j.id !== jobId && j.queueArgs).length
+    const running = jobs.filter((j) => j.backend === 'tela' && j.status === 'running').length
+    return waiting + running
+  }
+
+  /** 画布统一队列：同一时间只派发一个任务；H3 官方任务与 fork 任务共用此队列 */
+  private drainQueue(): void {
+    if (this.disposed || this.activeJobId || this.pollDone.size > 0) return
+    // 重启对账恢复的官方远端任务仍为 running 时，先等它结束再取本地队列
+    if (this.hasRunningTelaJob()) return
+    const next = this.queuedTelaJobs()[0]
+    const args = next?.queueArgs
+    if (!next || !args) return
+
+    this.activeJobId = next.id
+    this.activeController = new AbortController()
+    this.repo.updateJob(next.id, {
+      status: 'running',
+      queueArgs: undefined,
+      progress: { value: 0.03, max: 1 },
+      message: '开始执行',
+      log: [...next.log, '轮到执行']
+    })
+    this.emit({
+      jobId: next.id,
+      nodeId: next.nodeId ?? '',
+      type: 'progress',
+      progress: 0.03,
+      message: '开始执行'
+    })
+    void this.execute(next, args, this.activeController)
+  }
+
+  private async execute(job: Job, args: TelaGenerateArgs, controller: AbortController): Promise<void> {
+    try {
+      this.ratioLock = undefined
+      const gen = this.normalizeGen(job.params)
+      const forkFamily = job.local && args.kind === 'image' ? detectForkFamily(this.pickedCheckpoint(gen)) : null
+      if (forkFamily) {
+        await this.runFork(job, gen, args, forkFamily, controller)
+      } else {
+        await this.dispatchOfficial(job, args, controller.signal)
+      }
+    } catch (e) {
+      this.fail(job, e)
+    } finally {
+      if (this.activeJobId === job.id) {
+        this.activeJobId = null
+        this.activeController = null
+      }
+      this.drainQueue()
+    }
+  }
+
+  async submit(args: TelaGenerateArgs): Promise<Job> {
+    const gen = this.normalizeGen((args.params ?? {}) as Record<string, unknown>)
 
     // fork 引擎家族（MOSS-Image / Qwen-Image 2.1 / Krea 2）：官方 Studio 没有这些家族的编译入口，
     // 且图片管线会固定注入 --image-vae（三族白名单不收），所以这里绕过 Studio 直连引擎跑 CLI。
     const forkFamily = args.kind === 'image' ? detectForkFamily(this.pickedCheckpoint(gen)) : null
 
-    // 防重复提交：两个判断都在创建新 Job 之前完成，不造出立刻失败的脏 job。
-    // 同一节点已有 running/queued 任务 → 拦下，带上 job id 和处置方式
+    // 同一节点已有 running/queued 任务 → 拦下，避免两个任务回写同一节点；
+    // 不同节点统一进入画布队列，由 drainQueue 按提交顺序串行执行。
     const nodeBusy = this.repo
       .listJobs()
       .find((j) => j.nodeId === args.nodeId && (j.status === 'running' || j.status === 'queued'))
     if (nodeBusy) {
       throw new Error(`该节点已有任务在跑（任务 ${nodeBusy.id}，状态 ${nodeBusy.status}），请等它完成或先点停止后再生成。`)
-    }
-    // fork 引擎每个子进程都要加载约 9GB 模型，本机 12G 显存 / 16G 内存不能同时起两个。
-    // 必须连同 queued 一起拦：createJob 后到置 running 之间还有 modelsDir / refs 上传的异步窗口，
-    // 只查 running 会让第二个进程在这期间放行。
-    const forkRunning = this.repo
-      .listJobs()
-      .find((j) => j.local === true && (j.status === 'running' || j.status === 'queued'))
-    if (forkRunning) {
-      throw new Error(`已有 fork 图片任务在跑（任务 ${forkRunning.id}），等它完成或先点停止；不要同时起多个 fork 子进程。`)
     }
 
     // spark-reblock-reuse 是 tela v0.5.20 才认的参数。低版本引擎收到会当成未知开关，
@@ -366,8 +434,11 @@ export class TelaService {
           : args.kind === 'upscale'
             ? 'tela-upscale'
             : 'tela-swap'
+    const jobId = uid('j')
+    const ahead = this.queueAheadCount(jobId)
+    const queueMsg = ahead > 0 ? `排队中（前面还有 ${ahead} 个任务）` : '已加入生成队列'
     const job: Job = {
-      id: uid('j'),
+      id: jobId,
       kind: jobKind,
       nodeId: args.nodeId,
       backend: 'tela',
@@ -379,70 +450,73 @@ export class TelaService {
       model: gen.lora || 'tela',
       seed: Number(gen.seed ?? -1),
       params: { ...gen },
+      queueArgs: { ...args, params: { ...gen } },
       assetIds: [],
       progress: { value: 0.02, max: 1 },
       createdAt: now,
       updatedAt: now,
-      log: ['提交到 Tela 队列']
+      log: [queueMsg]
     }
     this.repo.createJob(job)
-    this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'queued', progress: 0.02, message: '已提交到 Tela 队列' })
-
-    void (async () => {
-      try {
-        // fork 分支复用上面提交前算好的 forkFamily（不重复检测底模）；官方 Studio 没有这三族入口，
-        // 且图片管线会固定注入 --image-vae（三族白名单不收），所以这里绕过 Studio 直连引擎跑 CLI。
-        if (forkFamily) {
-          await this.runFork(job, gen, args, forkFamily)
-          return
-        }
-
-        if ((args.kind === 'image' || args.kind === 'video') && gen.submode === 'inpaint') {
-          const canvasPath = args.canvasPath?.trim()
-          const maskPath = args.maskPath?.trim()
-          if (!canvasPath || !existsSync(canvasPath)) {
-            throw new Error('局部重绘缺少可读取的原图或原片，请重新打开遮罩编辑器并保存后再生成。')
-          }
-          if (!maskPath || !existsSync(maskPath)) {
-            throw new Error('局部重绘缺少遮罩文件，请重新涂抹并保存遮罩后再生成。')
-          }
-        }
-
-        const refs = await this.prepareRefs(args, gen)
-        if (args.kind === 'swap' && !refs.video) throw new Error('换人节点需要上游连入一段视频')
-        if (args.kind === 'upscale' && !(refs.video || refs.images[0]))
-          throw new Error('超分节点需要上游连入一张图片或一段视频')
-        this.ensureStream()
-
-        // 预览参数完全交给 Studio（设置里保存的 preview_mode 决定 --preview 的值），
-        // 画布不再往 extra_args 里塞 --preview-scale：放大一档就把 SSE 帧量抬到 200KB+，帧率直接崩
-        const engineCli = this.runtime().engineCli
-        const res =
-          args.kind === 'video'
-            ? await this.client.generateVideo(buildVideoRequest(gen, args.prompt, refs, engineCli))
-            : args.kind === 'image'
-              ? await this.client.generateImage(buildImageRequest(gen, args.prompt, refs, engineCli))
-              : args.kind === 'upscale'
-                ? await this.client.generateUpscale(buildUpscaleRequest(gen, (refs.video || refs.images[0]) as string))
-                : await this.client.generateSwap(buildSwapRequest(gen, args.prompt, refs))
-
-        const task = res.tasks?.[0]
-        if (!task?.id) throw new Error('Tela 未返回任务 id')
-        this.repo.updateJob(job.id, { status: 'running', remoteId: task.id, progress: { value: 0.05, max: 1 } })
-        this.emit({
-          jobId: job.id,
-          nodeId: job.nodeId ?? '',
-          type: 'progress',
-          progress: 0.05,
-          message: res.queued > 1 ? `批量 ${res.queued} 个任务已入队（画布按首个任务回写）` : '排队中'
-        })
-        this.poll(job, task.id, args.projectId)
-      } catch (e) {
-        this.fail(job, e)
-      }
-    })()
-
+    this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'queued', progress: 0.02, message: queueMsg })
+    this.drainQueue()
     return job
+  }
+
+  /** 官方 Studio 管线派发：只有轮到自己（画布队列空闲）时才上传素材并提交后端 */
+  private async dispatchOfficial(job: Job, args: TelaGenerateArgs, signal: AbortSignal): Promise<void> {
+    const gen = this.normalizeGen(job.params)
+    const ensureActive = (): void => {
+      if (signal.aborted) throw new Error('任务已取消')
+    }
+    ensureActive()
+
+    if ((args.kind === 'image' || args.kind === 'video') && gen.submode === 'inpaint') {
+      const canvasPath = args.canvasPath?.trim()
+      const maskPath = args.maskPath?.trim()
+      if (!canvasPath || !existsSync(canvasPath)) {
+        throw new Error('局部重绘缺少可读取的原图或原片，请重新打开遮罩编辑器并保存后再生成。')
+      }
+      if (!maskPath || !existsSync(maskPath)) {
+        throw new Error('局部重绘缺少遮罩文件，请重新涂抹并保存遮罩后再生成。')
+      }
+    }
+
+    const refs = await this.prepareRefs(args, gen)
+    ensureActive()
+    if (args.kind === 'swap' && !refs.video) throw new Error('换人节点需要上游连入一段视频')
+    if (args.kind === 'upscale' && !(refs.video || refs.images[0]))
+      throw new Error('超分节点需要上游连入一张图片或一段视频')
+    this.ensureStream()
+
+    // 预览参数完全交给 Studio（设置里保存的 preview_mode 决定 --preview 的值），
+    // 画布不再往 extra_args 里塞 --preview-scale：放大一档就把 SSE 帧量抬到 200KB+，帧率直接崩
+    const engineCli = this.runtime().engineCli
+    const res =
+      args.kind === 'video'
+        ? await this.client.generateVideo(buildVideoRequest(gen, args.prompt, refs, engineCli))
+        : args.kind === 'image'
+          ? await this.client.generateImage(buildImageRequest(gen, args.prompt, refs, engineCli))
+          : args.kind === 'upscale'
+            ? await this.client.generateUpscale(buildUpscaleRequest(gen, (refs.video || refs.images[0]) as string))
+            : await this.client.generateSwap(buildSwapRequest(gen, args.prompt, refs))
+
+    const task = res.tasks?.[0]
+    if (signal.aborted) {
+      // 取消发生在提交请求在途时：把已经建出来的远端任务一并撤掉，别让它在后台继续跑
+      if (task?.id) void this.client.cancel(task.id).catch(() => undefined)
+      throw new Error('任务已取消')
+    }
+    if (!task?.id) throw new Error('Tela 未返回任务 id')
+    this.repo.updateJob(job.id, { status: 'running', remoteId: task.id, progress: { value: 0.05, max: 1 } })
+    this.emit({
+      jobId: job.id,
+      nodeId: job.nodeId ?? '',
+      type: 'progress',
+      progress: 0.05,
+      message: res.queued > 1 ? `批量 ${res.queued} 个任务已入队（画布按首个任务回写）` : '已提交到 Tela 引擎'
+    })
+    await this.poll(job, task.id, args.projectId)
   }
 
   /** 图片节点选中的底模：专家参数落在 recipeParams.checkpoint，兜底读节点级同名字段 */
@@ -457,7 +531,13 @@ export class TelaService {
    * fork 引擎直连：自己拼 CLI、自己收产物，不经 Studio。
    * 这样 MOSS-Image / Qwen-Image 2.1 / Krea 2 才能用上（Studio 的图片管线会把这三族拒收的 --image-vae 塞进去）。
    */
-  private async runFork(job: Job, gen: NodeGen, args: TelaGenerateArgs, family: ForkFamily): Promise<void> {
+  private async runFork(
+    job: Job,
+    gen: NodeGen,
+    args: TelaGenerateArgs,
+    family: ForkFamily,
+    controller: AbortController
+  ): Promise<void> {
     const cfg = this.runtime()
     const root = cfg.forkRoot?.() ?? null
     const exe = forkEnginePath(root)
@@ -466,8 +546,10 @@ export class TelaService {
         '没有找到 fork 引擎（应为 <Tela 目录>\\fork\\bin\\tela.exe）。MOSS-Image / Qwen-Image 2.1 / Krea 2 只有 fork 版 tela 支持，官方 tela.exe 里没有这三族。'
       )
     }
+    if (controller.signal.aborted) throw new Error('任务已取消')
     const modelsDir = await this.modelsDir()
     if (!modelsDir) throw new Error('还没有配置模型目录，fork 引擎找不到模型文件（设置 → Tela 后端 → 模型目录）')
+    if (controller.signal.aborted) throw new Error('任务已取消')
 
     // 生成模式：局部重绘（inpaint）用 --canvas/--mask/--denoise；参考改图（edit）用 --ref；其余纯文生图
     const forkMode: 't2i' | 'edit' | 'inpaint' =
@@ -528,8 +610,6 @@ export class TelaService {
     }
     const checkpoint = this.pickedCheckpoint(gen)
     const projectId = args.projectId ?? job.projectId ?? ''
-    const controller = new AbortController()
-    this.forkJobs.set(job.id, controller)
     this.repo.updateJob(job.id, {
       status: 'running',
       progress: { value: 0.06, max: 1 },
@@ -597,6 +677,7 @@ export class TelaService {
     }
 
     try {
+      if (controller.signal.aborted) throw new Error('任务已取消')
       const png = await runForkImage({
         exe,
         modelsDir,
@@ -698,7 +779,6 @@ export class TelaService {
       if (latest?.status !== 'canceled' && latest?.status !== 'succeeded' && !timedOut) throw e
     } finally {
       clearInterval(watchdog)
-      this.forkJobs.delete(job.id)
     }
   }
 
@@ -710,16 +790,9 @@ export class TelaService {
       : { checkpoints: [], loras: [], vaes: [], textEncoders: [] }
   }
 
-  /** fork 引擎要的模型目录：优先画布设置里记的，没记就用 Studio 的 models_dir（与引擎共用一份模型） */
+  /** fork 引擎要的模型目录：画布手动指定优先，否则统一使用应用目录下的 models */
   private async modelsDir(): Promise<string> {
-    const own = (this.runtime().modelsDir || '').trim()
-    if (own) return own
-    try {
-      const s = await this.client.status()
-      return String(s.config?.['models_dir'] ?? '').trim()
-    } catch {
-      return ''
-    }
+    return resolveModelsDir(this.runtime().modelsDir)
   }
 
   private async prepareRefs(args: TelaGenerateArgs, gen: NodeGen): Promise<RefBundle> {
@@ -835,11 +908,23 @@ export class TelaService {
       this.repo.updateJob(job.id, { log: [...(latest.log ?? job.log), `终态后忽略的失败：${msg}`] })
       return
     }
-    this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [...job.log, msg] })
+    this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [...(latest?.log ?? job.log), msg] })
     this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
   }
 
-  private poll(job: Job, remoteId: string, projectId: string): void {
+  private poll(job: Job, remoteId: string, projectId: string): Promise<void> {
+    return new Promise<void>((resolvePoll) => {
+      let settled = false
+      const finishPoll = (): void => {
+        if (settled) return
+        settled = true
+        if (this.pollDone.get(job.id) === finishPoll) this.pollDone.delete(job.id)
+        resolvePoll()
+        // 重启对账恢复的远端任务不在 execute() 里，结束时也要拉起下一个队列任务
+        queueMicrotask(() => this.drainQueue())
+      }
+      this.pollDone.set(job.id, finishPoll)
+
     // timeoutMs 只约束「连续联系不上 Tela」，不能从提交时起算总时长：
     // 排队和真实渲染都算在总时长里，0.5–15 秒视频在单卡上很容易超过 90 分钟；
     // 以前超时后只把画布 Job 标成 failed，既不取消远端任务也不收结果，造成“节点爆红但后端还在跑”。
@@ -854,8 +939,10 @@ export class TelaService {
     /** 后端这轮真正跑的总步数，完成事件里一并回写 */
     let lastSteps = 0
     const tick = async (): Promise<void> => {
+      if (settled) return
       try {
         const q = await this.client.queue()
+        if (settled) return
         lastConnectedAt = Date.now()
         if (lastPollError) {
           this.emit({
@@ -921,6 +1008,7 @@ export class TelaService {
           // 既不在跑也不在排队：任务已结束 / 失败 / 丢失，先释放预览权（预览帧再晚到也不会写进这个节点）
           if (this.previewJob?.id === job.id) this.previewJob = null
           const task = await this.client.task(remoteId)
+          if (settled) return
           if (!task) {
             // 队列刚切换到历史时可能有一瞬间两边都查不到：连续 3 次确认再判丢失。
             missingTicks += 1
@@ -930,11 +1018,13 @@ export class TelaService {
               if (latest?.resultPaths?.length || latest?.assetIds?.length) {
                 this.repo.updateJob(job.id, { status: 'succeeded', progress: { value: 1, max: 1 }, error: undefined })
                 this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'succeeded', progress: 1, assetPaths: latest.resultPaths || [], elapsedSec: typeof latest.elapsedSec === 'number' ? latest.elapsedSec : undefined })
+                finishPoll()
                 return
               }
               const msg = 'Tela 队列与历史中连续 3 次找不到该任务（可能被手动删除、后端重启或历史已清理）'
               this.repo.updateJob(job.id, { status: 'failed', error: msg, log: [msg] })
               this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
+              finishPoll()
               return
             }
           } else if (task.status === 'done') {
@@ -944,9 +1034,12 @@ export class TelaService {
               asset = await this.collect(job, task, projectId)
             } catch (e) {
               // 产物下载/落盘失败要显式失败，不能无限轮询
+              if (settled) return
               this.fail(job, e)
+              finishPoll()
               return
             }
+            if (settled) return
             this.repo.updateJob(job.id, {
               status: 'succeeded',
               progress: { value: 1, max: 1 },
@@ -964,6 +1057,7 @@ export class TelaService {
               elapsedSec: typeof task.elapsed_sec === 'number' ? task.elapsed_sec : undefined,
               stepsTotal: lastSteps || undefined
             })
+            finishPoll()
             return
           } else if (task.status === 'failed' || task.status === 'canceled') {
             missingTicks = 0
@@ -979,12 +1073,14 @@ export class TelaService {
               type: task.status === 'canceled' ? 'canceled' : 'failed',
               error: msg
             })
+            finishPoll()
             return
           } else {
             missingTicks = 0
           }
         }
       } catch (e) {
+        if (settled) return
         const msg = (e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ').trim().slice(0, 300)
         if (msg !== lastPollError) {
           lastPollError = msg
@@ -1002,12 +1098,15 @@ export class TelaService {
           if (this.previewJob?.id === job.id) this.previewJob = null
           this.repo.updateJob(job.id, { status: 'failed', error: failMsg, log: [failMsg] })
           this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: failMsg })
+          finishPoll()
           return
         }
       }
+      if (settled) return
       this.timers.set(job.id, setTimeout(() => void tick(), this.runtime().pollMs || 1200))
     }
     void tick()
+    })
   }
 
   private async collect(job: Job, task: { result_url?: string; output_name?: string; output_rel?: string; result?: { name?: string; path?: string } | null }, projectId: string): Promise<Asset | null> {
@@ -1040,8 +1139,11 @@ export class TelaService {
   async reconcileRunning(): Promise<void> {
     const active = this.repo
       .listJobs()
-      .filter((j) => j.backend === 'tela' && (j.status === 'queued' || j.status === 'running'))
-    if (!active.length) return
+      .filter((j) => j.backend === 'tela' && (j.status === 'queued' || j.status === 'running') && j.createdAt < this.startedAt)
+    if (!active.length) {
+      this.drainQueue()
+      return
+    }
 
     // 后端总体是否在跑任务 + 活动队列快照
     let backendRunning = false
@@ -1063,12 +1165,14 @@ export class TelaService {
         this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'succeeded', progress: 1, assetPaths: job.resultPaths || [], elapsedSec: typeof job.elapsedSec === 'number' ? job.elapsedSec : undefined })
         continue
       }
+      // 画布队列里尚未派发的任务：参数已随 Job 持久化，启动后继续按顺序排队执行
+      if (job.status === 'queued' && job.queueArgs) continue
       // fork 本地子进程任务不经 Studio 队列、没有 remoteId：重启后子进程已随画布退出，不查远端
       if (job.local) {
         const latest = this.repo.listJobs().find((j) => j.id === job.id)
         if (latest?.status === 'canceled' || latest?.status === 'succeeded') continue
         const msg = '应用重启时 fork 任务中断（本地子进程已随画布退出），请重新生成'
-        this.repo.updateJob(job.id, { status: 'failed', error: msg })
+        this.repo.updateJob(job.id, { status: 'failed', error: msg, queueArgs: undefined })
         this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: msg })
         continue
       }
@@ -1078,9 +1182,9 @@ export class TelaService {
         this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: '应用重启时任务中断，请重新生成' })
         continue
       }
-      // 在活动/队列里 → 恢复轮询
+      // 在活动/队列里 → 恢复轮询（pollDone 会在全部恢复任务结束后再拉起画布本地队列）
       if (snapshot.active?.id === rid || snapshot.pending?.some((x) => x.id === rid)) {
-        this.poll(job, rid, job.projectId)
+        void this.poll(job, rid, job.projectId)
         continue
       }
       // 后端明确在跑别的任务、但这个任务不在队列里 → 历史里查终态
@@ -1133,21 +1237,40 @@ export class TelaService {
         this.emit({ jobId: job.id, nodeId: job.nodeId ?? '', type: 'failed', error: '应用重启时任务中断，请重新生成' })
       }
     }
+    this.drainQueue()
   }
 
   async cancel(jobId: string): Promise<{ ok: boolean; reason?: string }> {
-    // fork 引擎任务没有远端 id，取消就是结束子进程
-    const forkCtl = this.forkJobs.get(jobId)
-    if (forkCtl) {
-      forkCtl.abort()
-      this.forkJobs.delete(jobId)
-      const nodeId = this.repo.listJobs().find((j) => j.id === jobId)?.nodeId ?? ''
-      this.repo.updateJob(jobId, { status: 'canceled', error: '已取消' })
-      this.emit({ jobId, nodeId, type: 'canceled', error: '已取消' })
+    const job = this.repo.listJobs().find((j) => j.id === jobId)
+    if (!job) return { ok: false, reason: '任务不存在' }
+    if (job.status === 'canceled' || job.status === 'failed' || job.status === 'succeeded') return { ok: true }
+
+    // 还在画布队列里等待：直接移除，不影响当前执行中的任务
+    if (job.status === 'queued' && this.activeJobId !== jobId) {
+      this.repo.updateJob(jobId, { status: 'canceled', error: '已取消', queueArgs: undefined })
+      this.emit({ jobId, nodeId: job.nodeId ?? '', type: 'canceled', error: '已取消' })
       return { ok: true }
     }
-    const job = this.repo.listJobs().find((j) => j.id === jobId)
-    if (!job?.remoteId) return { ok: false, reason: '任务还没有远端 id' }
+
+    // 当前正在执行且还没拿到远端 id：fork 子进程或官方请求准备阶段
+    if (this.activeJobId === jobId && !job.remoteId) {
+      this.activeController?.abort()
+      this.repo.updateJob(jobId, { status: 'canceled', error: '已取消', queueArgs: undefined })
+      this.emit({ jobId, nodeId: job.nodeId ?? '', type: 'canceled', error: '已取消' })
+      return { ok: true }
+    }
+
+    // fork 本地子进程任务：取消就是结束子进程，等子进程退出后由 execute finally 拉起下一项
+    if (!job.remoteId) {
+      if (job.local) {
+        this.activeController?.abort()
+        this.repo.updateJob(jobId, { status: 'canceled', error: '已取消', queueArgs: undefined })
+        this.emit({ jobId, nodeId: job.nodeId ?? '', type: 'canceled', error: '已取消' })
+        return { ok: true }
+      }
+      return { ok: false, reason: '任务还没有远端 id' }
+    }
+
     const res = await this.client.cancel(job.remoteId)
     if (!res.ok) {
       this.repo.updateJob(jobId, { message: res.reason })
@@ -1157,8 +1280,10 @@ export class TelaService {
     const timer = this.timers.get(jobId)
     if (timer) clearTimeout(timer)
     this.timers.delete(jobId)
-    this.repo.updateJob(jobId, { status: 'canceled', error: '已取消' })
+    this.repo.updateJob(jobId, { status: 'canceled', error: '已取消', queueArgs: undefined })
     this.emit({ jobId, nodeId: job.nodeId ?? '', type: 'canceled', error: '已取消' })
+    // 通知 poll 结束，释放画布队列占用
+    this.pollDone.get(jobId)?.()
     return { ok: true }
   }
 
@@ -1167,11 +1292,13 @@ export class TelaService {
   }
 
   dispose(): void {
+    this.disposed = true
     for (const t of this.timers.values()) clearTimeout(t)
     this.timers.clear()
-    // 关窗时结束所有 fork 子进程，不留孤儿 tela.exe
-    for (const ctl of this.forkJobs.values()) ctl.abort()
-    this.forkJobs.clear()
+    // 关窗时结束当前 fork 子进程，不留孤儿 tela.exe；排队任务保留到下次启动继续
+    this.activeController?.abort()
+    this.activeController = null
+    this.pollDone.clear()
     this.streamOff?.()
     this.streamOff = null
   }

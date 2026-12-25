@@ -43,6 +43,7 @@ import { llmComplete, llmModels, llmTest } from './llm/complete'
 import { request } from './http'
 import { applyPreparedAppUpdate, checkAppUpdate, downloadAppUpdate, installAppUpdate } from './appUpdate'
 import { defaultOutputDir, ensureOutputLayout, resolveOutputDir } from './outputDir'
+import { defaultModelsDir, ensureModelsLayout, resolveModelsDir } from './modelDir'
 
 app.setName('H3-Canvas')
 // 旧版把 userData 放在 %APPDATA%\TWY画布 下（中文目录，顺带让引擎读不了素材路径）。
@@ -549,9 +550,15 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaCancel, async (_e, jobId: string) => telaService.cancel(jobId))
   ipcMain.handle(IPC.telaUpload, async (_e, filePath: string) => telaClient.upload(filePath))
   ipcMain.handle(IPC.telaSettings, async (_e, body: TelaSettingsBody) => {
-    await telaClient.saveSettings(body)
-    if (typeof body.models_dir === 'string' && body.models_dir.trim()) {
-      store.patch({ tela: { ...store.all().tela, modelsDir: body.models_dir.trim() } })
+    // 空的 models_dir 视为“恢复默认”：写回应用目录下的 models，并清掉画布里的手动覆盖。
+    const rawModelsDir = body.models_dir
+    const hasModelsDir = typeof rawModelsDir === 'string'
+    const explicitModelsDir = hasModelsDir ? rawModelsDir.trim() : undefined
+    const nextBody = hasModelsDir ? { ...body, models_dir: resolveModelsDir(explicitModelsDir) } : body
+    await telaClient.saveSettings(nextBody)
+    if (hasModelsDir) {
+      if (explicitModelsDir) ensureModelsLayout(explicitModelsDir)
+      store.patch({ tela: { ...store.all().tela, modelsDir: explicitModelsDir ?? '' } })
     }
     return telaService.status()
   })
@@ -1045,14 +1052,19 @@ function registerIpc(): void {
   ipcMain.handle(IPC.assetList, (_e, projectId: string) => repo.listAssets(projectId))
   ipcMain.handle(IPC.assetImport, async (_e, projectId: string, filePath: string) => repo.importFile(projectId, filePath))
   ipcMain.handle(IPC.assetDelete, (_e, projectId: string, assetId: string) => {
-    repo.deleteAsset(projectId, assetId)
+    repo.deleteAsset(projectId, assetId, store.all().syncLocalAssets === true)
     return true
   })
+  ipcMain.handle(IPC.assetDeleteMany, (_e, projectId: string, assetIds: string[]) =>
+    repo.deleteAssets(projectId, Array.isArray(assetIds) ? assetIds : [], store.all().syncLocalAssets === true)
+  )
   ipcMain.handle(IPC.libraryList, () => library.list())
   ipcMain.handle(IPC.libraryImportPaths, (_e, paths: string[], sourceProjectId?: string) =>
     library.importPaths(Array.isArray(paths) ? paths : [], sourceProjectId)
   )
-  ipcMain.handle(IPC.libraryDelete, (_e, ids: string[]) => library.delete(Array.isArray(ids) ? ids : []))
+  ipcMain.handle(IPC.libraryDelete, (_e, ids: string[]) =>
+    library.delete(Array.isArray(ids) ? ids : [], store.all().syncLocalAssets === true)
+  )
   ipcMain.handle(IPC.jobList, (_e, projectId?: string) => repo.listJobs(projectId))
 
   // 提示词历史（视频 / 图片各一套，均上限 9999）
@@ -1259,6 +1271,7 @@ function registerIpc(): void {
     userData: app.getPath('userData'),
     dataRoot: repo.root,
     defaultOutputDir: defaultOutputDir(),
+    defaultModelsDir: defaultModelsDir(),
     outputDir: resolveOutputDir(store.all().outputDir),
     tela: store.all().tela.baseUrl,
     isDev,
@@ -1323,6 +1336,11 @@ app.whenReady().then(() => {
     ensureOutputLayout(resolveOutputDir(store.all().outputDir))
   } catch (e) {
     console.warn('[output] create output layout failed:', e)
+  }
+  try {
+    ensureModelsLayout(resolveModelsDir(store.all().tela.modelsDir))
+  } catch (e) {
+    console.warn('[models] create model layout failed:', e)
   }
   comfyClient = new ComfyClient(store.all().comfy.baseUrl)
   comfyService = new ComfyService(comfyClient, repo, emitComfy, () => store.all().comfy.timeoutMs)

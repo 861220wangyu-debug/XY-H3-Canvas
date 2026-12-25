@@ -271,12 +271,21 @@ export function ForkImageParams({
   const maxRefs = family?.maxRefs ?? 8
   const vaes = family ? (fk?.vaes ?? []).filter((n) => family.vaes.includes(n)) : []
   const encoders = family ? (fk?.textEncoders ?? []).filter((n) => family.teAccept.test(n)) : (fk?.textEncoders ?? [])
+  // 新版清单用相对路径（如 krea2/GBB_Kira.safetensors）区分同名文件；旧工程里可能只存了 basename，这里自动对回同家族选项。
+  const loraBase = (file: string): string => file.split(/[\\/]/).pop() ?? file
+  const canonicalLora = (file: string): string => {
+    const raw = file.trim()
+    if (!raw || loras.includes(raw)) return raw
+    const base = loraBase(raw).toLowerCase()
+    return loras.find((n) => loraBase(n).toLowerCase() === base) ?? raw
+  }
   // 多 LoRA：新字段 tela.loras（[{file,strength}]）；旧工程的单值 tela.lora 读成一行，不回写旧字段口径
-  const loraRows: Array<{ file: string; strength: number }> = Array.isArray(tela.loras) && tela.loras.length
+  const rawLoraRows: Array<{ file: string; strength: number }> = Array.isArray(tela.loras) && tela.loras.length
     ? tela.loras.map((r) => ({ file: String(r?.file ?? ''), strength: Number(r?.strength ?? 1) }))
     : String(tela.lora ?? '').trim()
       ? [{ file: String(tela.lora), strength: Number(tela.loraStrength ?? 1) }]
       : []
+  const loraRows = rawLoraRows.map((r) => ({ ...r, file: canonicalLora(r.file) }))
   /** 同时镜像 tela.lora = 第一个有文件的行：主进程的老路径（MOSS 忽略提示、配方快照）还在读单值字段。
    *  空行要保留（否则点「+ 添加 LoRA」加的是一行没选文件的行，会被立刻过滤掉，看起来像没反应）；
    *  主进程下发前自己会 .filter(r => r.file) 掉空行 */

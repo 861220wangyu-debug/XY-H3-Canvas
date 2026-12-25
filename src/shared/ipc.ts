@@ -96,6 +96,7 @@ export const IPC = {
   assetList: 'asset:list',
   assetImport: 'asset:import',
   assetDelete: 'asset:delete',
+  assetDeleteMany: 'asset:deleteMany',
   libraryList: 'library:list',
   libraryImportPaths: 'library:importPaths',
   libraryDelete: 'library:delete',

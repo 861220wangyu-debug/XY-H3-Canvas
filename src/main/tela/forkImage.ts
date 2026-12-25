@@ -486,11 +486,18 @@ const H3_TE_RE = /minimax|h3/i
  */
 const FORK_TE_BAD_RE = /^qwen3\.5_9b_int8_convrot\.safetensors$/i
 
+const MODEL_SCAN_MAX_DEPTH = 5
+const relModelPath = (prefix: string, name: string): string => (prefix ? `${prefix}/${name}` : name)
+
 /**
  * 扫出 fork 家族的三类文件。
- * 关键点：一律以「所在目录」定类型，不靠文件名猜——否则
- * moss_image_edit_lora_rank_64_bf16 / krea2_style_reference（LoRA）和 qwen_image_2.1_vae_bf16（VAE）
- * 会被塞进主模型下拉，而它们各自的 LoRA / VAE 列表又找不到。
+ * 关键点：
+ * - 一律以「所在目录」定类型，不靠文件名猜——否则
+ *   moss_image_edit_lora_rank_64_bf16 / krea2_style_reference（LoRA）和 qwen_image_2.1_vae_bf16（VAE）
+ *   会被塞进主模型下拉，而它们各自的 LoRA / VAE 列表又找不到；
+ * - LoRA 按「相对路径」判断家族并返回相对路径：新版模型目录会把 LoRA 放进
+ *   loras/krea2/、loras/Moss_image/ 等家族子目录，文件名本身不一定再带家族名
+ *  （例如 krea2/GBB_Kira.safetensors），只看 basename 会把它整个漏掉。
  */
 export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
   const out: ModelFileGroups = { checkpoints: [], loras: [], vaes: [], textEncoders: [] }
@@ -502,17 +509,17 @@ export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
     if (!kind) continue
     const bucket =
       kind === 'ckpt' ? out.checkpoints : kind === 'lora' ? out.loras : kind === 'vae' ? out.vaes : out.textEncoders
-    // 每类文件各用各的判定：底模按家族收全（精度后面读文件头判）、LoRA 认家族关键字、
+    // 每类文件各用各的判定：底模按家族收全（精度后面读文件头判）、LoRA 认家族关键字（含子目录名）、
     // VAE 必须是家族默认表里的、编码器按 qwen3.5/qwen3vl 判并把 H3 的 minimax 编码器和已知坏件剔掉
-    const accept = (name: string): boolean => {
+    const accept = (name: string, rel: string): boolean => {
       if (kind === 'ckpt') return FORK_CKPT_RE.test(name)
-      if (kind === 'lora') return FORK_LORA_RE.test(name)
+      if (kind === 'lora') return FORK_LORA_RE.test(rel)
       if (kind === 'vae') return FORK_FAMILIES.some((f) => f.vaes.includes(name))
       return FORK_TE_RE.test(name) && !H3_TE_RE.test(name) && !FORK_TE_BAD_RE.test(name)
     }
     const dir = path.join(modelsRoot, top.name)
-    const walk = (d: string, depth: number): void => {
-      if (depth > 1) return
+    const walk = (d: string, depth: number, prefix: string): void => {
+      if (depth > MODEL_SCAN_MAX_DEPTH) return
       let entries: import('node:fs').Dirent[] = []
       try {
         entries = readdirSync(d, { withFileTypes: true })
@@ -521,14 +528,18 @@ export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
       }
       for (const e of entries) {
         const full = path.join(d, e.name)
-        if (e.isDirectory()) walk(full, depth + 1)
-        else if (/\.safetensors$/i.test(e.name) && accept(e.name) && !bucket.includes(e.name)) {
-          bucket.push(e.name)
-          if (kind === 'ckpt') checkpointPaths.set(e.name, full)
+        const rel = relModelPath(prefix, e.name)
+        if (e.isDirectory()) walk(full, depth + 1, rel)
+        else if (/\.safetensors$/i.test(e.name) && accept(e.name, rel)) {
+          const label = kind === 'lora' ? rel : e.name
+          if (!bucket.includes(label)) {
+            bucket.push(label)
+            if (kind === 'ckpt') checkpointPaths.set(label, full)
+          }
         }
       }
     }
-    walk(dir, 0)
+    walk(dir, 0, '')
   }
   // 底模逐个读头体检：能跑的排前面，跑不了的带着原因一起给界面，别让用户点一次失败一次
   out.checkpointInfo = out.checkpoints.map((n) => probeCheckpoint(checkpointPaths.get(n) ?? path.join(modelsRoot, n), n))
@@ -540,31 +551,37 @@ export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
   return out
 }
 
-/** 扫 models 根目录下两层的文件名索引，用于把「文件名」解析成引擎要的绝对路径 */
+/** 扫 models 根目录下多层的文件名索引：相对路径用于精确定位，basename 兼容旧工程里保存的文件名 */
 export function indexModelFiles(modelsRoot: string): ModelFileIndex {
   const files = new Map<string, string>()
-  const walk = (dir: string, depth: number): void => {
-    if (depth > 2) return
-    let entries: string[] = []
+  const walk = (dir: string, depth: number, prefix: string): void => {
+    if (depth > MODEL_SCAN_MAX_DEPTH) return
+    let entries: import('node:fs').Dirent[] = []
     try {
-      entries = readdirSync(dir)
+      entries = readdirSync(dir, { withFileTypes: true })
     } catch {
       return
     }
-    for (const name of entries) {
-      const full = path.join(dir, name)
-      let st: import('node:fs').Stats
-      try {
-        st = statSync(full)
-      } catch {
+    for (const e of entries) {
+      const full = path.join(dir, e.name)
+      const rel = relModelPath(prefix, e.name)
+      if (e.isDirectory()) {
+        walk(full, depth + 1, rel)
         continue
       }
-      if (st.isDirectory()) walk(full, depth + 1)
-      else if (/\.safetensors$/i.test(name) && !files.has(name)) files.set(name, full)
+      if (!/\.safetensors$/i.test(e.name)) continue
+      if (!files.has(rel)) files.set(rel, full)
+      // 与 Studio 的 LoRA 命名对齐：去掉 models/loras 这一类顶层分类目录后的相对路径
+      const slash = rel.indexOf('/')
+      if (slash > 0) {
+        const withoutTop = rel.slice(slash + 1)
+        if (!files.has(withoutTop)) files.set(withoutTop, full)
+      }
+      if (!files.has(e.name)) files.set(e.name, full)
     }
   }
-  walk(modelsRoot, 0)
-  return { files, it: (name: string) => files.get(name) ?? null }
+  walk(modelsRoot, 0, '')
+  return { files, it: (name: string) => files.get(name) ?? files.get(name.replace(/\\/g, '/')) ?? null }
 }
 
 /** 画布里能选到的 fork 家族 checkpoint（注入 Tela 的 available_dit 清单） */
@@ -696,13 +713,15 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
   const loraArgs: string[] = []
   const loraCache = o.cacheDir ?? path.join(os.tmpdir(), 'h3-fork-lora')
   for (const row of loraRows) {
-    const base = path.basename(row.file)
-    if (!o.family.loraTest.test(base)) {
+    const wanted = row.file.replace(/\\/g, '/')
+    const base = path.basename(wanted)
+    // 家族可能由目录名决定（loras/krea2/GBB_Kira.safetensors）；不能只看 basename。
+    if (!o.family.loraTest.test(wanted)) {
       o.onLog?.(`[fork] ${base} 不是 ${o.family.label} 的 LoRA，已跳过`)
       continue
     }
-    const pick = idx.it(base) ?? (existsSync(row.file) ? row.file : null)
-    if (!pick) throw new Error(`LoRA 文件不存在：${base}（先放进模型目录的 loras，再刷新清单）`)
+    const pick = idx.it(wanted) ?? idx.it(base) ?? (existsSync(row.file) ? row.file : null)
+    if (!pick) throw new Error(`LoRA 文件不存在：${wanted}（先放进模型目录的 loras，再刷新清单）`)
     const abs = ensureEngineLora(pick, loraCache, o.onLog)
     const s = Math.max(0, Math.min(2, Number.isFinite(row.strength) ? row.strength : 1))
     // 强度 1 不带后缀；引擎写法是 file[:s[:fold|branch|ref]]
@@ -794,6 +813,10 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
   ]
 
   return new Promise<string>((resolve, reject) => {
+    if (o.signal?.aborted) {
+      reject(new Error('任务已取消'))
+      return
+    }
     const childEnv = { ...process.env }
     // fork 发行包自带一份静态 ffmpeg/ffprobe（约 260MB），与主包 tools/ffmpeg 重复。
     // 打包时会删掉 fork 目录内的副本；这里显式把引擎的媒体工具覆盖到主包版本，并加入 PATH。

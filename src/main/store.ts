@@ -92,7 +92,8 @@ function defaultConfig(): AppConfig {
     comfy: { ...defaultComfy },
     tela: { ...defaultTela },
     gen: { ...defaultGen },
-    ui: { ...defaultUi }
+    ui: { ...defaultUi },
+    syncLocalAssets: false
   }
 }
 

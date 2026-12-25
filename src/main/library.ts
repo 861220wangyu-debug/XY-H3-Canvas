@@ -134,7 +134,7 @@ export class LibraryStore {
     return { items, added, skipped }
   }
 
-  delete(ids: string[]): { removed: number; failed: Array<{ id: string; error: string }> } {
+  delete(ids: string[], deleteFiles = true): { removed: number; failed: Array<{ id: string; error: string }> } {
     const idSet = new Set(ids)
     const targets = this.items.filter((x) => idSet.has(x.id))
     const failed: Array<{ id: string; error: string }> = []
@@ -142,8 +142,9 @@ export class LibraryStore {
 
     for (const item of targets) {
       try {
-        // 只删除由全局库复制进去的文件；sourcePath 指向的原始/项目文件永不删除。
-        if (item.filePath && fs.existsSync(item.filePath)) {
+        // 只删除由全局库复制进去的托管副本；sourcePath 指向的原始/项目文件永不删除。
+        // 同步管理本地资产关闭时只移除索引，保留本地副本。
+        if (deleteFiles && item.filePath && fs.existsSync(item.filePath)) {
           fs.rmSync(item.filePath, { force: true })
         }
         removedIds.add(item.id)

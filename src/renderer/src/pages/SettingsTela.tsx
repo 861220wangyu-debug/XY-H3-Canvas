@@ -51,6 +51,7 @@ export function TelaTab(): JSX.Element {
   const [lifecycle, setLifecycle] = useState<{ root: string | null; running: boolean } | null>(null)
   const [launching, setLaunching] = useState(false)
   const [defaultOutputDir, setDefaultOutputDir] = useState('')
+  const [defaultModelsDir, setDefaultModelsDir] = useState('')
   const [outputDraft, setOutputDraft] = useState('')
   /** 引擎性能草稿：来自 /api/status config，改动后一次性 POST /api/settings */
   const [perf, setPerf] = useState<PerfDraft | null>(null)
@@ -91,6 +92,7 @@ export function TelaTab(): JSX.Element {
     void window.api.tela.lifecycle().then(setLifecycle)
     void window.api.system.info().then((info) => {
       setDefaultOutputDir(info.defaultOutputDir)
+      setDefaultModelsDir(info.defaultModelsDir)
       setOutputDraft(config?.outputDir ?? '')
     })
     // 仅初始化一次；后续保存由本页事件更新草稿
@@ -354,6 +356,19 @@ export function TelaTab(): JSX.Element {
           <div>默认路径：{defaultOutputDir || '画布目录\\outputs'}</div>
           <div>已有资产仍按原路径读取，不会自动移动；若旧 Tela 输出目录包含文件，需手动迁移后再切换。</div>
         </div>
+        <div className="mt-3 rounded-lg border border-white/8 bg-white/[0.02] p-3">
+          <label className="flex items-center gap-2 text-[11.5px] text-white/70">
+            <input
+              type="checkbox"
+              checked={!!config?.syncLocalAssets}
+              onChange={(e) => void patchConfig({ syncLocalAssets: e.target.checked })}
+            />
+            同步管理本地资产
+          </label>
+          <div className="mt-1 text-[10.5px] leading-4 text-white/35">
+            勾选后，删除资产库的资产会同时删除对应的本地文件；不勾选时只移除资产库记录，保留本地文件。
+          </div>
+        </div>
       </div>
 
       <div className="card p-4">
@@ -390,14 +405,14 @@ export function TelaTab(): JSX.Element {
       <div className="card p-4">
         <div className="mb-3 flex items-center justify-between">
           <div className="text-[12.5px] font-medium">模型目录</div>
-          <span className="text-[10.5px] text-white/35">首次解析后会全局记住，手动更换安装目录也会复用</span>
+          <span className="text-[10.5px] text-white/35">留空默认读取应用目录下的 models；手动指定后以手动目录为准</span>
         </div>
         <div className="flex items-end gap-2">
           <Field label="当前模型目录（实际生效）" className="flex-1">
             <Input
               value={modelsDir}
               onChange={(e) => setModelsDir(e.target.value)}
-              placeholder="未指定：优先沿用 Tela 配置或已有模型库，最后使用 tela\models"
+              placeholder={defaultModelsDir || '画布目录\\models（留空使用默认）'}
               className="mono !text-[11px]"
             />
           </Field>
@@ -408,15 +423,18 @@ export function TelaTab(): JSX.Element {
             variant="ghost"
             onClick={() =>
               void (async () => {
-                await patchConfig({ tela: { ...t, modelsDir } })
+                const dir = modelsDir.trim()
+                await patchConfig({ tela: { ...t, modelsDir: dir } })
                 if (!useApp.getState().tela?.online) {
-                  toast('已记住模型目录，启动内置 Tela 服务时写入', 'ok')
+                  toast(dir ? '已记住模型目录，启动内置 Tela 服务时写入' : '已清空手动指定，将使用默认模型目录', 'ok')
+                  if (!dir && defaultModelsDir) setModelsDir(defaultModelsDir)
                   return
                 }
                 try {
-                  const s = await window.api.tela.saveSettings({ models_dir: modelsDir })
+                  const s = await window.api.tela.saveSettings({ models_dir: dir })
                   setTelaStatus(s)
-                  toast('已写入 Tela 配置', 'ok')
+                  setModelsDir(s.modelsDir ?? (dir || defaultModelsDir))
+                  toast(dir ? `模型目录已切到 ${s.modelsDir ?? dir}` : '已恢复默认模型目录', 'ok')
                   await probe()
                 } catch (e) {
                   toast(e instanceof Error ? e.message : String(e), 'error')
@@ -426,6 +444,9 @@ export function TelaTab(): JSX.Element {
           >
             保存路径
           </Button>
+        </div>
+        <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
+          默认路径：<span className="mono text-white/55">{defaultModelsDir || '画布目录\\models'}</span>；清空后保存即可恢复默认。
         </div>
         <div className="mt-3 rounded-lg border border-white/8 bg-white/[0.02] p-2.5">
           <div className="mb-1.5 flex items-center gap-2">

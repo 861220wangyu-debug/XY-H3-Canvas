@@ -128,6 +128,7 @@ export function EffectsPanel({
   canvasPaths,
   onAssetsChanged,
   notify,
+  syncLocalAssets,
   onPickEffect,
   onPickAsset,
   onClose
@@ -135,6 +136,7 @@ export function EffectsPanel({
   assets: Asset[]
   /** 当前项目 ID：项目素材导入/删除使用 */
   projectId?: string
+  syncLocalAssets?: boolean
   /** 画布节点上直接引用但未必进入项目库的路径，用于扫描进全局库 */
   canvasPaths?: string[]
   onAssetsChanged?: () => void | Promise<void>
@@ -254,7 +256,11 @@ export function EffectsPanel({
   const deleteSelected = async (): Promise<void> => {
     const ids = Array.from(pickedIds)
     if (!ids.length) return
-    if (!window.confirm(`确定从${source === 'global' ? '全局素材库' : '当前项目素材库'}移除选中的 ${ids.length} 项？${source === 'global' ? '仅删除全局库副本，不影响原文件和已有工程。' : '会删除项目库内的托管文件，已使用该路径的节点可能失效。'}`)) return
+    const target = source === 'global' ? '全局素材库' : '当前项目素材库'
+    const effect = syncLocalAssets
+      ? '同时删除本地对应文件，已引用这些路径的节点可能失效。'
+      : '只移除资产库记录，本地文件会保留。'
+    if (!window.confirm(`确定从${target}移除选中的 ${ids.length} 项？${effect}`)) return
     setBusy(true)
     try {
       if (source === 'global') {
@@ -262,9 +268,9 @@ export function EffectsPanel({
         await reloadLibrary()
         notify?.(`已删除 ${res.removed} 项${res.failed.length ? `，${res.failed.length} 项失败` : ''}`, res.failed.length ? 'warn' : 'ok')
       } else if (projectId) {
-        for (const id of ids) await window.api.asset.remove(projectId, id)
+        const res = await window.api.asset.removeMany(projectId, ids)
         await onAssetsChanged?.()
-        notify?.(`已删除 ${ids.length} 个项目素材`, 'ok')
+        notify?.(`已删除 ${res.removed} 项${res.failed.length ? `，${res.failed.length} 项失败` : ''}`, res.failed.length ? 'warn' : 'ok')
       }
       setPickedIds(new Set())
       setSelectMode(false)
@@ -274,14 +280,15 @@ export function EffectsPanel({
   }
 
   const deleteOne = async (id: string): Promise<void> => {
-    if (!window.confirm('确定从素材库删除这一项？')) return
+    const effect = syncLocalAssets ? '同时删除对应的本地文件。' : '只移除资产库记录，本地文件会保留。'
+    if (!window.confirm(`确定从素材库删除这一项？${effect}`)) return
     setBusy(true)
     try {
       if (source === 'global') {
         await window.api.library.remove([id])
         await reloadLibrary()
       } else if (projectId) {
-        await window.api.asset.remove(projectId, id)
+        await window.api.asset.removeMany(projectId, [id])
         await onAssetsChanged?.()
       }
     } finally {
@@ -409,7 +416,11 @@ export function EffectsPanel({
                 )}
               </div>
               {source === 'global' && (
-                <div className="text-[10px] leading-4 text-white/30">跨项目复用；删除只移除全局库副本，不影响原文件和已使用该素材的工程。</div>
+                <div className="text-[10px] leading-4 text-white/30">
+                  {syncLocalAssets
+                    ? '跨项目复用；删除会同时移除全局库副本的本地文件，不影响原始文件。'
+                    : '跨项目复用；删除只移除全局库记录，保留本地文件。'}
+                </div>
               )}
             </div>
 
