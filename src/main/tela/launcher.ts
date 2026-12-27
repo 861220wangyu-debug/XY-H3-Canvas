@@ -6,6 +6,7 @@ import { runtimeIntegrity } from './integrity'
 import { ensurePreviewBridge } from './previewBridge'
 import { prepareTelaOutputLink } from '../outputDir'
 import { ensureModelsLayout, resolveModelsDir } from '../modelDir'
+import { DirectBackend } from './directBackend'
 
 /**
  * 内置 Tela 服务启动器：打包后 tela 运行时随应用一起分发（<应用目录>\tela 或 resources\tela）。
@@ -21,17 +22,31 @@ import { ensureModelsLayout, resolveModelsDir } from '../modelDir'
 
 export class TelaLauncher {
   private child: ChildProcess | null = null
+  private direct: DirectBackend | null = null
+  private starting: Promise<{ ok: boolean; message: string; root?: string; logPath?: string }> | null = null
+  private globalCli?: () => { qkvChunk?: string; preloadCodecs?: string } | undefined
+
+  private extraModelsDirs?: () => string[]
 
   constructor(
     private baseUrl: () => string,
     private modelsDir: () => string | undefined = () => undefined,
     private persistResolvedModelsDir?: (dir: string) => void,
-    private outputDir?: () => string | undefined
-  ) {}
+    private outputDir?: () => string | undefined,
+    globalCli?: () => { qkvChunk?: string; preloadCodecs?: string } | undefined,
+    extraModelsDirs?: () => string[]
+  ) {
+    this.globalCli = globalCli
+    this.extraModelsDirs = extraModelsDirs
+  }
 
-  /** 当前这个 Tela 服务是不是本应用拉起的（有 supervisor 归我们管） */
+  /** 当前后端是不是本应用拉起的直连后端 */
   owns(): boolean {
-    return !!(this.child && !this.child.killed)
+    return !!this.direct?.isRunning() || !!(this.child && !this.child.killed)
+  }
+
+  private engineExe(root: string): string {
+    return path.join(root, 'bin', process.platform === 'win32' ? 'tela.exe' : 'tela')
   }
 
   private portNum(): number {
@@ -144,7 +159,14 @@ export class TelaLauncher {
   /** 停服（连 supervisor + worker 一起），更新文件前必须先做，否则 Windows 会锁住 bin\\*.exe */
   async stopForMaintenance(): Promise<void> {
     const root = this.resolveRoot()
-    const port = this.portNum()
+    if (this.direct) {
+      try {
+        await this.direct.stop()
+      } catch {
+        /* 已停 */
+      }
+      this.direct = null
+    }
     if (this.child) {
       this.killTree(this.child.pid ?? 0)
       try {
@@ -154,22 +176,10 @@ export class TelaLauncher {
       }
       this.child = null
     }
-    // supervisor 可能是别的进程拉起的（上次退出留下的孤儿），按端口把所有 worker 清掉
-    for (let i = 0; i < 6; i += 1) {
-      const pid = this.listeningPid(port)
-      if (!pid) break
-      this.killTree(pid)
-      await new Promise((r) => setTimeout(r, 800))
-    }
-    // 端口清了不代表没进程：把这份运行时下的 run_tela.py 全收掉，别留 supervisor 复活
+    // 清掉旧版可能残留的 Studio python 进程（已切割依赖，不再依赖 python）
     if (root) {
       this.killTelaProcesses(root)
       await this.waitBinUnlocked(root)
-    }
-    const deadline = Date.now() + 15_000
-    while (Date.now() < deadline) {
-      if (!(await this.currentVersion())) return
-      await new Promise((r) => setTimeout(r, 500))
     }
   }
 
@@ -192,52 +202,13 @@ export class TelaLauncher {
    *     停服 → 跑 studio\\updater.py --apply → 重新拉起。
    */
   async applyStudioUpdate(): Promise<StudioApplyResult> {
-    const root = this.resolveRoot()
     const before = await this.currentVersion()
-    if (!root) return { ok: false, from: before, to: before, verified: false, message: '找不到内置 Tela 运行时（tela\\run_tela.py）' }
-
-    if (this.owns()) {
-      try {
-        await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/update/restart`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-          signal: AbortSignal.timeout(15_000)
-        })
-      } catch {
-        /* 服务在读响应前退出是正常现象 */
-      }
-      const after = await this.waitVersion(before, 240_000)
-      if (after) {
-        return {
-          ok: true,
-          from: before,
-          to: after,
-          verified: true,
-          message: `已更新到 v${after}，Tela 已自动重启`
-        }
-      }
-      // 自家 supervisor 也没把新版拉起来（比如 pip 卡住/新版启动就崩），继续走下面的接管流程
-    }
-
-    await this.stopForMaintenance()
-    const py = this.pythonCandidates(root)[0]
-    if (!py) throw new Error('找不到可用的 Python，无法应用更新')
-    await new Promise<void>((resolve, reject) => {
-      execFile(py.cmd, [...py.args, 'studio/updater.py', '--apply', '--root', root], { cwd: root, timeout: 480_000, windowsHide: true }, (err, stdout, stderr) => {
-        if (err) reject(new Error(`应用更新失败：${String(stderr || stdout || err.message).trim().slice(-300)}`))
-        else resolve()
-      })
-    })
-    const started = await this.start()
-    if (!started.ok) return { ok: false, from: before, to: before, verified: false, message: `更新已应用，但服务没起来：${started.message}` }
-    const after = await this.currentVersion()
     return {
-      ok: true,
+      ok: false,
       from: before,
-      to: after,
-      verified: !!after && after !== before,
-      message: after && after !== before ? `已更新到 v${after}` : `更新已应用（当前版本 v${after || '未知'}），服务已重启`
+      to: before,
+      verified: false,
+      message: '画布已切换为直连 Tela 后端，不再依赖/更新 Tela-H3-Studio；引擎更新请在设置页使用「Tela 引擎更新」'
     }
   }
 
@@ -254,8 +225,16 @@ export class TelaLauncher {
     // 画布显式选择优先；未选择时统一落到应用目录下的 models，不再继承 Tela 旧配置或安装目录外的模型库。
     const dir = ensureModelsLayout(resolveModelsDir(this.modelsDir()))
 
+    const extras = (() => {
+      try {
+        return (this.extraModelsDirs?.() ?? []).map((x) => String(x || '').trim()).filter(Boolean)
+      } catch {
+        return []
+      }
+    })()
     try {
       cfg['models_dir'] = dir
+      cfg['extra_models_dirs'] = extras
       fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8')
     } catch {
       /* 配置写不进去就让用户到工作台里改 */
@@ -270,6 +249,7 @@ export class TelaLauncher {
    */
   resolveRoot(): string | null {
     for (const c of this.rootCandidates()) {
+      if (fs.existsSync(path.join(c, 'bin', 'tela.exe'))) return c
       if (fs.existsSync(path.join(c, 'run_tela.py'))) return c
     }
     return null
@@ -382,7 +362,7 @@ export class TelaLauncher {
   }
 
   statusText(): { root: string | null; running: boolean } {
-    return { root: this.resolveRoot(), running: this.child !== null && !this.child.killed }
+    return { root: this.resolveRoot(), running: !!this.direct?.isRunning() || (this.child !== null && !this.child.killed) }
   }
 
   /** 画布自己的后端日志（userData\logs），不写进 tela 目录 */
@@ -426,236 +406,83 @@ export class TelaLauncher {
   }
 
   async start(): Promise<{ ok: boolean; message: string; root?: string; logPath?: string }> {
+    if (this.starting) return this.starting
+    this.starting = this.startDirect().finally(() => {
+      this.starting = null
+    })
+    return this.starting
+  }
+
+  /** 直连 Tela 后端：不再启动 Python Studio，直接在 Electron 主进程起本地 HTTP 门面并 spawn tela.exe render */
+  private async startDirect(): Promise<{ ok: boolean; message: string; root?: string; logPath?: string }> {
     const root = this.resolveRoot()
-    if (!root) return { ok: false, message: '找不到内置 Tela 运行时（tela\\run_tela.py）' }
-
-    // 只读巡检：画布不改 Studio / tela 的任何文件；不一致就明确告知，由官方完整包修复
-    const integ = runtimeIntegrity(root)
-    if (!integ.ok) {
-      return {
-        ok: false,
-        root,
-        message:
-          `Studio 运行时完整性异常（清单 v${integ.version || '未知'}）：` +
-          `${integ.mismatched.join('、')} 与官方签名清单不一致。` +
-          `画布不会修改 Studio 文件；请用官方 Tela Studio v${integ.version || '最新版'} 完整包修复该运行时（保留 studio_config.json / models / outputs）。`
-      }
-    }
-
-    // 画布侧预览桥：只写 .venv 的 site-packages（studio 目录与签名清单一律不动），
-    // 让 Studio 调引擎时把预览协议换成 kitty 真帧；装不上就按 Studio 原生 ANSI HUD 映射兜底
-    try {
-      const bridge = ensurePreviewBridge(root)
-      if (!bridge.ok) console.warn('[tela] preview bridge not installed:', bridge.detail)
-    } catch {
-      /* 保留 ANSI 兜底 */
-    }
-
+    if (!root) return { ok: false, message: '找不到 Tela 运行时（缺少 bin\\tela.exe，请确认 tela 目录完整）' }
+    const exe = this.engineExe(root)
+    if (!fs.existsSync(exe)) return { ok: false, root, message: `找不到 Tela 引擎：${exe}` }
+    if (this.direct?.isRunning()) return { ok: true, message: 'Tela 直连后端已在线，直接复用', root }
     const port = this.portNum()
 
-    // 已经在跑（用户自己开的或上一次启动的）就直接复用，避免起第二个端口。
-    // 但仍要把画布解析出的模型目录同步给在线服务，否则旧进程会继续沿用它启动时的旧目录。
+    // 已在线的直连后端（其它窗口/热重启）：直接复用
     try {
-      const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
+      const alive = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/health`, { signal: AbortSignal.timeout(3000) })
       if (alive.ok) {
-        const dir = this.applyModelsDir(root)
-        try {
-          const status = (await alive.json()) as { config?: Record<string, unknown> }
-          const current = String(status.config?.['models_dir'] ?? '').trim()
-          if (current.toLowerCase() !== dir.toLowerCase()) {
-            await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/settings`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ models_dir: dir }),
-              signal: AbortSignal.timeout(120_000)
-            })
-          }
-        } catch {
-          /* 在线服务暂时拒绝写配置时不影响复用，用户仍可在设置页手动保存 */
+        const j = (await alive.json()) as { direct?: boolean }
+        if (j.direct) {
+          this.applyModelsDir(root)
+          return { ok: true, message: 'Tela 直连后端已在线，直接复用', root }
         }
-        return { ok: true, message: 'Tela 服务已在线，直接复用', root }
       }
     } catch {
       /* 未在线，继续启动 */
     }
 
-    // 关键修复：端口被占但 /api/status 不通（旧 Studio/孤儿 supervisor 卡死、或正在跑渲染导致无响应）。
-    // 以前这里继续往同一端口 spawn 新进程 → 绑定失败 → 空等 90s 后报“拉起超时”，画布启动也被拖慢。
-    // 现在识别占用者：确认是本运行时的 tela/python 进程就整棵进程树收掉再重启；是别的程序则立刻报具体原因。
+    // 端口被旧版 Tela Studio / 遗留 python 占用：仅清理本运行时的 python 进程；其它程序直接报占用
     const occupiedPid = this.listeningPid(port)
-    if (occupiedPid) {
+    if (occupiedPid && occupiedPid !== process.pid) {
       const info = this.processInfo(occupiedPid)
       const cmdLower = info.cmd.toLowerCase()
       const exeLower = info.exe.toLowerCase()
       const rootLower = root.toLowerCase().replace(/[\\/]+$/, '')
-      const isTela =
-        cmdLower.includes('run_tela.py') ||
-        exeLower.endsWith('\\tela.exe') ||
-        (!!exeLower && exeLower.startsWith(rootLower))
-      if (!isTela) {
+      const isLegacyTela = cmdLower.includes('run_tela.py') || (!!exeLower && exeLower.startsWith(rootLower) && exeLower.endsWith('python.exe'))
+      if (!isLegacyTela) {
         return {
           ok: false,
           root,
           message: `Tela 端口 ${port} 被其他程序占用（PID ${occupiedPid}${info.exe ? `：${info.exe}` : ''}），请先关闭占用程序或到设置里修改 Tela 端口`
         }
       }
-      console.warn(`[tela] port ${port} held by unresponsive Tela Studio (PID ${occupiedPid}); restarting`)
-      try {
-        const lp = this.backendLogPath()
-        if (lp) fs.appendFileSync(lp, `\n===== ${new Date().toISOString()} recover: unresponsive Studio PID ${occupiedPid} on port ${port}, restarting =====\n`)
-      } catch {
-        /* 日志写不了不影响恢复 */
-      }
-      if (this.child) {
-        this.killTree(this.child.pid ?? 0)
-        try {
-          this.child.kill()
-        } catch {
-          /* 已退出 */
-        }
-        this.child = null
-      }
-      this.killTelaProcesses(root)
-      // 等端口释放；若 listener 还活着，再定点清一次（含 tela.exe 子进程）
-      const portDeadline = Date.now() + 10_000
-      while (Date.now() < portDeadline) {
-        const pidNow = this.listeningPid(port)
-        if (!pidNow) break
-        this.killTree(pidNow)
-        await new Promise((r) => setTimeout(r, 600))
-      }
-      await new Promise((r) => setTimeout(r, 500))
+      this.killTree(occupiedPid)
+      const deadline = Date.now() + 8000
+      while (Date.now() < deadline && this.listeningPid(port)) await new Promise((r) => setTimeout(r, 400))
     }
-    if (this.child && !this.child.killed) return { ok: true, message: 'Tela 服务已在启动中', root }
 
     this.applyModelsDir(root)
-
-    try {
-      const configuredOutput = this.outputDir?.()
-      // 开发机复用外部 E:\tela 时，不因为画布默认目录而搬走它的 outputs；
-      // 只有用户显式配置输出目录时才尝试切换（旧目录非空会安全跳过）。
-      const outputForLink = app.isPackaged || configuredOutput?.trim() ? configuredOutput : undefined
-      const link = prepareTelaOutputLink(root, outputForLink)
-      if (link.warning) console.warn('[tela] output link:', link.warning)
-    } catch (e) {
-      console.warn('[tela] output link prepare failed:', e)
-    }
-
-    const env = {
-      ...process.env,
-      TELA_NO_BROWSER: '1',
-      TELA_PORT: String(port),
-      PYTHONUTF8: '1',
-      PYTHONIOENCODING: 'utf-8'
-    }
-
-    // 先探测哪个解释器真能加载 Studio：随包 runtime 可能只有标准库，带依赖的是 .venv
-    const candidates = this.pythonCandidates(root)
-    const problems: string[] = []
-    let chosen: { cmd: string; args: string[] } | null = null
-    for (const c of candidates) {
-      const probe = await this.probePython(c, root, env)
-      if (probe.ok) {
-        chosen = c
-        break
-      }
-      problems.push(`${[c.cmd, ...c.args].join(' ')} → ${probe.detail}`)
-    }
-    if (!chosen) {
-      return {
-        ok: false,
-        root,
-        message:
-          `Tela 后端起不来：没有可用的 Python 环境能加载 Studio。` +
-          problems.join('；') +
-          `。请用官方包补齐运行时依赖（tela\\.venv 或随包 runtime），或设置 TWY_PYTHON 指向可用的 python.exe。`
-      }
-    }
-
-    const logPath = this.backendLogPath()
-    let logStream: fs.WriteStream | null = null
-    if (logPath) {
-      try {
-        logStream = fs.createWriteStream(logPath, { flags: 'a' })
-        logStream.write(`\n===== ${new Date().toISOString()} start [${chosen.cmd}] port=${port} root=${root} =====\n`)
-      } catch {
-        logStream = null
-      }
-    }
-    const tail = { text: '' }
-    const appendLog = (chunk: string): void => {
-      tail.text = (tail.text + chunk).slice(-16_000)
-      logStream?.write(chunk)
-    }
-
-    let child: ChildProcess
-    try {
-      child = spawn(chosen.cmd, [...chosen.args, 'run_tela.py'], {
-        cwd: root,
-        env,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe']
-      })
-    } catch (e) {
-      logStream?.end()
-      return { ok: false, root, logPath: logPath || undefined, message: `Tela 后端进程创建失败：${(e as Error).message}` }
-    }
-    child.stdout?.on('data', (d: Buffer) => appendLog(d.toString('utf8')))
-    child.stderr?.on('data', (d: Buffer) => appendLog(d.toString('utf8')))
-    let exited = false
-    let exitCode: number | null = null
-    child.on('exit', (code) => {
-      exited = true
-      exitCode = code
-      if (this.child === child) this.child = null
-      logStream?.end()
+    const backend = new DirectBackend({
+      port,
+      root: () => this.resolveRoot(),
+      engineExe: () => {
+        const r = this.resolveRoot()
+        return r ? this.engineExe(r) : null
+      },
+      modelsDir: () => ensureModelsLayout(resolveModelsDir(this.modelsDir())),
+      extraModelsDirs: () => (this.extraModelsDirs?.() ?? []).map((x) => String(x || '').trim()).filter(Boolean),
+      mirrorBaseDir: () => path.join(app.getPath('userData'), 'model-map'),
+      globalCli: () => this.globalCli?.()
     })
-    child.on('error', (err) => {
-      exited = true
-      appendLog(`\n[spawn error] ${err.message}\n`)
-    })
-    this.child = child
-
-    const summarize = (): string => {
-      const lines = tail.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-      const errLine = [...lines].reverse().find((l) => /Error|Exception|Traceback|Failed|failed|No such file/i.test(l))
-      return errLine || lines.slice(-2).join(' | ') || '（没有输出）'
+    try {
+      await backend.start()
+      this.direct = backend
+      this.child = null
+    } catch (e) {
+      return { ok: false, root, message: `Tela 直连后端启动失败：${e instanceof Error ? e.message : String(e)}` }
     }
-
-    // 等 /api/status 起来（首次启动要初始化依赖，最多等 90 秒）；子进程死掉就立刻报错，不再干等
-    const deadline = Date.now() + 90_000
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 1200))
-      try {
-        const res = await fetch(`${this.baseUrl().replace(/\/+$/, '')}/api/status`, { signal: AbortSignal.timeout(4000) })
-        if (res.ok) {
-          const json = (await res.json()) as { version?: string }
-          return { ok: true, message: `Tela ${json.version ?? ''} 已启动（端口 ${port}）`, root }
-        }
-      } catch {
-        /* 还在启动 */
-      }
-      if (exited) {
-        return {
-          ok: false,
-          root,
-          logPath: logPath || undefined,
-          message: `Studio 启动失败（退出码 ${exitCode ?? '未知'}）：${summarize()}。完整日志：${logPath || '未写入'}`
-        }
-      }
-    }
-    return {
-      ok: false,
-      root,
-      logPath: logPath || undefined,
-      message: `Tela 启动超时（90s）：${summarize()}。完整日志：${logPath || '未写入'}`
-    }
+    return { ok: true, root, message: `Tela 直连后端已启动（端口 ${port}，直调 tela.exe）` }
   }
 
   dispose(): void {
-    // Windows 上 child.kill() 只结束 run_tela.py supervisor，worker 会留下来继续占着端口/显存：
-    // 下次启动画布时旧 Studio（可能还没加载预览桥）仍占 17860，新 Studio 被挤到 17861，画布却还在连旧进程。
-    // 退出时用 taskkill /T 把整棵进程树收掉（停服时已有同类逻辑）；非 Windows 仍走 child.kill()。
+    const d = this.direct
+    this.direct = null
+    if (d) void d.stop().catch(() => undefined)
     if (this.child && !this.child.killed) {
       const pid = this.child.pid ?? 0
       if (pid) this.killTree(pid)

@@ -3,6 +3,7 @@ import { Icon } from '../Icon'
 import { useApp } from '../../lib/store'
 import { useTelaScan } from '../../lib/telaModels'
 import { LoraPicker } from './LoraPicker'
+import { LoraStrengthInput } from './LoraStrengthInput'
 import type { NodeGen } from '@shared/types'
 
 const SEL =
@@ -187,12 +188,10 @@ export function TelaExpert({
               </div>
               <label className={label}>
                 LoRA2 强度
-                <input
+                <LoraStrengthInput
                   className={NUM}
-                  type="number"
-                  step={0.05}
-                  value={num('lora2_strength') || '1'}
-                  onChange={(e) => set('lora2_strength', Number(e.target.value))}
+                  value={typeof rp['lora2_strength'] === 'number' ? rp['lora2_strength'] : 1}
+                  onChange={(v) => set('lora2_strength', v)}
                 />
               </label>
 
@@ -354,12 +353,10 @@ export function TelaExpert({
               </div>
               <label className={label}>
                 副 LoRA 强度
-                <input
+                <LoraStrengthInput
                   className={NUM}
-                  type="number"
-                  step={0.05}
-                  value={num('lora2_strength') || '1'}
-                  onChange={(e) => set('lora2_strength', Number(e.target.value))}
+                  value={typeof rp['lora2_strength'] === 'number' ? rp['lora2_strength'] : 1}
+                  onChange={(v) => set('lora2_strength', v)}
                 />
               </label>
               <label className={label + ' col-span-4'} title="pi-H3 DWD 适配器：低比特分支的蒸馏权重，选了就走 DWD 推理链路">

@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../components/Icon'
 import { SAMPLER_OPTIONS } from '@shared/presets'
+import { demoteUnsourcedH3Refs } from '@shared/h3'
 import { loadScan, useTelaScan } from '../lib/telaModels'
 import { LoraPicker } from '../components/canvas/LoraPicker'
+import { LoraStrengthInput } from '../components/canvas/LoraStrengthInput'
 import { TelaExpert } from '../components/canvas/TelaExpert'
 import { PromptEditor, type MentionCandidate, type MentionChip } from '../components/canvas/PromptEditor'
 import { TextOverlay } from '../components/canvas/NodePanel'
@@ -144,7 +146,7 @@ function readExtraLoras(value: unknown): ExtraLoraRow[] {
     const strength = Number(row.strength)
     return {
       file: typeof row.file === 'string' ? row.file : '',
-      strength: Number.isFinite(strength) ? Math.max(0, Math.min(2, strength)) : 1
+      strength: Number.isFinite(strength) ? strength : 1
     }
   })
 }
@@ -229,10 +231,344 @@ function h3EnglishPromptProblems(text: string): string[] {
       if (!/\d{2}:\d{2}\.\d{3}\s*[–-]\s*\d{2}:\d{2}\.\d{3}/.test(body)) problems.push('detailed_description 缺少 MM:SS.mmm–MM:SS.mmm 格式时间码')
     }
   }
-  // 对白块 <d>...</d> 默认允许中文台词；只有对白之外的正文必须全部英文
-  const outsideDialogue = raw.replace(/<d>[\s\S]*?<\/d>/g, '')
-  if (/[\u3400-\u9fff]/.test(outsideDialogue)) problems.push('对白之外的正文仍含中文字符，需要转为英文（<d>...</d> 内的中文台词默认保留）')
+  // 对白块 <d>...</d> 默认允许中文台词；中文引号 “...” / 「...」 内的原文（画面文字/引用）也保留中文；其余正文必须英文
+  const outsideDialogue = raw
+    .replace(/<d>[\s\S]*?<\/d>/g, '')
+    .replace(/“[^”]*”/g, '')
+    .replace(/「[^」]*」/g, '')
+  if (/[\u3400-\u9fff]/.test(outsideDialogue)) problems.push('对白之外的正文仍含中文字符，需要转为英文（<d>...</d> 内台词及 “...” 引号内的中文原文默认保留）')
   return Array.from(new Set(problems))
+}
+
+/** 取出六段各自的正文；段首缺失时返回空，交给 h3EnglishPromptProblems 报错 */
+function h3SectionBodies(text: string): Record<string, string> {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
+  const idx = H3_EN_SECTIONS.map((h) => lines.findIndex((l) => l.trim() === h))
+  const out: Record<string, string> = {}
+  for (let i = 0; i < H3_EN_SECTIONS.length; i += 1) {
+    if (idx[i] < 0) continue
+    let next = lines.length
+    for (let j = i + 1; j < H3_EN_SECTIONS.length; j += 1) {
+      if (idx[j] > idx[i]) {
+        next = idx[j]
+        break
+      }
+    }
+    out[H3_EN_SECTIONS[i]] = lines.slice(idx[i] + 1, next).join('\n')
+  }
+  return out
+}
+
+/** 校验已添加素材的 <Picture N>/<Audio N> 是否分别落在 subject_definitions 与 retention_analysis */
+function h3ReferenceTagProblems(text: string, tags: string[]): string[] {
+  if (!tags.length) return []
+  const bodies = h3SectionBodies(text)
+  const sub = bodies['subject_definitions:'] ?? ''
+  const ret = bodies['retention_analysis:'] ?? ''
+  const problems: string[] = []
+  for (const tag of tags) {
+    if (!sub.includes(tag)) problems.push(`subject_definitions 缺少 ${tag}`)
+    if (!ret.includes(tag)) problems.push(`retention_analysis 缺少 ${tag}`)
+  }
+  return problems
+}
+
+/**
+ * 对模型输出的轻微漏标做确定性修复：把缺失的 <Picture N> 补进对应定义行，
+ * 并把 <Subject N> 行里漏掉的「locked to <Picture N>」补进 retention_analysis。
+ * 只在结构完整时动手，不改动模型写的剧情/镜头内容。
+ */
+function repairH3ReferenceTags(text: string, tags: string[]): string {
+  const pictures = tags.filter((t) => /^<Picture \d+>$/.test(t))
+  const audios = tags.filter((t) => /^<Audio \d+>$/.test(t))
+  if (!pictures.length && !audios.length) return text
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
+  const idx = H3_EN_SECTIONS.map((h) => lines.findIndex((l) => l.trim() === h))
+  if (idx.some((i) => i < 0)) return text
+  const sectionEnd = (i: number): number => {
+    for (let j = i + 1; j < idx.length; j += 1) if (idx[j] > idx[i]) return idx[j]
+    return lines.length
+  }
+  const subStart = idx[0] + 1
+  const subEnd = sectionEnd(0)
+  const retStart = idx[2] + 1
+  const retEnd = sectionEnd(2)
+
+  // 1) subject_definitions：缺 <Picture N> 时，优先补到同编号 <Subject N> 行，其次补到任意未绑定图片的 Subject 行
+  const subLines = lines.slice(subStart, subEnd)
+  for (const pic of pictures) {
+    if (subLines.some((l) => l.includes(pic))) continue
+    const n = /\d+/.exec(pic)?.[0] ?? ''
+    const sameNum = subLines.findIndex((l) => new RegExp(`<Subject\\s+${n}>`).test(l) && !/<Picture\s+\d+>/.test(l))
+    const anyFree = subLines.findIndex((l) => /<Subject\s+\d+>/.test(l) && !/<Picture\s+\d+>/.test(l))
+    const at = sameNum >= 0 ? sameNum : anyFree
+    if (at >= 0) subLines[at] = `${subLines[at].trim()} Reference image: ${pic}.`
+  }
+  for (let i = 0; i < subLines.length; i += 1) lines[subStart + i] = subLines[i]
+
+  // 2) retention_analysis：按 subject_definitions 里的 <Subject N> ↔ <Picture N> 映射补全
+  const subBody = lines.slice(subStart, subEnd).join('\n')
+  const mapping = new Map<string, string>()
+  for (const l of subBody.split('\n')) {
+    const s = /<Subject\s+\d+>/.exec(l)
+    const pic = /<Picture\s+\d+>/.exec(l)
+    if (s && pic) mapping.set(s[0], pic[0])
+  }
+  const retLines = lines.slice(retStart, retEnd)
+  for (let i = 0; i < retLines.length; i += 1) {
+    const s = /^\s*(<Subject\s+\d+>)/.exec(retLines[i])
+    const pic = s ? mapping.get(s[1]) : undefined
+    if (pic && !retLines[i].includes(pic)) retLines[i] = `${retLines[i].trim()} Locked to ${pic}.`
+  }
+  for (const aud of audios) {
+    if (!retLines.some((l) => l.includes(aud))) retLines.push(`${aud}: reference - preserved from ${aud}.`)
+  }
+  lines.splice(retStart, retEnd - retStart, ...retLines)
+  return lines.join('\n')
+}
+
+type H3SectionKey = (typeof H3_EN_SECTIONS)[number]
+
+const H3_SECTION_PATTERNS: Array<[H3SectionKey, RegExp]> = [
+  ['subject_definitions:', /^(?:subject[\s_-]*definitions?|主体(?:定义|设定|描述)|角色(?:定义|设定|描述))$/i],
+  ['summary:', /^(?:summary|摘要|概述)$/i],
+  ['retention_analysis:', /^(?:retention[\s_-]*analysis|保留分析|一致性分析)$/i],
+  ['detailed_description:', /^(?:detailed[\s_-]*description|详细描述|镜头描述)$/i],
+  ['overall_soundscape:', /^(?:overall[\s_-]*soundscape|整体声场|声音氛围)$/i],
+  ['non_diegetic_music:', /^(?:non[\s_-]*diegetic[\s_-]*music|非剧情音乐|背景音乐)$/i]
+]
+
+/** AI 输出偶尔会用 Markdown 标题、编号、全角冒号或中文段首，统一认成 H3 六段段首 */
+function matchH3SectionHeading(line: string): { key: H3SectionKey; rest: string } | null {
+  let l = line.trim()
+  if (!l) return null
+  l = l.replace(/^#{1,6}\s*/, '').replace(/^\*\*/, '').replace(/^\d+\s*[).、]\s*/, '').trim()
+  if (!l) return null
+  const colon = /^([^:：]{1,60})[:：]\s*(.*)$/.exec(l)
+  const name = (colon ? colon[1] : l.replace(/\*\*$/, '')).trim().replace(/\*\*$/, '')
+  const hit = H3_SECTION_PATTERNS.find(([, re]) => re.test(name))
+  if (!hit) return null
+  if (!colon) {
+    // 只接受「孤立一行段首」，避免把正文里散落的 summary 字样当标题
+    if (l.length > 60) return null
+    return { key: hit[0], rest: '' }
+  }
+  return { key: hit[0], rest: (colon[2] || '').trim() }
+}
+
+/** 保留原始素材标签前提下，修正越界/未添加的 <Picture N>/<Audio N>，避免整段被校验打回 */
+function fixH3RefTagsInText(text: string, allowedPics: string[], allowedAuds: string[]): string {
+  const pics = [...allowedPics]
+  const auds = [...allowedAuds]
+  const usedPics = new Set(Array.from(text.matchAll(/<Picture\s+\d+>/g)).map((m) => m[0]))
+  const missingPics = pics.filter((t) => !usedPics.has(t))
+  let out = text.replace(/<Picture\s+(\d+)>/g, (m) => {
+    if (allowedPics.includes(m)) return m
+    if (missingPics.length) return missingPics.shift() as string
+    // 没有可一一对应的空位时宁可不写标签，避免把错误参考图硬绑给主体（会造成重影）
+    return 'the described subject'
+  })
+  const usedAuds = new Set(Array.from(out.matchAll(/<Audio\s+\d+>/g)).map((m) => m[0]))
+  const missingAuds = auds.filter((t) => !usedAuds.has(t))
+  out = out.replace(/<Audio\s+(\d+)>/g, (m) => {
+    if (allowedAuds.includes(m)) return m
+    if (missingAuds.length) return missingAuds.shift() as string
+    return 'the original voice reference'
+  })
+  return out
+}
+
+function h3Timecode(seconds: number): string {
+  const total = Math.max(1, Math.round(seconds * 1000))
+  const mm = Math.floor(total / 60000)
+  const ss = Math.floor((total % 60000) / 1000)
+  const ms = total % 1000
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`
+}
+
+function h3FirstSentence(text: string, max = 300): string {
+  const plain = text
+    .replace(/^\[Shot\s+\d+\].*$/gim, ' ')
+    .replace(/\d{2}:\d{2}\.\d{3}\s*[–-]\s*\d{2}:\d{2}\.\d{3}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!plain) return ''
+  const m = /^(.{15,300}?[.!?。！？])(?:\s|$)/.exec(plain)
+  return (m ? m[1] : plain.slice(0, max)).trim()
+}
+
+interface CoerceH3Options {
+  durationSec: number
+  refTags: string[]
+  hasReferences: boolean
+}
+
+/**
+ * AI 优化/扩写返回没按六段式排版时，不再直接拒绝：根据它已经写出的内容 + 当前分镜素材自动补齐六段，
+ * 缺哪段补哪段（标题变体/Markdown/前言/顺序错乱/缺 [Shot 1] 与时间码/漏标签都会修），
+ * 让模型输出直接可用；只有正文仍非英文等硬问题才继续走重试/提示。
+ */
+function coerceH3SixSectionPrompt(raw: string, opts: CoerceH3Options): string {
+  let cleaned = String(raw ?? '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  cleaned = cleaned
+    .split('\n')
+    .filter((l) => !/^\s*```/.test(l))
+    .join('\n')
+    .replace(/\{\{\s*(<(?:Picture|Audio|Video)\s+\d+>)\s*\}\}/g, '$1')
+    .trim()
+  if (!cleaned) return ''
+
+  const allowedPics = opts.refTags.filter((t) => /^<Picture \d+>$/.test(t))
+  const allowedAuds = opts.refTags.filter((t) => /^<Audio \d+>$/.test(t))
+
+  const sections: Partial<Record<H3SectionKey, string[]>> = {}
+  let current: H3SectionKey | null = null
+  let sawHeading = false
+  const preamble: string[] = []
+  for (const line of cleaned.split('\n')) {
+    const head = matchH3SectionHeading(line)
+    if (head) {
+      current = head.key
+      sawHeading = true
+      if (!sections[current]) sections[current] = []
+      if (head.rest) sections[current]!.push(head.rest)
+      continue
+    }
+    if (current) sections[current]!.push(line)
+    else preamble.push(line)
+  }
+
+  const bodyOf = (key: H3SectionKey): string => {
+    const rawBody = (sections[key] ?? []).join('\n').replace(/\*\*/g, '').trim()
+    return rawBody ? fixH3RefTagsInText(rawBody, allowedPics, allowedAuds) : ''
+  }
+
+  // 模型完全没写段首（纯正文）时，把去除 Markdown 标题后的正文整体放进 detailed_description；
+  // 写了其他段却唯独漏了 detailed_description 时，优先拿 summary / 前言正文兜底，避免塞进一句寒暄
+  let detailed = bodyOf('detailed_description:')
+  if (!sawHeading) {
+    const prose = cleaned
+      .split('\n')
+      .filter((l) => !/^\s*#{1,6}\s/.test(l))
+      .join('\n')
+      .trim()
+    detailed = fixH3RefTagsInText(prose, allowedPics, allowedAuds)
+  } else if (!detailed) {
+    const summaryFallback = bodyOf('summary:')
+    const preambleFallback = preamble
+      .filter((l) => !/^\s*#{1,6}\s/.test(l))
+      .join('\n')
+      .trim()
+    detailed = summaryFallback || preambleFallback
+  }
+  // 统一 [Shot k] 行格式（去掉模型加的 Markdown 加粗/标题前缀）
+  detailed = detailed
+    .split('\n')
+    .map((l) => (/\[Shot\s+\d+\]/i.test(l) ? l.replace(/^\s*#{1,6}\s*/, '').replace(/\*\*/g, '').trimStart() : l))
+    .join('\n')
+    .trim()
+  if (!detailed) detailed = 'A cinematic shot following the action, characters and camera movement described in the prompt.'
+
+  // 补 detailed_description 必需的 [Shot 1] 与时间码
+  const endTc = h3Timecode(opts.durationSec)
+  if (!/^\[Shot\s+1\]/m.test(detailed)) {
+    detailed = `[Shot 1]\n00:00.000–${endTc}\n${detailed}`
+  } else if (!/\d{2}:\d{2}\.\d{3}\s*[–-]\s*\d{2}:\d{2}\.\d{3}/.test(detailed)) {
+    detailed = detailed.replace(/^(\[Shot\s+1\][^\n]*)\n?/m, `$1\n00:00.000–${endTc}\n`)
+  }
+
+  // subject_definitions：按实际素材标签补齐每个 <Picture N>/<Audio N> 的 <Subject N> 行
+  let subjectBody = bodyOf('subject_definitions:')
+  const subjLines = subjectBody ? subjectBody.split('\n').filter((l) => l.trim()) : []
+  const subjectByPicture = new Map<string, string>()
+  for (const l of subjLines) {
+    const s = /<Subject\s+\d+>/.exec(l)?.[0]
+    const p = /<Picture\s+\d+>/.exec(l)?.[0]
+    if (s && p && !subjectByPicture.has(p)) subjectByPicture.set(p, s)
+  }
+  const pickFreeSubject = (preferred: number): string => {
+    const used = new Set(Array.from(subjLines.join('\n').matchAll(/<Subject\s+(\d+)>/g)).map((m) => Number(m[1])))
+    if (!used.has(preferred)) return `<Subject ${preferred}>`
+    let n = 1
+    while (used.has(n)) n += 1
+    return `<Subject ${n}>`
+  }
+  for (const pic of allowedPics) {
+    if (subjLines.some((l) => l.includes(pic))) {
+      continue
+    }
+    const pref = Number(/<Picture\s+(\d+)>/.exec(pic)?.[1] ?? subjLines.length + 1)
+    const subj = pickFreeSubject(pref)
+    subjLines.push(`${subj} is the subject shown in ${pic}, keeping its exact appearance, clothing, and structure from ${pic}.`)
+    subjectByPicture.set(pic, subj)
+  }
+  for (const aud of allowedAuds) {
+    if (subjLines.some((l) => l.includes(aud))) continue
+    subjLines.push(`${aud} is the voice-timbre reference, preserving the original voice from ${aud}.`)
+  }
+  if (!subjLines.length) {
+    subjLines.push('<Subject 1> is the main subject described in the prompt, keeping a consistent appearance and costume throughout the shot.')
+  }
+  subjectBody = subjLines.join('\n').trim()
+
+  // retention_analysis：补齐每个素材标签的保留说明
+  let retBody = bodyOf('retention_analysis:')
+  const retLines = retBody ? retBody.split('\n').filter((l) => l.trim()) : []
+  for (const pic of allowedPics) {
+    if (retLines.some((l) => l.includes(pic) && /<Subject\s+\d+>/.test(l))) continue
+    let subj = subjectByPicture.get(pic)
+    if (!subj) {
+      // subject_definitions 里可能已有提到该图但没在首行绑定的 <Subject N>，找一个未绑定的
+      const bound = new Set(subjectByPicture.values())
+      subj = Array.from(subjectBody.matchAll(/<Subject\s+\d+>/g))
+        .map((m) => m[0])
+        .find((s) => !bound.has(s)) ?? `<Subject ${Number(/<Picture\s+(\d+)>/.exec(pic)?.[1] ?? 1)}>`
+      subjectByPicture.set(pic, subj)
+    }
+    retLines.push(`${subj} (appears in [Shot 1]): fully_preserved - locked to ${pic}, keeping the exact appearance, clothing and structure from ${pic}.`)
+  }
+  for (const aud of allowedAuds) {
+    if (!retLines.some((l) => l.includes(aud))) retLines.push(`${aud}: reference - preserved from ${aud}.`)
+  }
+  if (!retLines.length) {
+    const subjs = Array.from(new Set(subjectBody.match(/<Subject\s+\d+>/g) ?? []))
+    if (subjs.length) for (const s of subjs) retLines.push(`${s} (appears in [Shot 1]): fully_preserved - keeping consistent appearance and costume throughout the shot.`)
+    else retLines.push('<Subject 1> (appears in [Shot 1]): fully_preserved - keeping consistent appearance and costume throughout the shot.')
+  }
+  retBody = retLines.join('\n').trim()
+
+  // summary：缺失时从 detailed_description 提炼第一句
+  let summaryBody = bodyOf('summary:')
+  const prefix = opts.hasReferences ? '[reference generation] ' : '[text generation] '
+  if (!summaryBody) {
+    const s = h3FirstSentence(detailed)
+    summaryBody = `${prefix}${s || 'A cinematic shot following the action described in the prompt.'}`
+  } else if (!/^\[(?:reference generation|text generation)[^\]]*\]/i.test(summaryBody)) {
+    summaryBody = `${prefix}${summaryBody}`
+  }
+
+  const soundBody = bodyOf('overall_soundscape:') || 'Natural ambience and foley synchronized with the action, with clear movement and environment sounds.'
+  const musicBody = bodyOf('non_diegetic_music:') || 'N/A'
+
+  return [
+    'subject_definitions:',
+    subjectBody,
+    '',
+    'summary:',
+    summaryBody,
+    '',
+    'retention_analysis:',
+    retBody,
+    '',
+    'detailed_description:',
+    detailed,
+    '',
+    'overall_soundscape:',
+    soundBody,
+    '',
+    'non_diegetic_music:',
+    musicBody
+  ].join('\n')
 }
 
 /** 视觉模型不可用或本地图片无法读取时，允许降级为纯标签文本请求。 */
@@ -255,14 +591,14 @@ const H3_AI_SYSTEM_PROMPT = [
   'overall_soundscape:',
   'non_diegetic_music:',
   '- Separate sections with one blank line. No preamble before subject_definitions, no seventh section, never rename the headers.',
-  '- Write all scene descriptions, actions, camera language, lighting, ambience, soundscape and music in natural English. Translate all non-dialogue Chinese content to English; transliterate proper names with pinyin if needed.',
-  '- DIALOGUE DEFAULT RULE: Keep all dialogue in its original Chinese wording inside <d>[Chinese] ...</d>. NEVER translate Chinese dialogue to English unless the original prompt explicitly requests English dialogue (e.g. “用英文台词 / English dialogue / say it in English”). If and only if English dialogue is explicitly requested, write that dialogue as <d>[English] ...</d>. Do not leave Chinese anywhere outside <d>...</d>.',
+  '- Write all scene descriptions, actions, camera language, lighting, ambience, soundscape and music in natural English. Translate all non-dialogue Chinese content to English, EXCEPT text enclosed in Chinese quotation marks “...” (on-screen text, signage, letters, quoted wording): keep the exact Chinese inside “...” untouched and always keep the quotation marks; transliterate proper names with pinyin if needed.',
+  '- DIALOGUE DEFAULT RULE: Keep all dialogue in its original Chinese wording inside <d>[Chinese] ...</d>. NEVER translate Chinese dialogue to English unless the original prompt explicitly requests English dialogue (e.g. “用英文台词 / English dialogue / say it in English”). If and only if English dialogue is explicitly requested, write that dialogue as <d>[English] ...</d>. Do not leave Chinese anywhere outside <d>...</d> or “...” quoted text.',
   '- Keep only these technical tags exactly as-is: <Subject N>, <Picture N>, <Audio N>, <Video N>, [Shot k], fully_preserved, [reference generation], [text generation], [English], <d>...</d>.',
   '',
   'SECTION RULES:',
   '1. subject_definitions: define every tracked subject on its own line. When reference materials are supplied, write e.g. "<Subject 1> is the character in <Picture 1>, with the exact appearance, face, hair and clothing details ...". Match <Subject N> to <Picture N> when referring to that picture. For audio, write "<Audio 1> is the voice-timbre reference for <Subject 1> (S1), containing ...". Use ONLY reference tags listed in the user message; never invent tags or numbers. If there are no reference materials, define subjects with concrete textual constraints (identity, age, face, hair, clothing, environment structure, props) instead of picture tags.',
   '2. summary: start with "[reference generation] " when reference materials are supplied (use "[reference generation + audio reference] " when audio references are supplied), or "[text generation] " when no references are supplied; then give 1–3 concise English sentences describing the event of this shot using <Subject N>.',
-  '3. retention_analysis: one line for every defined <Subject N>, in the form "<Subject N> (appears in [Shot 1]): fully_preserved - ..."; list every shot where it appears. Add one "<Audio N>: reference - ..." line for each audio reference. Never omit a defined subject.',
+  '3. retention_analysis: one line for every defined <Subject N>, in the form "<Subject N> (appears in [Shot 1]): fully_preserved - locked to <Picture N>, keeping ...". The matching <Picture N> tag MUST be written literally on the same line after "locked to". List every shot where it appears. Add one "<Audio N>: reference - ..." line for each audio reference. Never omit a defined subject.',
   '4. detailed_description: first line is an English style overview (cinematic look, lighting, color palette, lens, texture, depth of field). Then for every beat/shot write [Shot 1], [Shot 2] ... each on its own line, followed by a timecode line in the form 00:00.000–00:03.000 on its own line, then the full English shot description. Timecodes must start at 00:00.000, increase, and fit within the given shot duration. Describe framing, camera position and movement, subject actions, facial expression, light, prop interaction and sound cues concretely. Refer to subjects as <Subject N>. Dialogue must be inside <d>...</d> in detailed_description and give the speaking subject a stable voice label such as (S1); do not repeat dialogue in other sections. Keep the dialogue text in its original Chinese as <d>[Chinese] ...</d> by default; translate it to <d>[English] ...</d> ONLY when the original prompt explicitly asks for English dialogue.',
   '5. overall_soundscape: a concrete English description of ambience, room tone, foley, voices and reverb. Do not leave it empty or only N/A.',
   '6. non_diegetic_music: English description of score mood, instrumentation and rhythm, or N/A if there is no music.',
@@ -272,6 +608,7 @@ const H3_AI_SYSTEM_PROMPT = [
   '- If the original prompt contains <Picture N> / <Audio N> tags for supplied materials, keep those tags (do not strip them while translating); the H3 prompt must still apply the same reference images and audio REF sources.',
   '- Preserve every key story intent, character, action, prop, line of dialogue, lighting note and sound cue from the user prompt; fill gaps only with details consistent with it.',
   '- A complete prompt is detailed and shootable. Do not collapse it into a single line or omit sections.',
+  '- FINAL SELF-CHECK before returning: for every listed <Picture N>, confirm it literally appears in subject_definitions AND on its matching <Subject N> line in retention_analysis; for every listed <Audio N>, confirm it appears in subject_definitions AND in retention_analysis.',
   '- When rewriting, keep the original structure of events. When expanding, enrich visual, performance, camera, lighting, atmosphere and audio details without changing the core intent.',
   '- Return the final six-section prompt immediately.'
 ].join('\n')
@@ -365,7 +702,7 @@ function normalizeDoc(raw: unknown): WbDoc {
     cfg: typeof r.cfg === 'number' && Number.isFinite(r.cfg) ? Math.max(0, Math.min(20, r.cfg)) : 1,
     seed: typeof r.seed === 'number' && Number.isFinite(r.seed) ? Math.round(r.seed) : -1,
     lora: typeof r.lora === 'string' ? (r.lora === '' ? 'none' : r.lora) : 'auto',
-    loraStrength: typeof r.loraStrength === 'number' && Number.isFinite(r.loraStrength) ? Math.max(0, Math.min(2, r.loraStrength)) : 1,
+    loraStrength: typeof r.loraStrength === 'number' && Number.isFinite(r.loraStrength) ? r.loraStrength : 1,
     negative: typeof r.negative === 'string' ? r.negative : '',
     recipeParams: r.recipeParams && typeof r.recipeParams === 'object' && !Array.isArray(r.recipeParams) ? { ...(r.recipeParams as Record<string, unknown>) } : {},
     denoise: typeof r.denoise === 'number' && Number.isFinite(r.denoise) ? r.denoise : undefined,
@@ -437,6 +774,7 @@ function parseGenerationConfig(text: string): WbGenerationConfig {
   const mp = str('mp', '0.98')
   const denoise = Number(source.denoise)
 
+  const rawLoraStrength = Number(source.loraStrength)
   return {
     aspect: ASPECTS.includes(aspect) ? aspect : '9:16',
     mp: MPS.includes(mp) ? mp : '0.98',
@@ -445,7 +783,7 @@ function parseGenerationConfig(text: string): WbGenerationConfig {
     cfg: num('cfg', 1, 0, 100),
     seed: Math.trunc(num('seed', -1, -1, Number.MAX_SAFE_INTEGER)),
     lora: str('lora', 'auto') || 'none',
-    loraStrength: num('loraStrength', 1, 0, 2),
+    loraStrength: Number.isFinite(rawLoraStrength) ? rawLoraStrength : 1,
     negative: str('negative', '').slice(0, 20000),
     recipeParams: stripContentRecipeParams(source.recipeParams),
     ...(Number.isFinite(denoise) ? { denoise: Math.max(0, Math.min(1, denoise)) } : {})
@@ -1590,8 +1928,8 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
     const imagePaths = mentionItems.filter((it) => it.kind === 'image').map((it) => it.path)
     const task =
       kind === 'optimize'
-        ? 'TASK: Rewrite and optimize the original prompt into a complete, polished MiniMax H3 six-section prompt. Keep every key story beat, character, prop, action, dialogue, lighting note and sound cue; improve clarity, cinematic detail and shootable camera language. Write all non-dialogue content in English. Keep dialogue in Chinese as <d>[Chinese] ...</d> unless the original prompt explicitly requests English dialogue.'
-        : 'TASK: Expand the original prompt into a complete, richer MiniMax H3 six-section prompt. Preserve the original intent, characters, dialogue and all key information; enrich framing, camera movement, action details, facial performance, lighting, atmosphere, texture, continuity and audio cues. Write all non-dialogue content in English. Keep dialogue in Chinese as <d>[Chinese] ...</d> unless the original prompt explicitly requests English dialogue.'
+        ? 'TASK: Rewrite and optimize the original prompt into a complete, polished MiniMax H3 six-section prompt. Keep every key story beat, character, prop, action, dialogue, lighting note and sound cue; improve clarity, cinematic detail and shootable camera language. Write all non-dialogue content in English, but keep any text inside Chinese quotation marks “...” in its original Chinese with the quotes intact. Keep dialogue in Chinese as <d>[Chinese] ...</d> unless the original prompt explicitly requests English dialogue.'
+        : 'TASK: Expand the original prompt into a complete, richer MiniMax H3 six-section prompt. Preserve the original intent, characters, dialogue and all key information; enrich framing, camera movement, action details, facial performance, lighting, atmosphere, texture, continuity and audio cues. Write all non-dialogue content in English, but keep any text inside Chinese quotation marks “...” in its original Chinese with the quotes intact. Keep dialogue in Chinese as <d>[Chinese] ...</d> unless the original prompt explicitly requests English dialogue.'
     const baseUser = [
       task,
       `Shot duration: ${clampSec(selectedShot.seconds)} seconds`,
@@ -1602,7 +1940,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
             'The actual image files are attached in the exact <Picture N> order above. Visually inspect identity, face, hair, clothing, scene layout, props, composition and continuity, but still reference them only with the listed tags.'
           ]
         : []),
-      'Original prompt (may be Chinese; final non-dialogue content must be English, while dialogue defaults to original Chinese unless this prompt explicitly requests English dialogue):',
+      'Original prompt (may be Chinese; final non-dialogue content must be English, while dialogue defaults to original Chinese unless this prompt explicitly requests English dialogue; text inside Chinese quotation marks “...” must remain original Chinese with the quotes intact):',
       prompt
     ].join('\n')
     setAiBusy(kind)
@@ -1638,26 +1976,38 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
           throw e
         }
       }
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const user = attempt === 0 ? baseUser : `${baseUser}\n\nFORMAT CORRECTION REQUIRED: Your previous answer failed these checks: ${problems.join('; ')}. Return a complete corrected H3 six-section English prompt only.`
+      const mentionTags = mentionItems.map((it) => it.tag)
+      // <Video N> 不强制写进六段式；只校验已添加的 <Picture N> / <Audio N>
+      const refTags = mentionItems.filter((it) => it.kind !== 'video').map((it) => it.tag)
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const user = attempt === 0 ? baseUser : `${baseUser}\n\nFORMAT CORRECTION REQUIRED: Your previous answer failed these checks: ${problems.join('; ')}. Return a complete corrected H3 six-section English prompt only. Every listed <Picture N> must appear in subject_definitions AND on its matching <Subject N> line in retention_analysis as "fully_preserved - locked to <Picture N>"; every <Audio N> must appear in both sections.`
         const resp = await requestRewrite(user)
         text = String(resp.text || '').trim()
         text = text.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```$/, '').trim()
-        const start = text.indexOf('subject_definitions:')
-        if (start > 0) text = text.slice(start).trim()
         // 清掉模型偶尔多包的 {{<Picture N>}}，H3 正确写法是裸标签 <Picture N>
         text = text.replace(/\{\{\s*(<(?:Picture|Audio|Video)\s+\d+>)\s*\}\}/g, '$1')
         if (!text) {
           problems = ['模型没有返回内容']
           continue
         }
+        // 缺六段段首 / Markdown 标题 / 顺序错乱 / 缺 [Shot 1] 时间码时，按已有内容和参考素材自动补齐，
+        // 不再因为排版不合规直接拒绝写入
+        text = coerceH3SixSectionPrompt(text, {
+          durationSec: clampSec(selectedShot.seconds),
+          refTags,
+          hasReferences: refTags.length > 0
+        })
+        if (!text) {
+          problems = ['模型没有返回内容']
+          continue
+        }
+        // 结构合法但个别标签漏写时先做确定性补齐，避免一次小漏标让整次 AI 优化失败
+        if (refTags.length) text = repairH3ReferenceTags(text, refTags)
         problems = h3EnglishPromptProblems(text)
         // 已添加的参考素材标签必须保留并真正应用到六段式里（不能优化时被模型删成纯文字描述）
-        if (mentionItems.length) {
-          const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-          const lightTags = mentionItems.filter((it) => (text.match(new RegExp(esc(it.tag), 'g')) || []).length < 2).map((it) => it.tag)
-          if (lightTags.length) problems.push(`以下已添加素材标签没有在 subject_definitions / retention_analysis 中保留：${lightTags.join('、')}`)
-          const allowed = new Set(mentionItems.map((it) => it.tag))
+        if (refTags.length) {
+          problems.push(...h3ReferenceTagProblems(text, refTags))
+          const allowed = new Set(mentionTags)
           const badTags = new Set<string>()
           for (const m of text.matchAll(/<(?:Picture|Audio)\s+\d+>/g)) {
             if (!allowed.has(m[0])) badTags.add(m[0])
@@ -1666,6 +2016,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         } else if (/<(?:Picture|Audio)\s+\d+>/.test(text)) {
           problems.push('没有已添加素材，不应输出 <Picture N> / <Audio N> 标签')
         }
+        problems = Array.from(new Set(problems))
         if (!problems.length) break
       }
       if (problems.length) {
@@ -1818,13 +2169,29 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       return 'canceled'
     }
     const refs = Array.from(new Set([...docRef.current.globalImages, ...shot.extraRefs])).slice(0, 9)
-    const hasRefs = refs.length > 0 || docRef.current.globalAudios.length > 0 || !!shot.previsVideo
+    // 用户取消参考图但没删提示词：未上传素材对应的 <Picture N>/<Subject N> 降级成纯文字主体（文生），不再阻断生成
+    const demotedRefs = demoteUnsourcedH3Refs(shot.prompt.trim(), refs.length)
+    const prompt =
+      demotedRefs.text.trim() ||
+      (refs.length ? 'Follow the uploaded reference visuals to generate the shot.' : 'Generate a cinematic shot based on the scene.')
+    if (demotedRefs.droppedPictures.length || demotedRefs.demotedSubjects.length || demotedRefs.droppedKeyframeLines) {
+      const desc: string[] = []
+      if (demotedRefs.droppedPictures.length) desc.push(`移除未上传的 Picture ${demotedRefs.droppedPictures.join('、')}`)
+      if (demotedRefs.demotedSubjects.length) desc.push(`Subject ${demotedRefs.demotedSubjects.join('、')} 按纯文字主体处理`)
+      if (demotedRefs.droppedKeyframeLines) desc.push(`移除 ${demotedRefs.droppedKeyframeLines} 行未上传的关键帧占位`)
+      toast(`提示词引用了未上传的参考图，已按文生处理：${desc.join('；')}`, 'info')
+      updateShot(epId, shot.id, (s) => ({ ...s, prompt }))
+    }
+    // 白模预演视频只有在提示词明确写了 <Video 1> 时才作为视频参考下发；
+    // 否则 H3 会把白模/上一版运动叠进生成画面（重影）。
+    const usePrevis = !extendClip && !!shot.previsVideo && /<Video\s+1\s*>/.test(prompt)
+    const hasRefs = refs.length > 0 || docRef.current.globalAudios.length > 0 || usePrevis
     const isExtend = !!extendClip
     const job = await window.api.tela.generate({
       projectId,
       nodeId: `wb:${shot.id}`,
       kind: 'video',
-      prompt: shot.prompt.trim(),
+      prompt,
       params: isExtend
         ? {
             ...baseParams(),
@@ -1843,7 +2210,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
           },
       refs,
       audioFiles: docRef.current.globalAudios,
-      ...(isExtend ? { videoFile: extendClip } : shot.previsVideo ? { videoFile: shot.previsVideo } : {}),
+      ...(isExtend ? { videoFile: extendClip } : usePrevis ? { videoFile: shot.previsVideo } : {}),
       title: `多分镜 · ${ep.title} · ${shot.title}`
     })
     if (cancelRequestedShotIdsRef.current.has(shot.id)) {
@@ -2451,17 +2818,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     </div>
                     <label className="text-[10.5px] text-white/45">
                       主 LoRA 强度
-                      <input
-                        type="number"
-                        min={0}
-                        max={2}
-                        step={0.05}
+                      <LoraStrengthInput
                         disabled={!doc.lora || doc.lora === 'auto' || doc.lora === 'none'}
                         value={doc.loraStrength}
-                        onChange={(e) => {
-                          const n = Number(e.target.value)
-                          mutate((d) => ({ ...d, loraStrength: Number.isFinite(n) ? Math.max(0, Math.min(2, n)) : 1 }))
-                        }}
+                        onChange={(v) => mutate((d) => ({ ...d, loraStrength: v }))}
                         className="mt-1 h-7 w-full rounded-lg border border-white/10 bg-black/30 px-2 text-[11.5px] tabular-nums text-white/80 outline-none focus:border-[#8b6cff]/50 disabled:opacity-35"
                       />
                     </label>
@@ -2479,17 +2839,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     </div>
                     <label className="text-[10.5px] text-white/45">
                       副 LoRA 强度
-                      <input
-                        type="number"
-                        min={0}
-                        max={2}
-                        step={0.05}
+                      <LoraStrengthInput
                         disabled={!doc.recipeParams.lora2}
                         value={typeof doc.recipeParams.lora2_strength === 'number' ? doc.recipeParams.lora2_strength : 1}
-                        onChange={(e) => {
-                          const n = Number(e.target.value)
-                          mutate((d) => ({ ...d, recipeParams: { ...d.recipeParams, lora2_strength: Number.isFinite(n) ? Math.max(0, Math.min(2, n)) : 1 } }))
-                        }}
+                        onChange={(v) => mutate((d) => ({ ...d, recipeParams: { ...d.recipeParams, lora2_strength: v } }))}
                         className="mt-1 h-7 w-full rounded-lg border border-white/10 bg-black/30 px-2 text-[11.5px] tabular-nums text-white/80 outline-none focus:border-[#8b6cff]/50 disabled:opacity-35"
                       />
                     </label>
@@ -2532,23 +2885,13 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                                 return { ...d, recipeParams: { ...d.recipeParams, extra_loras: next } }
                               })}
                             />
-                            <input
-                              type="number"
-                              min={0}
-                              max={2}
-                              step={0.05}
+                            <LoraStrengthInput
                               value={lora.strength}
-                              onChange={(e) => {
-                                const n = Number(e.target.value)
-                                mutate((d) => {
-                                  const next = readExtraLoras(d.recipeParams.extra_loras)
-                                  next[index] = {
-                                    ...next[index],
-                                    strength: Number.isFinite(n) ? Math.max(0, Math.min(2, n)) : 1
-                                  }
-                                  return { ...d, recipeParams: { ...d.recipeParams, extra_loras: next } }
-                                })
-                              }}
+                              onChange={(v) => mutate((d) => {
+                                const next = readExtraLoras(d.recipeParams.extra_loras)
+                                next[index] = { ...next[index], strength: v }
+                                return { ...d, recipeParams: { ...d.recipeParams, extra_loras: next } }
+                              })}
                               className="h-7 w-full rounded-lg border border-white/10 bg-black/30 px-2 text-[11.5px] tabular-nums text-white/80 outline-none focus:border-[#8b6cff]/50"
                             />
                             <button
@@ -2903,7 +3246,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                         <Icon name="compass" size={11} /> {selectedShot.trumanUpdatedAt ? '预演台（已保存）' : '3D 预演台'}
                       </button>
                     </div>
-                    <div className="text-[9.5px] leading-relaxed text-white/25">AI 优化 / 扩写都会输出 H3 官方六段式提示词（subject_definitions / summary / retention_analysis / detailed_description / overall_soundscape / non_diegetic_music）：镜头、动作、光线与声音描述转为英文；台词默认保留中文原文 &lt;d&gt;[Chinese] ...&lt;/d&gt;，只有原提示词明确要求英文台词时才翻译成英文。会保留原意与已添加的 &lt;Picture N&gt; / &lt;Audio N&gt; 引用；配置可看图的视觉模型时会直接读取参考图，不支持时自动回退为标签文本模式。</div>
+                    <div className="text-[9.5px] leading-relaxed text-white/25">AI 优化 / 扩写都会输出 H3 官方六段式提示词（subject_definitions / summary / retention_analysis / detailed_description / overall_soundscape / non_diegetic_music）：镜头、动作、光线与声音描述转为英文；台词的 &lt;d&gt;[Chinese] ...&lt;/d&gt; 与中文引号 “...” 内的文字保留中文原文，只有原提示词明确要求英文台词时才翻译成英文。会保留原意与已添加的 &lt;Picture N&gt; / &lt;Audio N&gt; 引用；配置可看图的视觉模型时会直接读取参考图，不支持时自动回退为标签文本模式。</div>
                     {selectedShot.error ? <div className="whitespace-pre-line rounded-lg border border-rose-400/25 bg-rose-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-rose-200/85">{selectedShot.error}</div> : null}
 
                     {selectedShot.previsVideo ? (

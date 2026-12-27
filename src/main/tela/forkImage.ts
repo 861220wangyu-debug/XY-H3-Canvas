@@ -499,26 +499,23 @@ const relModelPath = (prefix: string, name: string): string => (prefix ? `${pref
  *   loras/krea2/、loras/Moss_image/ 等家族子目录，文件名本身不一定再带家族名
  *  （例如 krea2/GBB_Kira.safetensors），只看 basename 会把它整个漏掉。
  */
-export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
+export function listForkModelFiles(modelsRoot: string | string[]): ModelFileGroups {
   const out: ModelFileGroups = { checkpoints: [], loras: [], vaes: [], textEncoders: [] }
-  if (!modelsRoot || !existsSync(modelsRoot)) return out
+  const roots = (Array.isArray(modelsRoot) ? modelsRoot : [modelsRoot]).filter((r) => r && existsSync(r))
+  if (!roots.length) return out
   const checkpointPaths = new Map<string, string>()
-  for (const top of readdirSync(modelsRoot, { withFileTypes: true })) {
-    if (!top.isDirectory()) continue
-    const kind = dirKind(top.name)
-    if (!kind) continue
+  // 每类文件各用各的判定：底模按家族收全（精度后面读文件头判）、LoRA 认家族关键字（含子目录名）、
+  // VAE 必须是家族默认表里的、编码器按 qwen3.5/qwen3vl 判并把 H3 的 minimax 编码器和已知坏件剔掉
+  const accept = (kind: 'ckpt' | 'lora' | 'vae' | 'te', name: string, rel: string): boolean => {
+    if (kind === 'ckpt') return FORK_CKPT_RE.test(name)
+    if (kind === 'lora') return FORK_LORA_RE.test(rel)
+    if (kind === 'vae') return FORK_FAMILIES.some((f) => f.vaes.includes(name))
+    return FORK_TE_RE.test(name) && !H3_TE_RE.test(name) && !FORK_TE_BAD_RE.test(name)
+  }
+  const scanKind = (root: string, kind: 'ckpt' | 'lora' | 'vae' | 'te', prefix: string): void => {
     const bucket =
       kind === 'ckpt' ? out.checkpoints : kind === 'lora' ? out.loras : kind === 'vae' ? out.vaes : out.textEncoders
-    // 每类文件各用各的判定：底模按家族收全（精度后面读文件头判）、LoRA 认家族关键字（含子目录名）、
-    // VAE 必须是家族默认表里的、编码器按 qwen3.5/qwen3vl 判并把 H3 的 minimax 编码器和已知坏件剔掉
-    const accept = (name: string, rel: string): boolean => {
-      if (kind === 'ckpt') return FORK_CKPT_RE.test(name)
-      if (kind === 'lora') return FORK_LORA_RE.test(rel)
-      if (kind === 'vae') return FORK_FAMILIES.some((f) => f.vaes.includes(name))
-      return FORK_TE_RE.test(name) && !H3_TE_RE.test(name) && !FORK_TE_BAD_RE.test(name)
-    }
-    const dir = path.join(modelsRoot, top.name)
-    const walk = (d: string, depth: number, prefix: string): void => {
+    const walk = (d: string, depth: number, relPrefix: string): void => {
       if (depth > MODEL_SCAN_MAX_DEPTH) return
       let entries: import('node:fs').Dirent[] = []
       try {
@@ -528,9 +525,9 @@ export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
       }
       for (const e of entries) {
         const full = path.join(d, e.name)
-        const rel = relModelPath(prefix, e.name)
+        const rel = relModelPath(relPrefix, e.name)
         if (e.isDirectory()) walk(full, depth + 1, rel)
-        else if (/\.safetensors$/i.test(e.name) && accept(e.name, rel)) {
+        else if (/\.safetensors$/i.test(e.name) && accept(kind, e.name, rel)) {
           const label = kind === 'lora' ? rel : e.name
           if (!bucket.includes(label)) {
             bucket.push(label)
@@ -539,10 +536,42 @@ export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
         }
       }
     }
-    walk(dir, 0, '')
+    walk(root, 0, prefix)
+  }
+  for (const root of roots) {
+    // 用户把类别目录本身（...\models\loras）或其子目录（...\models\loras\krea2）指定成模型目录时，
+    // 该目录下直接就是权重文件，不能再按「顶层子目录」找 category。
+    const selfKind = dirKind(path.basename(root)) || dirKind(path.basename(path.dirname(root)))
+    if (selfKind) {
+      const prefix = dirKind(path.basename(root)) ? '' : path.basename(root)
+      scanKind(root, selfKind, prefix)
+      continue
+    }
+    for (const top of readdirSync(root, { withFileTypes: true })) {
+      if (!top.isDirectory()) continue
+      const kind = dirKind(top.name)
+      if (!kind) continue
+      scanKind(path.join(root, top.name), kind, '')
+    }
+    // 没有分类子目录、直接把权重平铺在自定义目录里的兜底
+    for (const f of readdirSync(root, { withFileTypes: true })) {
+      if (!f.isFile() || !/\.safetensors$/i.test(f.name)) continue
+      if (FORK_CKPT_RE.test(f.name) && !/lora/i.test(f.name)) {
+        if (!out.checkpoints.includes(f.name)) {
+          out.checkpoints.push(f.name)
+          checkpointPaths.set(f.name, path.join(root, f.name))
+        }
+      } else if (/lora/i.test(f.name) && FORK_LORA_RE.test(f.name)) {
+        if (!out.loras.includes(f.name)) out.loras.push(f.name)
+      } else if (FORK_FAMILIES.some((fam) => fam.vaes.includes(f.name))) {
+        if (!out.vaes.includes(f.name)) out.vaes.push(f.name)
+      } else if (FORK_TE_RE.test(f.name) && !H3_TE_RE.test(f.name) && !FORK_TE_BAD_RE.test(f.name)) {
+        if (!out.textEncoders.includes(f.name)) out.textEncoders.push(f.name)
+      }
+    }
   }
   // 底模逐个读头体检：能跑的排前面，跑不了的带着原因一起给界面，别让用户点一次失败一次
-  out.checkpointInfo = out.checkpoints.map((n) => probeCheckpoint(checkpointPaths.get(n) ?? path.join(modelsRoot, n), n))
+  out.checkpointInfo = out.checkpoints.map((n) => probeCheckpoint(checkpointPaths.get(n) ?? path.join(roots[0], n), n))
   const okSet = new Set(out.checkpointInfo.filter((i) => i.ok).map((i) => i.file))
   out.checkpoints.sort((a, b) => (okSet.has(a) === okSet.has(b) ? a.localeCompare(b) : okSet.has(a) ? -1 : 1))
   out.loras.sort()
@@ -552,8 +581,9 @@ export function listForkModelFiles(modelsRoot: string): ModelFileGroups {
 }
 
 /** 扫 models 根目录下多层的文件名索引：相对路径用于精确定位，basename 兼容旧工程里保存的文件名 */
-export function indexModelFiles(modelsRoot: string): ModelFileIndex {
+export function indexModelFiles(modelsRoot: string | string[]): ModelFileIndex {
   const files = new Map<string, string>()
+  const roots = (Array.isArray(modelsRoot) ? modelsRoot : [modelsRoot]).filter(Boolean)
   const walk = (dir: string, depth: number, prefix: string): void => {
     if (depth > MODEL_SCAN_MAX_DEPTH) return
     let entries: import('node:fs').Dirent[] = []
@@ -580,18 +610,20 @@ export function indexModelFiles(modelsRoot: string): ModelFileIndex {
       if (!files.has(e.name)) files.set(e.name, full)
     }
   }
-  walk(modelsRoot, 0, '')
+  for (const root of roots) walk(root, 0, '')
   return { files, it: (name: string) => files.get(name) ?? files.get(name.replace(/\\/g, '/')) ?? null }
 }
 
 /** 画布里能选到的 fork 家族 checkpoint（注入 Tela 的 available_dit 清单） */
-export function listForkCheckpoints(modelsRoot: string): string[] {
+export function listForkCheckpoints(modelsRoot: string | string[]): string[] {
   return listForkModelFiles(modelsRoot).checkpoints
 }
 
 export interface ForkImageOptions {
   exe: string
   modelsDir: string
+  /** 附加只读模型目录（自定义模型路径）；fork 引擎同样要能直接读到里面的权重 */
+  extraModelsDirs?: string[]
   family: ForkFamily
   checkpoint: string
   prompt: string
@@ -669,7 +701,7 @@ function explainForkFailure(o: ForkImageOptions, head: string, code: number | nu
  * 失败时抛出的错误里带引擎原始 stderr 头部（不是尾部，尾部通常是 usage），便于定位。
  */
 export function runForkImage(o: ForkImageOptions): Promise<string> {
-  const idx = indexModelFiles(o.modelsDir)
+  const idx = indexModelFiles([o.modelsDir, ...(o.extraModelsDirs ?? [])].filter(Boolean))
   // 编码器与底模强绑定：用户选的就用（前提是本家族那一款），没选或选错就回落到家族配套
   const pickedTE = (o.textEncoder || '').trim() ? path.basename(o.textEncoder as string) : ''
   const pickedPath = pickedTE && o.family.teAccept.test(pickedTE) ? idx.it(pickedTE) : null
@@ -723,7 +755,7 @@ export function runForkImage(o: ForkImageOptions): Promise<string> {
     const pick = idx.it(wanted) ?? idx.it(base) ?? (existsSync(row.file) ? row.file : null)
     if (!pick) throw new Error(`LoRA 文件不存在：${wanted}（先放进模型目录的 loras，再刷新清单）`)
     const abs = ensureEngineLora(pick, loraCache, o.onLog)
-    const s = Math.max(0, Math.min(2, Number.isFinite(row.strength) ? row.strength : 1))
+    const s = Number.isFinite(row.strength) ? row.strength : 1
     // 强度 1 不带后缀；引擎写法是 file[:s[:fold|branch|ref]]
     loraArgs.push('--lora', s === 1 ? abs : `${abs}:${s}`)
   }

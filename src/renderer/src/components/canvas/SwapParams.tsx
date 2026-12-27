@@ -4,6 +4,7 @@ import { SAMPLER_OPTIONS, VIDEO_MPS } from '@shared/presets'
 import { useTelaScan } from '../../lib/telaModels'
 import { UPSCALERS } from './UpscaleParams'
 import { LoraPicker } from './LoraPicker'
+import { LoraStrengthInput } from './LoraStrengthInput'
 import { Thumb } from '../Thumb'
 import { Icon } from '../Icon'
 import { defaultVideoData } from '../ParamPanels'
@@ -245,14 +246,10 @@ export function SwapParams({
         <div className="grid grid-cols-2 gap-1.5">
           <label className={LBL}>
             LoRA 强度
-            <input
-              type="number"
-              step={0.05}
-              min={0}
-              max={2}
+            <LoraStrengthInput
               className={SEL}
-              value={String(gen.loraStrength ?? 1)}
-              onChange={(e) => set({ loraStrength: Number(e.target.value) })}
+              value={gen.loraStrength ?? 1}
+              onChange={(v) => set({ loraStrength: v })}
             />
           </label>
           <label className={LBL}>

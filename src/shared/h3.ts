@@ -258,3 +258,243 @@ export const H3_MODE_LABEL: Record<H3Mode, string> = {
   video_fl2va: '首尾帧 · FL2VA',
   image: '图片摄影'
 }
+
+/** 提示词降级结果：未上传素材对应的 <Picture N>/<Subject N> 改为纯文字描述（文生） */
+export interface H3RefDemotionResult {
+  text: string
+  /** 超出实际上传参考图数量、被移除的 <Picture N> 编号 */
+  droppedPictures: number[]
+  /** 没有可用参考图、被降级为文字描述或移除的 <Subject N> 编号 */
+  demotedSubjects: number[]
+  /** 被整行移除的“首帧/尾帧/关键帧参考”占位行数 */
+  droppedKeyframeLines: number
+}
+
+const H3_FRAME_ONLY_RE =
+  /(?:(?:first|last|final|end|opening|closing)[-\s]*(?:frame|keyframe)\s*(?:reference|anchor|ref)\b|(?:reference|anchor)\s+(?:frame|keyframe)\b|分镜关键帧|关键帧参考|首帧参考|尾帧参考|参考首帧|参考尾帧|参考机位|参考人物站位|参考分镜|参考画面)/i
+
+function h3SectionName(line: string): string {
+  const t = line
+    .trim()
+    .replace(/^#+\s*/, '')
+    .replace(/\*\*/g, '')
+    .replace(/:$/, '')
+    .trim()
+    .toLowerCase()
+  if (/^subject[\s_-]*definitions?$/.test(t)) return 'subject'
+  if (/^(?:overall_)?summary$/.test(t)) return 'summary'
+  if (/^retention[_ ]analysis$/.test(t)) return 'retention'
+  if (/^detailed[_ ]description$/.test(t)) return 'detailed'
+  if (/^overall[_ ]soundscape$/.test(t)) return 'sound'
+  if (/^non[_ ]diegetic[_ ]music$/.test(t)) return 'music'
+  return ''
+}
+
+function h3StripPicture(line: string, n: number): string {
+  return line.replace(new RegExp(`\\{*\\s*<Picture\\s+${n}\\s*>\\s*\\}*`, 'gi'), ' ')
+}
+
+function h3TidyLine(line: string): string {
+  return line
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*[-–—]?\s*\b(?:locked|anchored|bound)\s+(?:to|on|in)\s*(?=[.,;:!?]|$)/gi, ' ')
+    .replace(/\s*[-–—]?\s*(?:锁定于|锁定到|锁定在|绑定于|绑定到|绑定在)\s*(?=[，。；：,.!?]|$)/g, ' ')
+    .replace(/\s+([,.;:!?，。；：！？])/g, '$1')
+    .replace(/\b(in|from|of|to|for|with|into|at)\s*([,.;:])/gi, '$2')
+    .replace(/是\s*中的/g, '是画面中的')
+    .replace(/为\s*中的/g, '为画面中的')
+    .replace(/(?:是|为|在|与|和)\s*[,，、]/g, '')
+    .replace(/\s*[-–—]\s*(?=[.。])/g, '')
+    .replace(/\(\s*[,，;；]*\s*\)/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+/**
+ * 用户取消参考图但忘记删提示词时，Tela 会因为 <Picture 3>/<Subject 3> 没有素材而失败或把旧编号乱绑定。
+ * 这里把没有对应上传图片的 Picture/Subject 引用降级为纯文字描述，让该主体按文生处理。
+ * 有同编号图片的引用保持原样，不重映射。
+ */
+export function demoteUnsourcedH3Refs(raw: string, pictureCount: number): H3RefDemotionResult {
+  const src = String(raw ?? '')
+  const unchanged: H3RefDemotionResult = {
+    text: src,
+    droppedPictures: [],
+    demotedSubjects: [],
+    droppedKeyframeLines: 0
+  }
+  if (!src.trim()) return unchanged
+  const count = Math.max(0, Math.floor(Number(pictureCount) || 0))
+
+  const rawLines = src.replace(/\r\n/g, '\n').split('\n')
+  const sections: string[] = []
+  let section = ''
+  let hasSubjectSection = false
+  for (const line of rawLines) {
+    const h = h3SectionName(line)
+    if (h) {
+      section = h
+      if (h === 'subject') hasSubjectSection = true
+    }
+    sections.push(section)
+  }
+
+  const allPics = new Set<number>()
+  for (const m of src.matchAll(/<Picture\s+(\d+)>/gi)) {
+    const n = Number(m[1])
+    if (Number.isFinite(n)) allPics.add(n)
+  }
+  const unsourced = new Set<number>()
+  for (const n of allPics) if (n > count) unsourced.add(n)
+
+  interface DefInfo {
+    n: number
+    lineIndex: number
+    section: string
+    textOnly: boolean
+    dropped: boolean
+  }
+  const defs = new Map<number, DefInfo>()
+  const droppedDefSubjects = new Set<number>()
+
+  // 第一遍：定位 subject_definitions 里每个主体的定义，判断哪些主体只有图片锚点/引用了不存在的图片
+  const outLines: string[] = []
+  let droppedKeyframeLines = 0
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]
+    const sec = sections[i]
+    const subjectMatch = /<Subject\s+(\d+)>/i.exec(line)
+    const subjectNo = subjectMatch ? Number(subjectMatch[1]) : NaN
+
+    if (sec === 'subject' && Number.isFinite(subjectNo)) {
+      let candidate = line
+      const lineUnsourced: number[] = []
+      for (const m of line.matchAll(/<Picture\s+(\d+)>/gi)) {
+        const pn = Number(m[1])
+        if (unsourced.has(pn)) {
+          lineUnsourced.push(pn)
+          candidate = h3StripPicture(candidate, pn)
+        }
+      }
+      if (lineUnsourced.length && H3_FRAME_ONLY_RE.test(line)) {
+        defs.set(subjectNo, { n: subjectNo, lineIndex: i, section: sec, textOnly: false, dropped: true })
+        droppedDefSubjects.add(subjectNo)
+        droppedKeyframeLines++
+        outLines.push('')
+        continue
+      }
+      const info: DefInfo = {
+        n: subjectNo,
+        lineIndex: i,
+        section: sec,
+        textOnly: lineUnsourced.length > 0,
+        dropped: false
+      }
+      defs.set(subjectNo, info)
+      outLines.push(lineUnsourced.length ? h3TidyLine(candidate) : line)
+      continue
+    }
+
+    // 主体定义区里没有 <Subject N> 的独立图片占位行（如“<Picture 3> 首帧参考机位和人物站位。”）
+    const lineHasUnsourced = [...line.matchAll(/<Picture\s+(\d+)>/gi)].some((m) => unsourced.has(Number(m[1])))
+    if (lineHasUnsourced && H3_FRAME_ONLY_RE.test(line)) {
+      droppedKeyframeLines++
+      outLines.push('')
+      continue
+    }
+    outLines.push(line)
+  }
+
+  // 收集所有出现的 Subject 编号，找出没有有效定义/定义已被移除的悬空引用
+  const allSubjects = new Set<number>()
+  for (const line of outLines) {
+    for (const m of line.matchAll(/<Subject\s+(\d+)>/gi)) {
+      const n = Number(m[1])
+      if (Number.isFinite(n)) allSubjects.add(n)
+    }
+  }
+  const demoted = new Set<number>()
+  for (const n of droppedDefSubjects) demoted.add(n)
+  for (const n of allSubjects) {
+    const def = defs.get(n)
+    if (!def || def.dropped) demoted.add(n)
+  }
+  // 没有 subject_definitions 段且没有越界引用时保持原样，避免误伤普通提示词；
+  // 只有“引用编号超过实际上传数”或确实有图片越界时才降级。
+  const hasOutOfRangeSubject = [...allSubjects].some((n) => n > count)
+  if (!unsourced.size && !droppedDefSubjects.size && (!hasSubjectSection || !hasOutOfRangeSubject)) return unchanged
+
+  const defTextOnly = [...defs.values()].filter((d) => d.textOnly && !d.dropped).map((d) => d.n)
+
+  const replaceDemotedInLine = (line: string): string => {
+    let out = line
+    // 先处理 “matching the composition of <Subject 3>” 这类短语，保留语义但去掉不存在的引用主体
+    for (const n of demoted) {
+      const subjectRe = new RegExp(`<Subject\\s+${n}\\s*>`, 'gi')
+      out = out.replace(
+        new RegExp(`((?:matching|following|aligned with)\\s+)?the\\s+([A-Za-z][A-Za-z -]{0,40}?)\\s+of\\s+<Subject\\s+${n}\\s*>`, 'gi'),
+        (_m, lead: string | undefined, noun: string) => `${lead || ''}the intended ${noun}`
+      )
+      // 中文：“匹配<Subject 3>的构图/走位” → “匹配预期构图/走位”
+      out = out.replace(
+        new RegExp(`(?:匹配|参考|跟随|沿用)\\s*<Subject\\s+${n}\\s*>\\s*的?\\s*([\\u3400-\\u9fff]{1,8})`, 'g'),
+        (_m, noun: string) => `按预期${noun}`
+      )
+      // “from/into/to <Subject 3>” 这类位置/方向短语直接去掉引用
+      out = out.replace(
+        new RegExp(`\\b(from|into|to|toward|towards|at|in|of)\\s+<Subject\\s+${n}\\s*>`, 'gi'),
+        (_m, prep: string) => `${prep} the intended position`
+      )
+      const isCjk = /[\u3400-\u9fff]/.test(out)
+      out = out.replace(subjectRe, isCjk ? '描述中的主体' : 'the described subject')
+    }
+    for (const n of unsourced) {
+      // “the composition of <Picture 3>” → “the intended composition”
+      out = out.replace(
+        new RegExp(`((?:matching|following|aligned with)\\s+)?the\\s+([A-Za-z][A-Za-z -]{0,40}?)\\s+of\\s+\\{*\\s*<Picture\\s+${n}\\s*>\\s*\\}*`, 'gi'),
+        (_m, lead: string | undefined, noun: string) => `${lead || ''}the intended ${noun}`
+      )
+      // “参考 <Picture 3> 的构图” → “按预期构图”
+      out = out.replace(
+        new RegExp(`(?:匹配|参考|跟随|沿用)\\s*\\{*\\s*<Picture\\s+${n}\\s*>\\s*\\}*\\s*的?\\s*([\\u3400-\\u9fff]{1,8})`, 'g'),
+        (_m, noun: string) => `按预期${noun}`
+      )
+      out = h3StripPicture(out, n)
+    }
+    return h3TidyLine(out)
+  }
+
+  const resultLines: string[] = []
+  for (let i = 0; i < outLines.length; i++) {
+    const line = outLines[i]
+    const sec = sections[i]
+    if (!line.trim()) {
+      // 如果是我们主动删掉的关键帧占位行，丢掉；普通空行保留
+      if (rawLines[i] && rawLines[i].trim()) continue
+      resultLines.push(line)
+      continue
+    }
+    const tm = /^\s*(?:[-*]\s*)?<Subject\s+(\d+)>/i.exec(line)
+    const lineSubject = tm ? Number(tm[1]) : NaN
+    // 被降级/移除的主体的 retention 行整行去掉
+    if (sec === 'retention' && Number.isFinite(lineSubject) && demoted.has(lineSubject)) continue
+    if (Number.isFinite(lineSubject) && demoted.has(lineSubject) && sec !== 'subject') {
+      // 非定义段以被移除主体开头的行（如声音/总结中的残留行）若很短直接丢弃
+      const rest = line.replace(/^\s*(?:[-*]\s*)?<Subject\s+\d+>/i, '').trim()
+      if (rest.length < 8) continue
+    }
+    const next = replaceDemotedInLine(line)
+    // 移除引用后只剩标点/时间码/空壳的行不要
+    if (!next || /^[\s,，、;；:：.。\-–—()（）]*$/.test(next)) continue
+    resultLines.push(next)
+  }
+
+  // 压缩被删行导致的连续空行
+  const text = resultLines.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  return {
+    text,
+    droppedPictures: [...unsourced].sort((a, b) => a - b),
+    demotedSubjects: [...demoted].sort((a, b) => a - b),
+    droppedKeyframeLines
+  }
+}

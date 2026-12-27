@@ -312,6 +312,11 @@ export class TelaClient {
   private scanCache: { ts: number; data: TelaScan } | null = null
   private static readonly SCAN_TTL_MS = 5 * 60_000
 
+  /** 设置里改了模型目录后必须立刻作废缓存，否则 5 分钟内仍返回旧目录的清单 */
+  invalidateModelsCache(): void {
+    this.scanCache = null
+  }
+
   /** 模型管家：/api/status 的 models 扫描（catalog + 已安装清单） */
   async models(force = false): Promise<TelaScan> {
     if (!force && this.scanCache && Date.now() - this.scanCache.ts < TelaClient.SCAN_TTL_MS) {
@@ -337,18 +342,27 @@ export class TelaClient {
       (it): it is TelaScan['catalog'][number] =>
         !!it && typeof it === 'object' && !Array.isArray(it) && typeof (it as { id?: unknown }).id === 'string'
     )
+    // Tela 0.6.x 的 available_* 是文件名字符串数组（旧版/部分后端是 {filename} 对象数组），两种都要认
     const names = (v: unknown): string[] =>
       Array.isArray(v)
         ? v
-            .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object')
-            .map((x) => (typeof x['filename'] === 'string' ? (x['filename'] as string) : ''))
-            .filter(Boolean)
+            .map((x) => {
+              if (typeof x === 'string') return x
+              if (x && typeof x === 'object' && typeof (x as { filename?: unknown }).filename === 'string') {
+                return (x as { filename: string }).filename
+              }
+              return ''
+            })
+            .filter((s) => !!s)
         : []
     // LoRA 详情保留 abs_path：主进程不再直接读缩略图，但 renderer 需要它拼同目录同名缩略图（twyasset://local/...）
-    const loraDetails = (Array.isArray((raw as unknown as { available_loras?: unknown[] }).available_loras)
-      ? ((raw as unknown as { available_loras?: unknown[] }).available_loras ?? [])
-      : []
-    )
+    const rawScan = raw as unknown as { available_loras?: unknown; available_loras_detail?: unknown }
+    const loraDetailsSource = Array.isArray(rawScan.available_loras_detail)
+      ? rawScan.available_loras_detail
+      : Array.isArray(rawScan.available_loras)
+        ? rawScan.available_loras.filter((x) => !!x && typeof x === 'object')
+        : []
+    const loraDetails = loraDetailsSource
       .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object')
       .map((x) => ({
         filename: typeof x['filename'] === 'string' ? (x['filename'] as string) : '',

@@ -1,5 +1,6 @@
 import type { TelaImageRequest, TelaSwapRequest, TelaUpscaleRequest, TelaVideoRequest } from '@shared/tela'
 import type { NodeGen } from '@shared/types'
+import { demoteUnsourcedH3Refs } from '@shared/h3'
 
 export interface RefBundle {
   images: string[]
@@ -19,15 +20,27 @@ export interface RefBundle {
  * 不加后缀时引擎按自己的像素上限夹；`:max` 跟随输出分辨率、`:match` 跟随参考原图。
  * 画布以前只发裸路径，等于把这个开关藏起来了 —— 这里按面板显式下发。
  */
-const REF_SIZE_MODES = new Set(['max', 'match', '0.92mp'])
+const REF_SIZE_MODES = new Set(['max', 'match', '0.92mp', '0.5mp'])
 
 /**
- * 给参考图路径加分辨率修饰符（studio 的 _validate_and_format_ref_list 认 :max / :0.92mp / :match）。
+ * 给参考图路径加分辨率修饰符（studio 的 _validate_and_format_ref_list 认 :max / :0.92mp / :0.5mp / :match）。
  * `:match` 只有图片链路支持，视频/换人带上会被当成未知后缀，所以这里按 kind 掐掉。
+ * 视频链路 auto/未填时对齐 Studio：多参考/多分镜按图片数取 0.92mp（≤2 张）或 0.5mp（>2 张），单图按 0.92mp；
+ * 不传后缀时 Tela 的默认 `:match` 会把参考图放大到输出分辨率（例如 442×1312 单人图被放大编码），产生颗粒/劣化。
  */
-function withRefSize(paths: string[], mode?: string, kind: 'video' | 'image' | 'swap' = 'video'): string[] {
+function withRefSize(
+  paths: string[],
+  mode?: string,
+  kind: 'video' | 'image' | 'swap' = 'video',
+  autoVideoCap?: string
+): string[] {
   const m = (mode ?? '').trim()
-  if (!m || m === 'auto' || !REF_SIZE_MODES.has(m)) return paths
+  if (!paths.length) return paths
+  if (!m || m === 'auto') {
+    if (kind === 'video' && autoVideoCap) return paths.map((p) => `${p}:${autoVideoCap}`)
+    return paths
+  }
+  if (!REF_SIZE_MODES.has(m)) return paths
   if (m === 'match' && kind !== 'image') return paths
   return paths.map((p) => `${p}:${m}`)
 }
@@ -332,7 +345,7 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
         const strength = Number(item.strength)
         return {
           file,
-          strength: Number.isFinite(strength) ? Math.max(0, Math.min(2, strength)) : 1,
+          strength: Number.isFinite(strength) ? strength : 1,
           ...(typeof item.mode === 'string' && item.mode.trim() ? { mode: item.mode.trim() } : {})
         }
       })
@@ -353,13 +366,33 @@ export function buildVideoRequest(
   const images = refs.images.filter(Boolean)
   let submode = gen.submode || 'standard'
   /**
+   * 分镜短剧常见：用户取消了参考图但提示词里还留着 <Picture 3>/<Subject 3>。
+   * 没有对应上传素材的 Picture/Subject 一律降级成纯文字描述（文生），不阻断、也不乱重映射到别的图。
+   */
+  let sanitizedPrompt = prompt
+  if (submode !== 'dub' && submode !== 'extend') {
+    let pictureCount = images.length
+    if (submode === 'shots' && Array.isArray(gen.shotsPlan)) {
+      for (const s of gen.shotsPlan) {
+        if (Array.isArray(s.ref)) pictureCount = Math.max(pictureCount, s.ref.length)
+      }
+    }
+    const demoted = demoteUnsourcedH3Refs(prompt, pictureCount)
+    if (demoted.text.trim()) sanitizedPrompt = demoted.text
+    else if (demoted.droppedPictures.length || demoted.demotedSubjects.length || demoted.droppedKeyframeLines) {
+      sanitizedPrompt = images.length
+        ? 'Follow the uploaded reference visuals to generate the shot.'
+        : 'Generate a cinematic shot based on the scene.'
+    }
+  }
+  /**
    * 像素档 `auto` 后端不认识：studio 的 resolve_video_size 拿不到键就回落到固定的 1312x736 / 16:9，
    * 连用户选的画幅一起丢掉（9:16 会变成横屏）。这里显式给一个确定档位。
    */
   const mpRaw = (gen.mp ?? '').trim()
   const mp = !mpRaw || mpRaw === 'auto' ? '0.98' : mpRaw
   const body: TelaVideoRequest = {
-    prompt,
+    prompt: sanitizedPrompt,
     prompt_neg: gen.negative || '',
     aspect: gen.aspect || '16:9',
     mp,
@@ -367,8 +400,15 @@ export function buildVideoRequest(
     ...withCommon(gen)
   }
 
-  // 参考图分辨率修饰符：面板显式选了才加后缀（auto = 不加，交引擎按自己上限夹）
-  const refImages = withRefSize(images, gen.refSizeMode, 'video')
+  // 参考图分辨率修饰符：对齐 Studio；fl2va 首尾帧/dub/extend 不挂后缀
+  const refSizeDisabled = submode === 'fl2va' || submode === 'dub' || submode === 'extend'
+  const autoVideoCap =
+    submode === 'multiref' || submode === 'shots' || images.length > 1
+      ? images.length <= 2
+        ? '0.92mp'
+        : '0.5mp'
+      : '0.92mp'
+  const refImages = refSizeDisabled ? images : withRefSize(images, gen.refSizeMode, 'video', autoVideoCap)
 
   if (submode === 'fl2va') {
     body.first_frame = refImages[0] ?? ''
@@ -426,23 +466,30 @@ export function buildVideoRequest(
   // 分镜多段：Tela 的 shots 是 [{prompt, seconds}]；不给数据时后端会直接报「至少需要 1 个分镜」，
   // 所以这里把提示词按 || / 换行拆成镜，均分时长，保证这个子模式真的能跑
   if (submode === 'shots') {
-    const beats = prompt
+    const beats = sanitizedPrompt
       .split(/\|\||\r?\n+/)
       .map((s) => s.trim())
       .filter(Boolean)
     const total = Number(gen.seconds) > 0 ? Number(gen.seconds) : 5
     const per = Number((total / Math.max(1, beats.length)).toFixed(2))
-    const base = beats.length ? beats : [prompt]
+    const base = beats.length ? beats : [sanitizedPrompt]
     // 「检测切镜」写入的 shotsPlan 带真实镜头长度；没有就用均分
     const plan = Array.isArray(gen.shotsPlan) && gen.shotsPlan.length ? gen.shotsPlan : null
+    const shotPrompt = (raw: string, refCount: number): string => {
+      const d = demoteUnsourcedH3Refs(raw, Math.max(images.length, refCount))
+      return d.text.trim() || raw
+    }
     const all = plan
-      ? plan.map((s, i) => ({
-          prompt: (typeof s.prompt === 'string' && s.prompt.trim()) || base[i] || base[0],
-          seconds: Math.max(1, Number(s.seconds) || per),
-          ...(typeof s.chain === 'boolean' ? { chain: s.chain } : {}),
-          ...(Array.isArray(s.ref) && s.ref.length ? { ref: s.ref } : {})
-        }))
-      : base.map((p) => ({ prompt: p, seconds: Math.max(1, per) }))
+      ? plan.map((s, i) => {
+          const ownRefs = Array.isArray(s.ref) ? s.ref.length : 0
+          return {
+            prompt: shotPrompt((typeof s.prompt === 'string' && s.prompt.trim()) || base[i] || base[0], ownRefs),
+            seconds: Math.max(1, Number(s.seconds) || per),
+            ...(typeof s.chain === 'boolean' ? { chain: s.chain } : {}),
+            ...(Array.isArray(s.ref) && s.ref.length ? { ref: s.ref } : {})
+          }
+        })
+      : base.map((p) => ({ prompt: shotPrompt(p, 0), seconds: Math.max(1, per) }))
     // 单镜重抽：只把选中的那一镜交给后端（同一条底层链路，不改子模式，避免被当成新序列）
     const only = Number(gen.shotOnly ?? 0)
     if (only > 0 && only <= all.length) {

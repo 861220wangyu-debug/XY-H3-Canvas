@@ -5,6 +5,7 @@ import { useTelaScan } from '../../lib/telaModels'
 import { assetUrl, useApp } from '../../lib/store'
 import { useAnimatedPresence } from '../../lib/useAnimatedPresence'
 import { LoraPicker } from './LoraPicker'
+import { LoraStrengthInput } from './LoraStrengthInput'
 import { aspectToSize, megapixelsOf } from './sizing'
 import { CAMERA_ANGLE_ITEMS, CAMERA_ITEMS, EFFECT_GROUPS, LIGHTING_ITEMS, SHOT_SIZE_ITEMS } from './effects'
 import { GenerateButton, PillSelect, ToolButton } from './PanelControls'
@@ -972,18 +973,10 @@ export function ForkImageParams({
                   else writeLoras([{ file: v, strength: 1 }])
                 }}
               />
-              <input
-                type="number"
-                min={0}
-                max={2}
-                step={0.05}
+              <LoraStrengthInput
                 value={row.strength}
                 disabled={!row.file}
-                title="LoRA 强度（0–2，默认 1）"
-                onChange={(e) => {
-                  const n = Number(e.target.value)
-                  setRow(i, { strength: Number.isFinite(n) ? Math.max(0, Math.min(2, n)) : 1 })
-                }}
+                onChange={(v) => setRow(i, { strength: v })}
                 className={NUM + ' text-center disabled:opacity-35'}
               />
               <button

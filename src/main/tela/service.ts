@@ -27,22 +27,10 @@ import {
 } from './forkImage'
 import type { Repo } from '../repo'
 import { resolveModelsDir } from '../modelDir'
+import { toSingleFigureRef } from './charSheet'
+import { explainTaskError } from './errors'
 
 const uid = (prefix: string): string => `${prefix}_${Math.random().toString(36).slice(2, 10)}`
-
-function explainTaskError(jobKind: string | undefined, raw: string): string {
-  const message = String(raw || '').trim()
-  if (!/decoded .*frames|host RAM headroom/i.test(message)) return message
-
-  const stage = /image/i.test(jobKind || '') ? '高清图片解码/保存' : '视频解码、封装或长帧缓冲'
-  return [
-    `主机内存（RAM）安全余量不足，拦截发生在${stage}阶段；这不是显存（VRAM）不足，也通常不是提示词、LoRA 或模型文件错误。`,
-    '同一组参数此前能成功、现在失败，通常是连续生成后的缓存、其他程序占用或当前可用物理内存下降，不是参数必然不兼容。',
-    '先重启 Tela 后端或画布释放生成进程缓存，并关闭浏览器、短视频、聊天软件等后台；Tela「引擎性能」的系统内存模式建议保持 auto，不要在 16GB 机型强制设为 15GB。',
-    '溢出目录只能增加磁盘缓冲，不能替代物理内存；仍失败时降低图片百万像素/分辨率，视频则缩短时长、减少帧数或降低分辨率。',
-    `引擎原始信息：${message}`
-  ].join('\n')
-}
 
 export interface TelaRuntimeConfig {
   autoUploadRefs: boolean
@@ -51,8 +39,12 @@ export interface TelaRuntimeConfig {
   engineCli?: GlobalEngineCli
   /** Tela 安装根（fork 引擎在 <root>/fork 下）；未安装时返回 null */
   forkRoot?: () => string | null
-  /** 模型目录（fork 引擎直连时用它找 checkpoint / 文本编码器 / VAE） */
-  modelsDir?: string
+  /** 模型目录（fork 引擎直连时用它找 checkpoint / 文本编码器 / VAE）；传函数可跟随设置页实时变化 */
+  modelsDir?: string | (() => string)
+  /** 附加只读模型目录（自定义模型路径） */
+  extraModelsDirs?: () => string[]
+  /** FFmpeg 可执行文件（视频参考图预处理用，例如裁出人物设定图的单人视图） */
+  ffmpegPath?: () => Promise<string> | string
 }
 
 /**
@@ -549,6 +541,7 @@ export class TelaService {
     if (controller.signal.aborted) throw new Error('任务已取消')
     const modelsDir = await this.modelsDir()
     if (!modelsDir) throw new Error('还没有配置模型目录，fork 引擎找不到模型文件（设置 → Tela 后端 → 模型目录）')
+    const modelRoots = [modelsDir, ...this.extraModelsDirs()]
     if (controller.signal.aborted) throw new Error('任务已取消')
 
     // 生成模式：局部重绘（inpaint）用 --canvas/--mask/--denoise；参考改图（edit）用 --ref；其余纯文生图
@@ -570,7 +563,7 @@ export class TelaService {
     }
     // MOSS 参考改图依赖官方 Edit LoRA：缺件在启动引擎前就给出明确提示
     if (forkMode === 'edit' && family.editLoraTest) {
-      const found = listForkModelFiles(modelsDir).loras.find((n) => family.editLoraTest!.test(n))
+      const found = listForkModelFiles(modelRoots).loras.find((n) => family.editLoraTest!.test(n))
       if (!found) {
         throw new Error(
           `${family.label} 参考改图需要官方 Edit LoRA（${family.editLoraFile ?? 'moss_image_edit_lora_rank_64_bf16.safetensors'}），请先放进模型目录的 loras 文件夹后重试。`
@@ -681,6 +674,7 @@ export class TelaService {
       const png = await runForkImage({
         exe,
         modelsDir,
+        extraModelsDirs: this.extraModelsDirs(),
         family,
         checkpoint,
         prompt: args.prompt,
@@ -785,14 +779,24 @@ export class TelaService {
   /** 画布可选的 fork 家族底模（MOSS-Image / Qwen-Image 2.1 / Krea 2），用于注入图片节点的底模清单 */
   async forkModelFiles(): Promise<ModelFileGroups> {
     const modelsDir = await this.modelsDir()
-    return modelsDir
-      ? listForkModelFiles(modelsDir)
-      : { checkpoints: [], loras: [], vaes: [], textEncoders: [] }
+    const roots = [modelsDir, ...this.extraModelsDirs()].filter(Boolean)
+    return roots.length ? listForkModelFiles(roots) : { checkpoints: [], loras: [], vaes: [], textEncoders: [] }
   }
 
   /** fork 引擎要的模型目录：画布手动指定优先，否则统一使用应用目录下的 models */
   private async modelsDir(): Promise<string> {
-    return resolveModelsDir(this.runtime().modelsDir)
+    const raw = this.runtime().modelsDir
+    const value = typeof raw === 'function' ? raw() : raw
+    return resolveModelsDir(value)
+  }
+
+  /** 附加只读模型目录（自定义模型路径） */
+  private extraModelsDirs(): string[] {
+    try {
+      return (this.runtime().extraModelsDirs?.() ?? []).map((x) => String(x || '').trim()).filter(Boolean)
+    } catch {
+      return []
+    }
   }
 
   private async prepareRefs(args: TelaGenerateArgs, gen: NodeGen): Promise<RefBundle> {
@@ -804,16 +808,32 @@ export class TelaService {
     const needsUpload = (p?: string): boolean => !!p && /[^\x00-\x7F]/.test(p)
     if (images.length > 0) {
       const uploaded: string[] = []
+      // 视频多参考：三视图/四视图人物设定图直接当参考会让 H3 生成重影/多肢体，先裁成单人视图再送
+      const ffPath = args.kind === 'video' ? cfg.ffmpegPath?.() : ''
+      const ffmpegExe = ffPath ? String((await Promise.resolve(ffPath).catch(() => '')) || '') : ''
       for (const p of images.slice(0, 9)) {
-        if (!cfg.autoUploadRefs && !needsUpload(p)) {
-          uploaded.push(p)
+        let src = p
+        if (ffmpegExe) {
+          const single = toSingleFigureRef(src, ffmpegExe)
+          if (single) {
+            src = single
+            this.emit({
+              jobId: '',
+              nodeId: args.nodeId || '',
+              type: 'logline',
+              line: `[参考图] 检测到多视图人物设定图 ${path.basename(p)}，已自动裁取单人全身视图作为视频参考（避免重影/多肢体）`
+            })
+          }
+        }
+        if (!cfg.autoUploadRefs && !needsUpload(src)) {
+          uploaded.push(src)
           continue
         }
         try {
-          const up = await this.client.upload(p)
-          uploaded.push(up.path || p)
+          const up = await this.client.upload(src)
+          uploaded.push(up.path || src)
         } catch {
-          uploaded.push(p)
+          uploaded.push(src)
         }
       }
       bundle.images = uploaded
@@ -969,17 +989,22 @@ export class TelaService {
           // 进度就永远停在兜底值 0.35，看上去像卡死
           const clean = text.replace(/[█▓▒░▀▄·]+/g, ' ').replace(/\s+/g, ' ').trim()
           const pretty = clean
-          const pct = /(\d{1,3})\s*%/.exec(clean)
+          const pct = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(clean)
           const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(clean)
+          // HUD 的「760.7 s / ~1542 s」是整段已耗时/预估总时长，能给出步内更细的百分比
+          const clock = /(\d+(?:\.\d+)?)\s*s\s*\/\s*~?\s*(\d+(?:\.\d+)?)\s*s/i.exec(clean)
           // step N/M 的 M 就是后端真正在跑的步数：蒸馏/加速底座会把 25 步压到 4~8 步，
           // 面板填的数字不可信，只有这个才准
           const stepsTotal = step ? Number(step[2]) : undefined
           if (stepsTotal && stepsTotal > 0) lastSteps = stepsTotal
+          const timeRatio = clock && Number(clock[2]) > 0 ? Number(clock[1]) / Number(clock[2]) : undefined
           const value = pct
             ? Math.min(0.96, Number(pct[1]) / 100)
-            : step
-              ? Math.min(0.96, 0.08 + (Number(step[1]) / Math.max(1, Number(step[2]))) * 0.88)
-              : 0.35
+            : timeRatio !== undefined
+              ? Math.min(0.96, Math.max(0.02, timeRatio))
+              : step
+                ? Math.min(0.96, 0.08 + (Number(step[1]) / Math.max(1, Number(step[2]))) * 0.88)
+                : 0.35
           // 进度没有实际前进就不写库、不通知，避免无意义的整画布重渲染与写盘；
           // 但百分比长时间不动时每 3 秒补发一次文本，否则界面上看起来像卡死
           const advanced = lastVal < 0 || Math.abs(value - lastVal) >= 0.002

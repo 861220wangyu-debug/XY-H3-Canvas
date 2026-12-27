@@ -56,6 +56,16 @@ if (Test-Path (Join-Path $root 'resources\skills')) {
   Copy-Item (Join-Path $root 'resources\skills') (Join-Path $stage 'resources\skills') -Recurse -Force
   Write-Host '  · resources/skills（内置技能库 -> app.asar）'
 }
+# 直连 Tela 后端所需的内置清单（模型管家目录 + 配方预设），运行时不再依赖 Studio
+foreach ($rf in @('tela-models.json', 'tela-recipes.json', 'video_done.wav')) {
+  $rfSrc = Join-Path $root "resources\$rf"
+  if (Test-Path -LiteralPath $rfSrc) {
+    Copy-Item -LiteralPath $rfSrc (Join-Path $stage "resources\$rf") -Force
+    Write-Host "  · resources/$rf"
+  } else {
+    throw "缺少 resources/$rf（直连 Tela 后端内置清单）"
+  }
+}
 Write-Host '[3/8] 打包 app.asar'
 if (-not (Test-Path $dist)) { New-Item -ItemType Directory -Force -Path $dist | Out-Null }
 & $py (Join-Path $root 'scripts\asar_pack.py') $stage (Join-Path $dist 'resources\app.asar')

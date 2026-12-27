@@ -17,6 +17,7 @@ import type { TelaRecipe } from '@shared/tela'
 import { TelaExpert } from './TelaExpert'
 import { LayersParams } from './LayersParams'
 import { LoraPicker } from './LoraPicker'
+import { LoraStrengthInput } from './LoraStrengthInput'
 import { clearRecipePatch } from '../../lib/recipe'
 import { fitNodeSize } from '../../lib/media'
 
@@ -445,15 +446,10 @@ export function TelaParams({
       </div>
       <label className="w-[60px] shrink-0 space-y-0.5 text-[9.5px] text-white/40">
         强度
-        <input
+        <LoraStrengthInput
           className={SEL + ' tabular-nums'}
-          title="LoRA 强度（0–2，默认 1）"
-          type="number"
-          step={0.05}
-          min={0}
-          max={2}
           value={loraStrengthVal}
-          onChange={(e) => set({ loraStrength: Number(e.target.value) })}
+          onChange={(v) => set({ loraStrength: v })}
         />
         {strengthFromDefault && loraVal ? (
           <div className="text-[9px] leading-tight text-white/25">跟随默认</div>

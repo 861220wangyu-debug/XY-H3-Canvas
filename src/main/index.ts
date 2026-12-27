@@ -35,6 +35,7 @@ import { ComfyService } from './comfy/service'
 import { TelaClient } from './tela/client'
 import { TelaService } from './tela/service'
 import { TelaLauncher } from './tela/launcher'
+import { playCompletionSound } from './tela/completionSound'
 import { runtimeIntegrity, verifyOnline } from './tela/integrity'
 import { checkEngine, updateEngine, type EngineProgress } from './tela/engine'
 import { cancelFastDownload, getFastState, resolveDownloader, runFastDownload } from './tela/downloader'
@@ -82,6 +83,7 @@ function emitComfy(e: ComfyEvent): void {
 }
 
 function emitTela(e: TelaEvent): void {
+  if (e.type === 'succeeded') playCompletionSound()
   win?.webContents.send(IPC.telaEvent, e)
 }
 
@@ -554,12 +556,26 @@ function registerIpc(): void {
     const rawModelsDir = body.models_dir
     const hasModelsDir = typeof rawModelsDir === 'string'
     const explicitModelsDir = hasModelsDir ? rawModelsDir.trim() : undefined
-    const nextBody = hasModelsDir ? { ...body, models_dir: resolveModelsDir(explicitModelsDir) } : body
+    const rawExtra = (body as Record<string, unknown>).extra_models_dirs
+    const hasExtra = Array.isArray(rawExtra)
+    const extras = hasExtra
+      ? (rawExtra as unknown[]).map((x) => String(x || '').trim()).filter(Boolean)
+      : undefined
+    const nextBody = {
+      ...body,
+      ...(hasModelsDir ? { models_dir: resolveModelsDir(explicitModelsDir) } : {}),
+      ...(hasExtra ? { extra_models_dirs: extras } : {})
+    }
     await telaClient.saveSettings(nextBody)
     if (hasModelsDir) {
       if (explicitModelsDir) ensureModelsLayout(explicitModelsDir)
       store.patch({ tela: { ...store.all().tela, modelsDir: explicitModelsDir ?? '' } })
     }
+    if (hasExtra) {
+      store.patch({ tela: { ...store.all().tela, extraModelsDirs: extras ?? [] } })
+    }
+    // 改了模型目录/附加目录后，旧的扫描缓存立即作废，后续下拉清单必须按新目录重扫
+    if (hasModelsDir || hasExtra) telaClient.invalidateModelsCache()
     return telaService.status()
   })
   ipcMain.handle(IPC.telaLaunch, async () => {
@@ -1352,22 +1368,13 @@ app.whenReady().then(() => {
       const current = store.all().tela.modelsDir
       if (current !== dir) store.patch({ tela: { ...store.all().tela, modelsDir: dir } })
     },
-    () => store.all().outputDir
+    () => store.all().outputDir,
+    () => ({
+      qkvChunk: store.all().tela.engineQkvChunk,
+      preloadCodecs: store.all().tela.enginePreloadCodecs
+    }),
+    () => store.all().tela.extraModelsDirs ?? []
   )
-  // 只读巡检 Studio 签名清单（不写任何 Studio / tela 文件）：有偏差就提示用官方完整包修复
-  {
-    const telaRoot = telaLauncher.resolveRoot()
-    if (telaRoot) {
-      const integ = runtimeIntegrity(telaRoot)
-      if (!integ.ok) {
-        const msg =
-          `Studio 运行时完整性异常（清单 v${integ.version || '未知'}）：${integ.mismatched.join('、')}。` +
-          `画布不会修改 Studio 文件；请用官方 Tela Studio v${integ.version || '最新版'} 完整包修复该运行时（保留 studio_config.json / models / outputs）。`
-        console.warn('[tela]', msg)
-        notifyTela(msg, 'error')
-      }
-    }
-  }
   telaService = new TelaService(telaClient, repo, emitTela, () => ({
     autoUploadRefs: store.all().tela.autoUploadRefs,
     pollMs: store.all().tela.pollMs,
@@ -1375,7 +1382,9 @@ app.whenReady().then(() => {
     // fork 引擎（MOSS-Image / Qwen-Image 2.1 / Krea 2）与模型目录：直连引擎时自己拼 CLI
     // fork 与官方 Studio 是两个安装目录（随包 tela 里没有 fork\），所以单独按“带 fork 引擎”找
     forkRoot: () => telaLauncher.resolveForkRoot(),
-    modelsDir: store.all().tela.modelsDir || '',
+    modelsDir: () => store.all().tela.modelsDir || '',
+    extraModelsDirs: () => store.all().tela.extraModelsDirs ?? [],
+    ffmpegPath: () => resolveFfmpeg(),
     engineCli: {
       qkvChunk: store.all().tela.engineQkvChunk,
       preloadCodecs: store.all().tela.enginePreloadCodecs

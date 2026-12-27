@@ -101,6 +101,8 @@ export interface TelaConfig {
   autoUploadRefs: boolean
   /** 上次在画布里手动选的模型目录（空 = 默认使用应用目录下的 models） */
   modelsDir?: string
+  /** 附加只读模型目录（自定义模型路径，避免重复下载；Tela / fork 引擎与画布扫描共用） */
+  extraModelsDirs?: string[]
   /** 启动画布时自动拉起内置 Tela 服务 */
   launchOnStart?: boolean
   /** H3 全局 QKV 分块参数（Tela /api/settings 未持久化该字段，由画布追加到图片/视频请求） */

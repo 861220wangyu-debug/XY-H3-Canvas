@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import { Button, Field, Input, Tag } from '../components/ui'
+import { LoraStrengthInput } from '../components/canvas/LoraStrengthInput'
 import { useApp } from '../lib/store'
 import { IMAGE_MPS, IMAGE_SUBMODES, SAMPLER_OPTIONS, SECONDS, VIDEO_MPS, VIDEO_SUBMODES, samplerBlocked } from '@shared/presets'
-import type { TelaQueueSnapshot, TelaRecipe } from '@shared/tela'
+import type { TelaQueueSnapshot, TelaRecipe, TelaScan } from '@shared/tela'
+import { invalidateScan, loadScan } from '../lib/telaModels'
 
 const ENDPOINTS: Array<[string, string]> = [
   ['GET  /api/status', '版本 / GPU / FFmpeg / 队列概览'],
@@ -84,10 +86,14 @@ export function TelaTab(): JSX.Element {
     if (tela?.modelsDir) setModelsDir(tela.modelsDir)
   }, [tela?.modelsDir])
   useEffect(() => {
+    const appExtra = (config?.tela as { extraModelsDirs?: string[] } | undefined)?.extraModelsDirs
+    if (Array.isArray(appExtra)) {
+      setExtraDirs(appExtra.map((x) => String(x ?? '')).filter(Boolean))
+      return
+    }
     const raw = (cfgRaw as Record<string, unknown>)['extra_models_dirs']
     if (Array.isArray(raw)) setExtraDirs(raw.map((x) => String(x ?? '')).filter(Boolean))
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cfgKey])
+  }, [config?.tela.extraModelsDirs, cfgKey])
   useEffect(() => {
     void window.api.tela.lifecycle().then(setLifecycle)
     void window.api.system.info().then((info) => {
@@ -112,6 +118,18 @@ export function TelaTab(): JSX.Element {
       setRecipes((prev) => (JSON.stringify(prev) === JSON.stringify(r) ? prev : r))
       setQueue((prev) => (JSON.stringify(prev) === JSON.stringify(q) ? prev : q))
     }
+  }
+
+  /** 模型目录/附加目录变动后：清空渲染端缓存 + 强制主进程按新目录重扫，并广播给所有节点下拉 */
+  const rescanModels = async (): Promise<TelaScan | null> => {
+    invalidateScan()
+    return await loadScan(true).catch(() => null)
+  }
+  const modelSummary = (s: TelaScan | null): string => {
+    if (!s) return ''
+    const dit = (s.available_dit?.length ?? 0) + (s.fork?.checkpoints?.length ?? 0)
+    const loras = (s.available_loras?.length ?? 0) + (s.fork?.loras?.length ?? 0)
+    return `底模 ${dit} 个、LoRA ${loras} 个`
   }
 
   useEffect(() => {
@@ -167,8 +185,15 @@ export function TelaTab(): JSX.Element {
       const s = await window.api.tela.saveSettings({ models_dir: dir })
       setTelaStatus(s)
       setModelsDir(s.modelsDir ?? dir)
-      toast(`模型目录已切到 ${s.modelsDir ?? dir}`, 'ok')
       await probe()
+      const scan = await rescanModels()
+      const empty = !scan || ((scan.available_dit?.length ?? 0) + (scan.fork?.checkpoints?.length ?? 0) === 0 && (scan.available_loras?.length ?? 0) + (scan.fork?.loras?.length ?? 0) === 0)
+      toast(
+        empty
+          ? `模型目录已切到 ${s.modelsDir ?? dir}，但没扫到模型文件；请确认目录下有 diffusion_models / loras / vae / text_encoders`
+          : `模型目录已切到 ${s.modelsDir ?? dir}，已识别 ${modelSummary(scan)}`,
+        empty ? 'warn' : 'ok'
+      )
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
@@ -434,8 +459,17 @@ export function TelaTab(): JSX.Element {
                   const s = await window.api.tela.saveSettings({ models_dir: dir })
                   setTelaStatus(s)
                   setModelsDir(s.modelsDir ?? (dir || defaultModelsDir))
-                  toast(dir ? `模型目录已切到 ${s.modelsDir ?? dir}` : '已恢复默认模型目录', 'ok')
                   await probe()
+                  const scan = await rescanModels()
+                  const empty = !scan || ((scan.available_dit?.length ?? 0) + (scan.fork?.checkpoints?.length ?? 0) === 0 && (scan.available_loras?.length ?? 0) + (scan.fork?.loras?.length ?? 0) === 0)
+                  toast(
+                    empty
+                      ? dir
+                        ? `模型目录已切到 ${s.modelsDir ?? dir}，但没扫到模型文件；请确认目录下有 diffusion_models / loras / vae / text_encoders`
+                        : '已恢复默认模型目录，但默认目录下还没扫到模型文件'
+                      : `${dir ? `模型目录已切到 ${s.modelsDir ?? dir}` : '已恢复默认模型目录'}，已识别 ${modelSummary(scan)}`,
+                    empty ? 'warn' : 'ok'
+                  )
                 } catch (e) {
                   toast(e instanceof Error ? e.message : String(e), 'error')
                 }
@@ -492,13 +526,18 @@ export function TelaTab(): JSX.Element {
               variant="ghost"
               onClick={() =>
                 void (async () => {
+                  const dirs = extraDirs.map((x) => x.trim()).filter(Boolean)
                   try {
-                    const s = await window.api.tela.saveSettings({
-                      extra_models_dirs: extraDirs.map((x) => x.trim()).filter(Boolean)
-                    })
+                    await patchConfig({ tela: { ...t, extraModelsDirs: dirs } })
+                    const s = await window.api.tela.saveSettings({ extra_models_dirs: dirs })
                     setTelaStatus(s)
-                    toast('附加模型目录已写入 Tela', 'ok')
+                    setExtraDirs(dirs)
                     await probe()
+                    const scan = await rescanModels()
+                    toast(
+                      `${dirs.length ? '附加模型目录已生效，引擎会自动映射读取（不复制权重）' : '已清空附加模型目录'}${scan ? `；当前共识别 ${modelSummary(scan)}` : ''}`,
+                      'ok'
+                    )
                   } catch (e) {
                     toast(e instanceof Error ? e.message : String(e), 'error')
                   }
@@ -508,7 +547,7 @@ export function TelaTab(): JSX.Element {
               保存附加目录
             </Button>
             <span className="text-[10px] leading-tight text-white/28">
-              只影响引擎扫描范围，不改主模型目录；多个目录按列表顺序生效。
+              只影响引擎扫描范围，不改主模型目录；多个目录按列表顺序生效。Tela 引擎、fork 引擎与画布都会读取；权重保留原位置，运行任务时在用户数据目录自动建只读链接映射（不复制文件）。跨盘目录若无法建链接，请把权重放在与主模型目录同一磁盘。
             </span>
           </div>
         </div>
@@ -878,12 +917,10 @@ export function TelaDefaults(): JSX.Element {
           <Input value={g.lora} onChange={(e) => set({ lora: e.target.value })} className="mono !text-[11px]" />
         </Field>
         <Field label="LoRA 强度">
-          <Input
-            type="number"
-            step={0.05}
+          <LoraStrengthInput
             value={g.loraStrength}
-            onChange={(e) => set({ loraStrength: Number(e.target.value) })}
-            className="mono"
+            onChange={(v) => set({ loraStrength: v })}
+            className="input mono"
           />
         </Field>
         <Field label="默认种子（-1 随机）">
