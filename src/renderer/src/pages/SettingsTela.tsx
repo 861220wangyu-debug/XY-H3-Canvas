@@ -207,7 +207,12 @@ export function TelaTab(): JSX.Element {
     try {
       await patchConfig({ outputDir: dir })
       setOutputDraft(dir)
-      toast(dir ? '输出目录已保存，重启 Tela 后原始产物目录完成切换' : '已恢复为画布目录下的默认 outputs', 'ok')
+      toast(
+        dir
+          ? '输出目录已保存：画布新生成/导入的项目素材立即写入该目录；重启 Tela 后原始产物目录完成切换'
+          : '已留空并恢复为默认 outputs 目录，画布新素材将写入默认路径',
+        'ok'
+      )
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
@@ -378,8 +383,9 @@ export function TelaTab(): JSX.Element {
           <div>
             画布归档的图片、视频、音频和项目素材会写入该目录；Tela 原始产物在重启 Tela 后也会指向同一输出根目录。
           </div>
-          <div>默认路径：{defaultOutputDir || '画布目录\\outputs'}</div>
-          <div>已有资产仍按原路径读取，不会自动移动；若旧 Tela 输出目录包含文件，需手动迁移后再切换。</div>
+          <div>默认路径：{defaultOutputDir || '画布目录\\outputs'}（留空即使用默认路径）</div>
+          <div>当前生效目录：{effectiveOutputDir || '未知'}；项目素材目录：{effectiveOutputDir || '默认目录'}\canvas\projects\&lt;项目名&gt;\assets</div>
+          <div>自定义路径立即对画布新生成/导入的项目素材和全局素材库生效；已有资产按原绝对路径继续读取，不会失效。</div>
         </div>
         <div className="mt-3 rounded-lg border border-white/8 bg-white/[0.02] p-3">
           <label className="flex items-center gap-2 text-[11.5px] text-white/70">
@@ -392,6 +398,19 @@ export function TelaTab(): JSX.Element {
           </label>
           <div className="mt-1 text-[10.5px] leading-4 text-white/35">
             勾选后，删除资产库的资产会同时删除对应的本地文件；不勾选时只移除资产库记录，保留本地文件。
+          </div>
+        </div>
+        <div className="mt-2 rounded-lg border border-white/8 bg-white/[0.02] p-3">
+          <label className="flex items-center gap-2 text-[11.5px] text-white/70">
+            <input
+              type="checkbox"
+              checked={config?.autoCleanMissingAssets !== false}
+              onChange={(e) => void patchConfig({ autoCleanMissingAssets: e.target.checked })}
+            />
+            原始文件不存在时自动清理资产库残留
+          </label>
+          <div className="mt-1 text-[10.5px] leading-4 text-white/35">
+            勾选后，识别到资产原始文件已被删除，会自动移除项目资产库/全局素材库里的失效记录；不会删除或改动画布节点、连线与多分镜流程，只在节点和工作台提示“资产已删除，需要替换或重新生成”。
           </div>
         </div>
       </div>

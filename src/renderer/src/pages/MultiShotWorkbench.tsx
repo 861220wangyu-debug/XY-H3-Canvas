@@ -7,6 +7,7 @@ import { loadScan, useTelaScan } from '../lib/telaModels'
 import { LoraPicker } from '../components/canvas/LoraPicker'
 import { LoraStrengthInput } from '../components/canvas/LoraStrengthInput'
 import { TelaExpert } from '../components/canvas/TelaExpert'
+import { LayersParams } from '../components/canvas/LayersParams'
 import { PromptEditor, type MentionCandidate, type MentionChip } from '../components/canvas/PromptEditor'
 import { TextOverlay } from '../components/canvas/NodePanel'
 import { CanvasLogsPanel } from './SettingsTelaExtras'
@@ -91,6 +92,23 @@ interface WbDoc {
   /** 与画布「专家参数」同源的完整 VideoGenReq 参数（副 LoRA、量化、Shift、Spark、Cache、窗口等） */
   recipeParams: Record<string, unknown>
   denoise?: number
+  /** 与画布「潜空间二采」和「生成后像素超分」同源字段 */
+  latentUpscaler?: string
+  latentUpscalerMode?: NodeGen['latentUpscalerMode']
+  latentUpscalerS1?: number
+  latentUpscalerS2?: number
+  latentUpscalerSplitSigma?: number
+  latentUpscalerDenoise?: number
+  latentUpscalerScale?: number
+  latentUpscalerSteps?: number
+  latentUpscalerSize?: string
+  postUpscale?: boolean
+  upscaler?: string
+  upscalerScale?: number
+  upscalerQuant?: string
+  upscalerDetail?: number
+  upscalerInterval?: number
+  upscalerColorFix?: string
   updatedAt: number
 }
 
@@ -107,13 +125,106 @@ interface WbGenerationConfig {
   negative: string
   recipeParams: Record<string, unknown>
   denoise?: number
+  latentUpscaler?: string
+  latentUpscalerMode?: NodeGen['latentUpscalerMode']
+  latentUpscalerS1?: number
+  latentUpscalerS2?: number
+  latentUpscalerSplitSigma?: number
+  latentUpscalerDenoise?: number
+  latentUpscalerScale?: number
+  latentUpscalerSteps?: number
+  latentUpscalerSize?: string
+  postUpscale?: boolean
+  upscaler?: string
+  upscalerScale?: number
+  upscalerQuant?: string
+  upscalerDetail?: number
+  upscalerInterval?: number
+  upscalerColorFix?: string
 }
 
 const GEN_CONFIG_KIND = 'h3-multishot-generation-config'
 const GEN_CONFIG_KEYS = [
   'aspect', 'mp', 'sampler', 'steps', 'cfg', 'seed',
-  'lora', 'loraStrength', 'negative', 'recipeParams', 'denoise'
+  'lora', 'loraStrength', 'negative', 'recipeParams', 'denoise',
+  'latentUpscaler', 'latentUpscalerMode', 'latentUpscalerS1', 'latentUpscalerS2',
+  'latentUpscalerSplitSigma', 'latentUpscalerDenoise', 'latentUpscalerScale',
+  'latentUpscalerSteps', 'latentUpscalerSize', 'postUpscale', 'upscaler',
+  'upscalerScale', 'upscalerQuant', 'upscalerDetail', 'upscalerInterval', 'upscalerColorFix'
 ] as const
+
+type WbUpscaleFieldKey =
+  | 'latentUpscaler' | 'latentUpscalerMode' | 'latentUpscalerS1' | 'latentUpscalerS2'
+  | 'latentUpscalerSplitSigma' | 'latentUpscalerDenoise' | 'latentUpscalerScale'
+  | 'latentUpscalerSteps' | 'latentUpscalerSize'
+  | 'postUpscale' | 'upscaler' | 'upscalerScale' | 'upscalerQuant'
+  | 'upscalerDetail' | 'upscalerInterval' | 'upscalerColorFix'
+type WbUpscaleFields = Partial<Pick<WbDoc, WbUpscaleFieldKey>>
+
+function emptyUpscaleFields(): WbUpscaleFields {
+  return {
+    latentUpscaler: undefined, latentUpscalerMode: undefined, latentUpscalerS1: undefined,
+    latentUpscalerS2: undefined, latentUpscalerSplitSigma: undefined, latentUpscalerDenoise: undefined,
+    latentUpscalerScale: undefined, latentUpscalerSteps: undefined, latentUpscalerSize: undefined,
+    postUpscale: undefined, upscaler: undefined, upscalerScale: undefined, upscalerQuant: undefined,
+    upscalerDetail: undefined, upscalerInterval: undefined, upscalerColorFix: undefined
+  }
+}
+
+/** 从旧文档/导入配置里只挑出合法的二采与超分字段，丢弃空值与非法值。 */
+function readUpscaleFields(src: Record<string, unknown>): WbUpscaleFields {
+  const out: WbUpscaleFields = {}
+  const text = (key: keyof WbDoc, allowOff = false): string | undefined => {
+    const v = typeof src[key] === 'string' ? String(src[key]).trim() : ''
+    return v && !['none', 'auto'].includes(v.toLowerCase()) && (allowOff || v.toLowerCase() !== 'off') ? v : undefined
+  }
+  const num = (key: keyof WbDoc): number | undefined => {
+    const v = Number(src[key])
+    return typeof src[key] !== 'undefined' && src[key] !== '' && Number.isFinite(v) ? v : undefined
+  }
+  const latent = text('latentUpscaler')
+  if (latent) out.latentUpscaler = latent
+  const mode = String(src.latentUpscalerMode ?? '').trim()
+  if (mode === 'split' || mode === 'refine' || mode === 'upscale_only') out.latentUpscalerMode = mode
+  const size = text('latentUpscalerSize')
+  if (size) out.latentUpscalerSize = size
+  for (const key of ['latentUpscalerS1', 'latentUpscalerS2', 'latentUpscalerSplitSigma', 'latentUpscalerDenoise', 'latentUpscalerScale', 'latentUpscalerSteps', 'upscalerScale', 'upscalerDetail', 'upscalerInterval'] as const) {
+    const v = num(key)
+    if (v !== undefined) (out as Record<string, unknown>)[key] = v
+  }
+  const upscaler = text('upscaler')
+  if (upscaler) out.upscaler = upscaler
+  const quant = text('upscalerQuant')
+  if (quant) out.upscalerQuant = quant
+  const colorFix = text('upscalerColorFix', true)
+  if (colorFix) out.upscalerColorFix = colorFix
+  if (src.postUpscale === true || src.postUpscale === 'true' || src.postUpscale === 1) out.postUpscale = true
+  return out
+}
+
+/** 工作台里的二采/超分字段原样转成 NodeGen 顶层参数，交给 mapping.proBits 下发。 */
+function wbUpscaleParams(d: WbDoc): Partial<NodeGen> {
+  const fields: WbUpscaleFields = readUpscaleFields(d as unknown as Record<string, unknown>)
+  if (!fields.latentUpscaler) {
+    delete fields.latentUpscalerMode
+    delete fields.latentUpscalerSize
+    delete fields.latentUpscalerS1
+    delete fields.latentUpscalerS2
+    delete fields.latentUpscalerSplitSigma
+    delete fields.latentUpscalerDenoise
+    delete fields.latentUpscalerScale
+    delete fields.latentUpscalerSteps
+  }
+  if (!fields.postUpscale || !fields.upscaler) {
+    delete fields.upscaler
+    delete fields.upscalerScale
+    delete fields.upscalerQuant
+    delete fields.upscalerDetail
+    delete fields.upscalerInterval
+    delete fields.upscalerColorFix
+  }
+  return fields as Partial<NodeGen>
+}
 
 /** recipeParams 中若混入这些键，一律视为素材/分镜内容，不允许随参数预设分享。 */
 const CONTENT_RECIPE_KEYS = new Set([
@@ -706,6 +817,7 @@ function normalizeDoc(raw: unknown): WbDoc {
     negative: typeof r.negative === 'string' ? r.negative : '',
     recipeParams: r.recipeParams && typeof r.recipeParams === 'object' && !Array.isArray(r.recipeParams) ? { ...(r.recipeParams as Record<string, unknown>) } : {},
     denoise: typeof r.denoise === 'number' && Number.isFinite(r.denoise) ? r.denoise : undefined,
+    ...readUpscaleFields(r),
     updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now()
   }
 }
@@ -737,7 +849,8 @@ function generationConfigFromDoc(d: WbDoc): WbGenerationConfig {
     loraStrength: d.loraStrength,
     negative: d.negative,
     recipeParams: stripContentRecipeParams(d.recipeParams),
-    ...(typeof d.denoise === 'number' && Number.isFinite(d.denoise) ? { denoise: d.denoise } : {})
+    ...(typeof d.denoise === 'number' && Number.isFinite(d.denoise) ? { denoise: d.denoise } : {}),
+    ...readUpscaleFields(d as unknown as Record<string, unknown>)
   }
 }
 
@@ -786,7 +899,8 @@ function parseGenerationConfig(text: string): WbGenerationConfig {
     loraStrength: Number.isFinite(rawLoraStrength) ? rawLoraStrength : 1,
     negative: str('negative', '').slice(0, 20000),
     recipeParams: stripContentRecipeParams(source.recipeParams),
-    ...(Number.isFinite(denoise) ? { denoise: Math.max(0, Math.min(1, denoise)) } : {})
+    ...(Number.isFinite(denoise) ? { denoise: Math.max(0, Math.min(1, denoise)) } : {}),
+    ...readUpscaleFields(source)
   }
 }
 
@@ -888,13 +1002,40 @@ function StatusPill({ status, progress, error }: { status?: WbStatus; progress?:
   )
 }
 
+/** 资产原始文件已被删除时的统一占位：保留分镜/参考槽位与流程，只提示替换或重新生成 */
+function MissingAssetNotice({ compact }: { compact?: boolean }): JSX.Element {
+  if (compact) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 bg-[#1a1014] px-1 text-center" title="资产已删除，需要替换或重新生成">
+        <Icon name="alert" size={14} className="text-rose-200/80" />
+        <span className="text-[8.5px] leading-tight text-rose-100/80">资产已删除</span>
+      </div>
+    )
+  }
+  return (
+    <div className="flex max-w-[380px] flex-col items-center gap-2 rounded-2xl border border-rose-400/20 bg-rose-400/[0.04] px-6 py-7 text-center">
+      <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-rose-400/30 bg-rose-400/10 text-rose-200">
+        <Icon name="alert" size={20} />
+      </span>
+      <div className="text-[13px] font-medium text-rose-100">资产已删除</div>
+      <div className="text-[11px] leading-relaxed text-rose-200/65">原始文件不存在，需要替换或重新生成</div>
+    </div>
+  )
+}
+
 export default function MultiShotWorkbench({ projectId, onBack }: { projectId: string; onBack: () => void }): JSX.Element {
   const toast = useApp((s) => s.toast)
   const config = useApp((s) => s.config)
   const tela = useApp((s) => s.tela)
   const projects = useApp((s) => s.projects)
   const storeAssets = useApp((s) => s.assets)
+  const missingAssets = useApp((s) => s.missingAssets)
   const refreshAssets = useApp((s) => s.refreshAssets)
+  const missingSet = useMemo(
+    () => new Set((missingAssets ?? []).map((p) => p.toLowerCase())),
+    [missingAssets]
+  )
+  const isMissingPath = (p?: string): boolean => !!p && missingSet.has(p.toLowerCase())
   const [doc, setDoc] = useState<WbDoc>(() => defaultDoc())
   const docRef = useRef(doc)
   docRef.current = doc
@@ -1010,6 +1151,11 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       alive = false
     }
   }, [projectId])
+
+  /** 打开工作台时触发一次失效资产清理与缺失清单刷新（不改动时间线已保存的分镜结构） */
+  useEffect(() => {
+    if (useApp.getState().currentProjectId === projectId) void refreshAssets()
+  }, [projectId, refreshAssets])
 
   /** 自动保存（防抖 450ms） */
   useEffect(() => {
@@ -2075,7 +2221,8 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       batchCount: 1,
       negative: d.negative || '',
       ...(d.recipeParams && Object.keys(d.recipeParams).length ? { recipeParams: { ...d.recipeParams } } : {}),
-      ...(typeof d.denoise === 'number' && Number.isFinite(d.denoise) ? { denoise: d.denoise } : {})
+      ...(typeof d.denoise === 'number' && Number.isFinite(d.denoise) ? { denoise: d.denoise } : {}),
+      ...wbUpscaleParams(d)
     }
   }
 
@@ -2581,6 +2728,29 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   }, [loaded])
 
   const stagePath = selectedShot?.resultPath || ((selectedEp?.mode === 'continuous' ? selectedEp.resultPath : undefined) || '')
+  // 当前分镜关联的失效资产（本镜成片、承接尾帧、白模预演、参考图、整集成片），只提示不删分镜/引用
+  const selectedMissingPaths = (() => {
+    if (!selectedShot) return [] as string[]
+    const raw: Array<string | undefined> = [
+      selectedShot.resultPath,
+      selectedShot.softFirstFrame,
+      selectedShot.previsVideo,
+      ...selectedShot.extraRefs,
+      ...doc.globalImages,
+      ...doc.globalAudios,
+      selectedEp?.mode === 'continuous' ? selectedEp.resultPath : undefined
+    ]
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const p of raw) {
+      if (!p || !isMissingPath(p)) continue
+      const key = p.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(p)
+    }
+    return out
+  })()
   const selectedStatus = selectedShot?.status || 'idle'
   const selectedRunning = selectedStatus === 'queued' || selectedStatus === 'running'
   const selectedWaiting = selectedStatus === 'waiting'
@@ -2602,6 +2772,21 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
   }, [selectedEp, selectedShot])
   const extraLoras = readExtraLoras(doc.recipeParams.extra_loras)
   const selectedExtraLoraCount = extraLoras.filter((l) => l.file).length
+  /** LayersParams 复用画布同一套二采/超分 UI；这里只暴露工作台文档已有字段，并映射回顶层 NodeGen 参数 */
+  const wbEnhanceGen = {
+    ...doc,
+    submode: 'shots',
+    seconds: selectedEp?.mode === 'continuous' ? sumSec(selectedEp.shots) : clampSec(selectedShot?.seconds ?? 5),
+    recipeParams: doc.recipeParams
+  } as unknown as NodeGen
+  const onWbUpscaleChange = (patch: NodeGen): void => {
+    const next: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+      if (key === 'postUpscale' || key.startsWith('latentUpscaler') || key.startsWith('upscaler')) next[key] = value
+    }
+    if (!Object.keys(next).length) return
+    mutate((d) => ({ ...d, ...(next as WbUpscaleFields) }))
+  }
 
   useEffect(() => {
     const v = videoRef.current
@@ -2718,11 +2903,12 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                           loraStrength: typeof g.loraStrength === 'number' ? g.loraStrength : 1,
                           negative: g.negative || '',
                           recipeParams: {},
-                          denoise: undefined
+                          denoise: undefined,
+                          ...emptyUpscaleFields()
                         }))
                       }}
                       className="rounded-md px-2 py-1 text-[10px] text-white/40 hover:bg-white/[0.07] hover:text-white"
-                      title="恢复为「设置 → 生成」里的全局默认参数（同时清空专家参数）"
+                      title="恢复为「设置 → 生成」里的全局默认参数（同时清空专家参数、二采与超分）"
                     >恢复默认</button>
                     <button
                       type="button"
@@ -2943,8 +3129,23 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                 </div>
 
                 <div className="mt-3">
+                  <LayersParams
+                    gen={wbEnhanceGen}
+                    kind="video"
+                    hasRefImage={doc.globalImages.length > 0 || (selectedShot?.extraRefs.length ?? 0) > 0}
+                    caps={tela?.caps}
+                    sections="upscale"
+                    defaultOpen
+                    onChange={onWbUpscaleChange}
+                  />
+                  <div className="mt-1.5 text-[9.5px] leading-relaxed text-white/25">
+                    与画布视频节点共用同一套「潜空间二采 / 生成后像素超分」参数与校验。逐镜模式作用于每个镜头；整集连续模式随整段分镜任务执行（潜空间二采与像素超分串联时会额外吃显存）。注意：Tela 中 Spectral 与潜空间二采互斥（旧 Studio 对齐预设默认开 Spectral speed），同时开启会被引擎拒绝，请关闭其一。
+                  </div>
+                </div>
+
+                <div className="mt-3">
                   <TelaExpert
-                    gen={{ recipeParams: doc.recipeParams, denoise: doc.denoise } as NodeGen}
+                    gen={{ recipeParams: doc.recipeParams, denoise: doc.denoise, submode: 'shots' } as NodeGen}
                     kind="video"
                     onChange={(patch) => mutate((d) => ({
                       ...d,
@@ -3024,7 +3225,11 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                   {doc.globalImages.map((p, i) => (
                     <div key={p} {...assetCardProps('globalImages', p)} className={`group overflow-hidden rounded-lg border border-[#7c5cff]/20 bg-black/25 transition-all ${assetDraggingCls('globalImages', p)} ${assetDropRing('globalImages', p)}`}>
                       <div className="relative aspect-square overflow-hidden bg-black/35">
-                        <Thumb path={p} size={180} className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105" />
+                        {isMissingPath(p) ? (
+                          <MissingAssetNotice compact />
+                        ) : (
+                          <Thumb path={p} size={180} className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105" />
+                        )}
                         <span className="absolute left-1 top-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-[#cfc3ff]">P{i + 1}</span>
                         <button onClick={() => removeGlobal('globalImages', p)} title="移除该全局图片" className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-md bg-black/65 text-white/55 opacity-70 transition-all hover:bg-rose-500/80 hover:text-white group-hover:opacity-100"><Icon name="x" size={10} /></button>
                       </div>
@@ -3043,11 +3248,12 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                   {doc.globalAudios.map((p, i) => (
                     <div key={p} {...assetCardProps('globalAudios', p)} className={`group overflow-hidden rounded-lg border border-[#35e6c2]/20 bg-black/25 transition-all ${assetDraggingCls('globalAudios', p)} ${assetDropRing('globalAudios', p)}`}>
                       <div className="relative flex aspect-square items-center justify-center overflow-hidden bg-gradient-to-br from-[#17312f] via-[#121a24] to-[#0f1118]">
+                        {isMissingPath(p) ? <div className="absolute inset-0 z-10"><MissingAssetNotice compact /></div> : null}
                         <span className="flex h-9 w-9 items-center justify-center rounded-full border border-[#35e6c2]/25 bg-[#35e6c2]/10 text-[#35e6c2]/80"><Icon name="audio" size={16} /></span>
-                        <span className="absolute left-1 top-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-[#a6f4e2]">A{i + 1}</span>
-                        <button onClick={() => removeGlobal('globalAudios', p)} title="移除该全局音色" className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-md bg-black/65 text-white/55 opacity-70 transition-all hover:bg-rose-500/80 hover:text-white group-hover:opacity-100"><Icon name="x" size={10} /></button>
+                        <span className="absolute left-1 top-1 z-20 rounded-md bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-[#a6f4e2]">A{i + 1}</span>
+                        <button onClick={() => removeGlobal('globalAudios', p)} title="移除该全局音色" className="absolute right-1 top-1 z-20 flex h-5 w-5 items-center justify-center rounded-md bg-black/65 text-white/55 opacity-70 transition-all hover:bg-rose-500/80 hover:text-white group-hover:opacity-100"><Icon name="x" size={10} /></button>
                       </div>
-                      <div className="truncate px-1.5 py-1 text-[9px] text-white/45">{fileName(p)}</div>
+                      <div className={`truncate px-1.5 py-1 text-[9px] ${isMissingPath(p) ? 'text-rose-300/80' : 'text-white/45'}`}>{fileName(p)}</div>
                     </div>
                   ))}
                 </div>
@@ -3075,21 +3281,27 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     <img src={stagePreview} alt="实时预览" className="h-full w-full min-h-0 min-w-0 rounded-xl object-contain shadow-[0_16px_50px_rgba(0,0,0,.55)]" draggable={false} />
                   </div>
                 ) : stagePath ? (
-                  <div className="absolute inset-3 flex items-center justify-center">
-                    <video
-                      ref={videoRef}
-                      key={stagePath}
-                      src={assetUrl(stagePath)}
-                      controls
-                      playsInline
-                      onLoadedMetadata={(e) => {
-                        if (selectedEp?.mode === 'continuous' && selectedEp.resultPath === stagePath && selectedOffset > 0) {
-                          try { e.currentTarget.currentTime = selectedOffset } catch { /* ignore */ }
-                        }
-                      }}
-                      className="h-full w-full min-h-0 min-w-0 rounded-xl bg-black object-contain shadow-[0_16px_50px_rgba(0,0,0,.55)]"
-                    />
-                  </div>
+                  isMissingPath(stagePath) ? (
+                    <div className="absolute inset-3 flex items-center justify-center">
+                      <MissingAssetNotice />
+                    </div>
+                  ) : (
+                    <div className="absolute inset-3 flex items-center justify-center">
+                      <video
+                        ref={videoRef}
+                        key={stagePath}
+                        src={assetUrl(stagePath)}
+                        controls
+                        playsInline
+                        onLoadedMetadata={(e) => {
+                          if (selectedEp?.mode === 'continuous' && selectedEp.resultPath === stagePath && selectedOffset > 0) {
+                            try { e.currentTarget.currentTime = selectedOffset } catch { /* ignore */ }
+                          }
+                        }}
+                        className="h-full w-full min-h-0 min-w-0 rounded-xl bg-black object-contain shadow-[0_16px_50px_rgba(0,0,0,.55)]"
+                      />
+                    </div>
+                  )
                 ) : (
                   <div className="flex max-w-[360px] flex-col items-center gap-3 text-center text-white/25">
                     <span className="flex h-16 w-16 items-center justify-center rounded-2xl border border-white/[0.07] bg-white/[0.03]"><Icon name="film" size={28} /></span>
@@ -3106,8 +3318,14 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
               </div>
               {stagePath ? (
                 <div className="flex h-8 shrink-0 items-center gap-2 border-t border-white/[0.05] px-3 text-[10px] text-white/30">
-                  <span className="truncate">当前预览：{fileName(stagePath)}</span>
-                  <button onClick={() => void window.api.system.showItem(stagePath)} className="ml-auto rounded px-2 py-0.5 text-[10px] text-white/45 hover:bg-white/[0.07] hover:text-white">在文件夹中显示</button>
+                  <span className="truncate">
+                    {isMissingPath(stagePath) ? '资产已删除，需要替换或重新生成：' : '当前预览：'}{fileName(stagePath)}
+                  </span>
+                  {isMissingPath(stagePath) ? (
+                    <span className="ml-auto shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-200">原始文件不存在</span>
+                  ) : (
+                    <button onClick={() => void window.api.system.showItem(stagePath)} className="ml-auto rounded px-2 py-0.5 text-[10px] text-white/45 hover:bg-white/[0.07] hover:text-white">在文件夹中显示</button>
+                  )}
                 </div>
               ) : null}
             </section>
@@ -3125,6 +3343,16 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     </div>
                   </div>
                   <div className="scroll-area min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+                    {selectedMissingPaths.length > 0 ? (
+                      <div className="rounded-lg border border-rose-400/25 bg-rose-400/[0.07] px-2.5 py-2 text-[10.5px] leading-relaxed text-rose-100/85">
+                        <div className="flex items-center gap-1.5 font-medium text-rose-200">
+                          <Icon name="alert" size={12} /> 资产已删除，需要替换或重新生成
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-rose-200/65">
+                          本镜有 {selectedMissingPaths.length} 个资产原始文件不存在（{selectedMissingPaths.map((p) => fileName(p)).join('、')}），已从资产库清理残留；分镜与流程保持不变。
+                        </div>
+                      </div>
+                    ) : null}
                     <div className="flex items-center gap-2">
                       <input
                         value={selectedShot.title}
@@ -3250,10 +3478,16 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     {selectedShot.error ? <div className="whitespace-pre-line rounded-lg border border-rose-400/25 bg-rose-400/[0.06] px-2.5 py-1.5 text-[10.5px] leading-relaxed text-rose-200/85">{selectedShot.error}</div> : null}
 
                     {selectedShot.previsVideo ? (
-                      <div className="flex items-center gap-2 rounded-lg border border-[#7c5cff]/25 bg-[#7c5cff]/[0.08] px-2 py-1.5 text-[10px] text-[#cfc3ff]">
-                        <Icon name="video" size={11} />
-                        <span className="min-w-0 flex-1 truncate">白模预演已导入为参考 &lt;Video 1&gt;{selectedEp.mode === 'independent' ? '（逐镜生成时随本镜提交）' : '（切到「逐镜生成后拼接」模式才会提交）'}</span>
-                        <button onClick={() => void window.api.system.showItem(selectedShot.previsVideo as string)} className="shrink-0 rounded px-1.5 py-0.5 text-[9.5px] text-white/45 hover:bg-white/10 hover:text-white">查看</button>
+                      <div className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-[10px] ${isMissingPath(selectedShot.previsVideo) ? 'border-rose-400/25 bg-rose-400/[0.07] text-rose-100/85' : 'border-[#7c5cff]/25 bg-[#7c5cff]/[0.08] text-[#cfc3ff]'}`}>
+                        <Icon name={isMissingPath(selectedShot.previsVideo) ? 'alert' : 'video'} size={11} />
+                        <span className="min-w-0 flex-1 truncate">
+                          {isMissingPath(selectedShot.previsVideo)
+                            ? '预演视频资产已删除，需要替换或重新生成'
+                            : `白模预演已导入为参考 <Video 1>${selectedEp.mode === 'independent' ? '（逐镜生成时随本镜提交）' : '（切到「逐镜生成后拼接」模式才会提交）'}`}
+                        </span>
+                        {!isMissingPath(selectedShot.previsVideo) ? (
+                          <button onClick={() => void window.api.system.showItem(selectedShot.previsVideo as string)} className="shrink-0 rounded px-1.5 py-0.5 text-[9.5px] text-white/45 hover:bg-white/10 hover:text-white">查看</button>
+                        ) : null}
                         <button
                           onClick={() => removePrevisVideo(selectedEp.id, selectedShot.id)}
                           title="移除视频引用并清除提示词中的 <Video 1>；不会删除已导出的 MP4 文件"
@@ -3277,7 +3511,11 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                           return (
                             <div key={p} {...assetCardProps('shotRefs', p)} className={`group overflow-hidden rounded-lg border border-white/10 bg-black/25 transition-all ${assetDraggingCls('shotRefs', p)} ${assetDropRing('shotRefs', p)}`}>
                               <div className="relative aspect-square overflow-hidden bg-black/35">
-                                <Thumb path={p} size={160} className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105" />
+                                {isMissingPath(p) ? (
+                                  <MissingAssetNotice compact />
+                                ) : (
+                                  <Thumb path={p} size={160} className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105" />
+                                )}
                                 <span className="absolute left-1 top-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-[#cfc3ff]">{pictureIndex <= 9 ? `P${pictureIndex}` : `+${i + 1}`}</span>
                                 <button onClick={() => removeShotRef(selectedEp.id, selectedShot.id, p)} title="移除该本镜参考图" className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-md bg-black/65 text-white/55 opacity-70 transition-all hover:bg-rose-500/80 hover:text-white group-hover:opacity-100"><Icon name="x" size={10} /></button>
                               </div>
@@ -3427,7 +3665,11 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                                 {prev ? (
                                   <img src={prev} alt="" className="h-full w-full object-cover" draggable={false} />
                                 ) : s.resultPath ? (
-                                  <Thumb path={s.resultPath} size={200} className="h-full w-full object-cover" />
+                                  isMissingPath(s.resultPath) ? (
+                                    <MissingAssetNotice compact />
+                                  ) : (
+                                    <Thumb path={s.resultPath} size={200} className="h-full w-full object-cover" />
+                                  )
                                 ) : (
                                   <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1a2133] to-[#0e1119] text-white/15">
                                     <Icon name="film" size={20} />

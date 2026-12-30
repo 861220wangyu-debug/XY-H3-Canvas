@@ -52,6 +52,21 @@ function writeJson(file: string, data: unknown): void {
   }
 }
 
+function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+}
+
+function isTelaHudLine(s: string): boolean {
+  if (!s.trim()) return true
+  return (
+    /[▀▄█▓▒░]/.test(s) ||
+    /^vram\s+\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?\s*GiB/i.test(s) ||
+    /\bstep\s+\d+\s*\/\s*\d+/.test(s) ||
+    /\bcompute\s+spark\b/i.test(s) ||
+    /→\s+\S+\.(?:mp4|png|webp)\s*\(enc\s/i.test(s)
+  )
+}
+
 function findResource(name: string): string | null {
   const cands: string[] = []
   try {
@@ -508,6 +523,7 @@ export class DirectBackend {
       outPath,
       promptPath,
       tempDir,
+      vramTotalGb: this.gpus[Number(this.config.gpu_device || 0)]?.vram_total_gb ?? this.gpus[0]?.vram_total_gb,
       globalCli: this.opts.globalCli?.()
     }
     let plan
@@ -520,10 +536,6 @@ export class DirectBackend {
       this.finishJob(job, false, e instanceof Error ? e.message : String(e))
       return
     }
-    const cmd = plan.cmd
-    const display = cmd.map((x) => (/\s/.test(x) ? `"${x}"` : x)).join(' ')
-    this.log(`[CMD] ${display}`)
-
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       TELA_PREVIEW_PROTO: 'kitty',
@@ -540,100 +552,157 @@ export class DirectBackend {
     if (env.TELA_EXTRA_MODELS) delete env.TELA_EXTRA_MODELS
     if (mirrorDir) env.COMFYUI_MODELS = mirrorDir
 
-    let child: ChildProcessWithoutNullStreams
-    try {
-      child = spawn(cmd[0], cmd.slice(1), { env, windowsHide: true, cwd: root }) as ChildProcessWithoutNullStreams
-    } catch (e) {
-      this.finishJob(job, false, `无法启动 Tela 引擎：${e instanceof Error ? e.message : String(e)}`)
-      return
-    }
-    job.child = child
-    let outBuf = ''
-    let errBuf = ''
-    let errTail: string[] = []
-
-    const handleLine = (rawLine: string, isErr: boolean): void => {
-      const line = rawLine.replace(/\r$/, '')
-      if (!line) return
-      if (line.includes('\x1b_G')) {
-        this.broadcast({ kitty: line })
-        return
-      }
-      if (isErr) errTail.push(line)
-      if (errTail.length > 60) errTail = errTail.slice(-60)
-      const clean = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
-      if (clean.trim()) {
-        this.log(clean)
-        // tela HUD 的进度行是「step 3/8 ███ 760.7 s / ~1542 s」，不含 %；
-        // 只认 % 会让 progress_text 永远停在上一条，前端进度像卡在第一步。
-        const hud = /step\s+\d+\s*\/\s*\d+/i.test(clean)
-        const pct = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(clean)
-        if (hud || pct) {
-          const summary = clean
-            .replace(/[█▓▒░▀▄·]+/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 160)
-          if (summary) job.task.progress_text = summary
+    const runStage = (cmd: string[], stageLabel: string): Promise<{ canceled: boolean; error?: string }> =>
+      new Promise((resolve) => {
+        const display = cmd.map((x) => (/\s/.test(x) ? `"${x}"` : x)).join(' ')
+        this.log(stageLabel ? `[CMD ${stageLabel}] ${display}` : `[CMD] ${display}`)
+        let child: ChildProcessWithoutNullStreams
+        try {
+          child = spawn(cmd[0], cmd.slice(1), { env, windowsHide: true, cwd: root }) as ChildProcessWithoutNullStreams
+        } catch (e) {
+          resolve({ canceled: false, error: `无法启动 Tela 引擎：${e instanceof Error ? e.message : String(e)}` })
+          return
         }
-      }
-    }
+        job.child = child
+        let settled = false
+        let outBuf = ''
+        let errBuf = ''
+        let nonHudLines: string[] = []
+        let errorLines: string[] = []
+        const finish = (res: { canceled: boolean; error?: string }): void => {
+          if (settled) return
+          settled = true
+          resolve(res)
+        }
 
-    child.stdout.setEncoding('utf8')
-    child.stderr.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => {
-      outBuf += chunk
-      let idx = outBuf.indexOf('\n')
-      while (idx >= 0) {
-        handleLine(outBuf.slice(0, idx), false)
-        outBuf = outBuf.slice(idx + 1)
-        idx = outBuf.indexOf('\n')
-      }
-      if (outBuf.length > 4_000_000) outBuf = ''
-    })
-    child.stderr.on('data', (chunk: string) => {
-      errBuf += chunk
-      let idx = errBuf.indexOf('\n')
-      while (idx >= 0) {
-        handleLine(errBuf.slice(0, idx), true)
-        errBuf = errBuf.slice(idx + 1)
-        idx = errBuf.indexOf('\n')
-      }
-      if (errBuf.length > 4_000_000) errBuf = ''
-    })
-    child.on('error', (e) => {
-      this.finishJob(job, false, `Tela 引擎启动失败：${e.message}`)
-    })
-    child.on('close', (code) => {
-      if (outBuf) handleLine(outBuf, false)
-      if (errBuf) handleLine(errBuf, true)
+        const handleLine = (rawLine: string, _isErr: boolean): void => {
+          const line = rawLine.replace(/\r$/, '')
+          if (!line) return
+          if (line.includes('\x1b_G')) {
+            this.broadcast({ kitty: line })
+            return
+          }
+          // HUD 会用 \r 覆盖同一行；按 \r 拆开，避免结尾的原始错误被整段当成 HUD 丢掉。
+          for (const seg of line.split('\r')) {
+            if (!seg.trim()) continue
+            const clean = stripAnsi(seg).trim()
+            if (!clean) continue
+            this.log(clean)
+            if (!isTelaHudLine(clean)) {
+              nonHudLines.push(clean)
+              if (nonHudLines.length > 80) nonHudLines = nonHudLines.slice(-60)
+              const isPerfTag = /^\[tela:perf\]/i.test(clean)
+              if (!isPerfTag && /(^tela:|out of memory|cudaError|memoryallocation|failed|failure|fatal|panic|abort|error|exception|denied|invalid argument|cannot |unable to|no such file|not found|needs .*host ram)/i.test(clean)) {
+                errorLines.push(clean)
+                if (errorLines.length > 40) errorLines = errorLines.slice(-30)
+              }
+            }
+            // tela HUD 的进度行是「step 3/8 ███ 760.7 s / ~1542 s」，不含 %；
+            // 只认 % 会让 progress_text 永远停在上一条，前端进度像卡在第一步。
+            const hud = /step\s+\d+\s*\/\s*\d+/i.test(clean)
+            const pct = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(clean)
+            if (hud || pct) {
+              const summary = clean
+                .replace(/[█▓▒░▀▄·]+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .slice(0, 160)
+              if (summary) job.task.progress_text = summary
+            }
+          }
+        }
+
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', (chunk: string) => {
+          outBuf += chunk
+          let idx = outBuf.indexOf('\n')
+          while (idx >= 0) {
+            handleLine(outBuf.slice(0, idx), false)
+            outBuf = outBuf.slice(idx + 1)
+            idx = outBuf.indexOf('\n')
+          }
+          if (outBuf.length > 4_000_000) outBuf = ''
+        })
+        child.stderr.on('data', (chunk: string) => {
+          errBuf += chunk
+          let idx = errBuf.indexOf('\n')
+          while (idx >= 0) {
+            handleLine(errBuf.slice(0, idx), true)
+            errBuf = errBuf.slice(idx + 1)
+            idx = errBuf.indexOf('\n')
+          }
+          if (errBuf.length > 4_000_000) errBuf = ''
+        })
+        child.on('error', (e) => {
+          finish({ canceled: !!job.canceled, error: `Tela 引擎启动失败：${e.message}` })
+        })
+        child.on('close', (code) => {
+          if (outBuf) handleLine(outBuf, false)
+          if (errBuf) handleLine(errBuf, true)
+          if (job.canceled) {
+            finish({ canceled: true })
+            return
+          }
+          if (code !== 0) {
+            const picked = errorLines.length ? errorLines.slice(-10) : nonHudLines.slice(-8)
+            const cleanDetail = picked.join('\n').slice(-1600)
+            const raw = `Tela 引擎退出码 ${code}${stageLabel ? `（第 ${stageLabel} 段）` : ''}${cleanDetail ? `：\n${cleanDetail}` : ''}`
+            finish({ canceled: false, error: explainTaskError(job.kind, raw) })
+            return
+          }
+          finish({ canceled: false })
+        })
+      })
+
+    const dualSplitStep = Number((plan.effective.dual_pass as { split_step?: number } | undefined)?.split_step ?? 0)
+    const stages: Array<{ cmd: string[]; label: string }> = [{ cmd: plan.cmd, label: plan.dualPass ? '1/2' : '' }]
+    if (plan.dualPass) stages.push({ cmd: plan.dualPass.cmd, label: '2/2' })
+    for (const note of plan.notes ?? []) this.log(note)
+
+    for (let i = 0; i < stages.length; i++) {
       if (job.canceled) {
         this.finishJob(job, false, '任务已取消', true)
         return
       }
-      if (code !== 0) {
-        const detail = errTail.filter((l) => l.trim()).slice(-8).join('\n')
-        const cleanDetail = detail.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').slice(-1200)
-        const raw = `Tela 引擎退出码 ${code}${cleanDetail ? `：\n${cleanDetail}` : ''}`
-        this.finishJob(job, false, explainTaskError(job.kind, raw))
+      const stage = stages[i]
+      if (plan.dualPass) {
+        job.task.progress_text = i === 0
+          ? '双采 1/2 · 一采采样（落潜空间）'
+          : `双采 2/2 · 同分辨率续采（第 ${dualSplitStep || '?'} 步起）`
+      }
+      const res = await runStage(stage.cmd, stage.label)
+      if (res.canceled || job.canceled) {
+        this.finishJob(job, false, '任务已取消', true)
         return
       }
-      if (!fs.existsSync(outPath)) {
-        this.finishJob(job, false, '引擎已结束但没有找到输出文件')
+      if (res.error) {
+        this.finishJob(job, false, res.error)
         return
       }
-      job.task.result = {
-        kind: job.kind,
-        path: outPath,
-        url: `/outputs/${path.basename(path.dirname(outPath))}/${path.basename(outPath)}`,
-        name: path.basename(outPath),
-        rel: `${path.basename(path.dirname(outPath))}/${path.basename(outPath)}`
+      if (i === 0 && plan.dualPass) {
+        if (!fs.existsSync(plan.dualPass.latentPath)) {
+          this.finishJob(job, false, '双采第一阶段已结束，但没有找到潜空间中转文件，无法继续二采')
+          return
+        }
+        this.log(`[双采] 一采完成，开始同分辨率二采（从第 ${dualSplitStep || '?'} 步续跑）`)
       }
-      ;(job.task as TelaTask & Record<string, unknown>).result_url = (job.task.result as { url: string }).url
-      ;(job.task as TelaTask & Record<string, unknown>).output_name = path.basename(outPath)
-      ;(job.task as TelaTask & Record<string, unknown>).output_rel = (job.task.result as { rel: string }).rel
-      this.finishJob(job, true)
-    })
+    }
+    if (!fs.existsSync(outPath)) {
+      this.finishJob(job, false, '引擎已结束但没有找到输出文件')
+      return
+    }
+    job.task.result = {
+      kind: job.kind,
+      path: outPath,
+      url: `/outputs/${path.basename(path.dirname(outPath))}/${path.basename(outPath)}`,
+      name: path.basename(outPath),
+      rel: `${path.basename(path.dirname(outPath))}/${path.basename(outPath)}`
+    }
+    ;(job.task as TelaTask & Record<string, unknown>).result_url = (job.task.result as { url: string }).url
+    ;(job.task as TelaTask & Record<string, unknown>).output_name = path.basename(outPath)
+    ;(job.task as TelaTask & Record<string, unknown>).output_rel = (job.task.result as { rel: string }).rel
+    this.finishJob(job, true)
   }
 
   private finishJob(job: InternalJob, ok: boolean, error?: string, canceled = false): void {

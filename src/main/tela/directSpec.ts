@@ -36,6 +36,8 @@ export interface CompileCtx {
   outPath: string
   promptPath: string
   tempDir: string
+  /** 当前显卡总显存（GB），用于 12GB 卡自动给 VAE 解码留显存余量 */
+  vramTotalGb?: number
   globalCli?: { qkvChunk?: string; preloadCodecs?: string }
 }
 
@@ -218,16 +220,37 @@ export function buildLatentUpscalerSpec(
   return parts.join(':')
 }
 
-function pushGlobalTuning(args: string[], body: Record<string, unknown>, ctx: CompileCtx): void {
+function resolveVramBudgetGb(ctx: CompileCtx, reserveDecode: boolean): number {
+  const cfg = ctx.config
+  const vbm = String(cfg.vram_budget_mode || '').toLowerCase()
+  if (vbm && vbm !== 'unlimited' && vbm !== 'auto') {
+    const gb = Number(cfg.vram_budget_custom_gb)
+    return gb > 0 ? gb : 0
+  }
+  if (!reserveDecode) return 0
+  // Tela 在无显存上限时给 VAE 解码选最大方案，采样结束后 DiT 仍占着显存，12GB 卡会在解码阶段 OOM。
+  // 自动下传「总显存 - 2GB」，让 Tela 按预算收缩解码方案并在解码前释放 DiT 占用。
+  const total = Number(ctx.vramTotalGb) || 0
+  if (total >= 10 && total <= 13) return Math.max(4, Math.floor(total - 2))
+  return 0
+}
+
+function pushVramBudget(args: string[], body: Record<string, unknown>, ctx: CompileCtx, reserveDecode: boolean): void {
+  if (body.vram_budget) {
+    pushFlag(args, '--vram-budget', String(body.vram_budget))
+    return
+  }
+  const gb = resolveVramBudgetGb(ctx, reserveDecode)
+  if (gb > 0) pushFlag(args, '--vram-budget', `${fmt(gb)}gb`)
+}
+
+function pushGlobalTuning(args: string[], body: Record<string, unknown>, ctx: CompileCtx, reserveDecode = false): void {
   const cfg = ctx.config
   const spill = String(cfg.spill_dir || ctx.spillDir || '').trim()
   if (spill) pushFlag(args, '--spill-dir', spill)
-  const vbm = String(cfg.vram_budget_mode || '').toLowerCase()
-  if (body.vram_budget) pushFlag(args, '--vram-budget', String(body.vram_budget))
-  else if (vbm && vbm !== 'unlimited' && vbm !== 'auto') {
-    const gb = Number(cfg.vram_budget_custom_gb)
-    if (gb > 0) pushFlag(args, '--vram-budget', `${fmt(gb)}gb`)
-  }
+  pushVramBudget(args, body, ctx, reserveDecode)
+  const dev = Number(cfg.gpu_device)
+  if (Number.isInteger(dev) && dev > 0) pushFlag(args, '--device', String(dev))
   const rbm = String(cfg.ram_budget_mode || '').toLowerCase()
   if (body.ram_budget) {
     pushFlag(args, '--ram-budget', String(body.ram_budget))
@@ -264,15 +287,220 @@ function pushGlobalTuning(args: string[], body: Record<string, unknown>, ctx: Co
   }
   for (const key of ['step_cache', 'ref_cache', 'ref_tokens', 'ref_vlm_drop', 'ref_mask', 'guidance', 'slg', 'shift'] as const) {
     if (key === 'ref_tokens' && body.use_codecopsd) continue
-    const v = (body as Record<string, unknown>)[key]
-    if (v !== undefined && v !== null && String(v).trim() !== '') {
-      pushFlag(args, `--${key.replace(/_/g, '-')}`, String(v))
+    const raw = (body as Record<string, unknown>)[key]
+    const v = String(raw ?? '').trim()
+    if (!v) continue
+    if (key === 'ref_vlm_drop') {
+      // Tela 仅接受 on|off；auto 表示不显式覆盖，交给引擎默认
+      const norm = v.toLowerCase()
+      if (norm === 'on' || norm === 'off') pushFlag(args, '--ref-vlm-drop', norm)
+      continue
+    }
+    pushFlag(args, `--${key.replace(/_/g, '-')}`, v)
+  }
+  const sc = String(body.step_cache ?? '').trim().toLowerCase()
+  if (sc && sc !== 'off' && sc !== 'liteca') {
+    const th = Number(body.step_cache_thresh)
+    if (Number.isFinite(th) && th > 0) pushFlag(args, '--step-cache-thresh', fmt(th))
+    if (sc.includes('taylor')) {
+      const alphaRaw = body.step_cache_alpha
+      const alpha = Number(alphaRaw)
+      if (alphaRaw !== undefined && alphaRaw !== '' && Number.isFinite(alpha)) pushFlag(args, '--step-cache-alpha', fmt(Math.max(-1, Math.min(2, alpha))))
     }
   }
+  if (body.swiglu_quant) {
+    const v = String(body.swiglu_quant).trim().toLowerCase()
+    if (v === 'on' || v === 'off') pushFlag(args, '--swiglu-quant', v)
+  }
+  if (body.strict_fastpath) {
+    const v = String(body.strict_fastpath).trim().toLowerCase()
+    if (v === 'on' || v === 'off') pushFlag(args, '--strict-fastpath', v)
+  }
+  // 块级 KV 复用（配合 step_cache=reuse 家族；Tela 会在 off 时自动切换步缓存模式）
+  if (body.reuse) {
+    const v = String(body.reuse).trim().toLowerCase()
+    if (v === 'on' || v === 'off') pushFlag(args, '--reuse', v)
+  }
+  const rb = Number(body.reuse_blocks)
+  if (Number.isInteger(rb) && rb > 0) pushFlag(args, '--reuse-blocks', String(rb))
+  const ra = Number(body.reuse_anchor)
+  if (Number.isInteger(ra) && ra > 0) pushFlag(args, '--reuse-anchor', String(ra))
+  if (body.reuse_schedule) {
+    const v = String(body.reuse_schedule).trim().toLowerCase()
+    if (v === 'adaptive' || v === 'flat') pushFlag(args, '--reuse-schedule', v)
+  }
+  // 参考图 / 引导视频像素预算（megapixels）
+  const gmp = Number(body.guide_megapixels)
+  if (Number.isFinite(gmp) && gmp > 0) pushFlag(args, '--guide-megapixels', fmt(gmp))
+  const smp = Number(body.sheet_megapixels)
+  if (Number.isFinite(smp) && smp > 0) pushFlag(args, '--sheet-megapixels', fmt(smp))
   if (body.spark_reblock_reuse) pushFlag(args, '--spark-reblock-reuse', String(body.spark_reblock_reuse))
 }
 
-function pushQuant(args: string[], body: Record<string, unknown>, ctx: CompileCtx, ckpt: string, kind: 'video' | 'image' | 'swap'): void {
+function resolveModelPath(scan: TelaScan | null, ctx: CompileCtx, value: unknown, extraSubdirs: string[] = []): string {
+  const raw = String(value ?? '').trim()
+  if (!raw || raw === 'auto' || raw === 'none') return ''
+  if (path.isAbsolute(raw)) return raw
+  for (const root of [ctx.modelsDir, ...ctx.extraDirs].filter(Boolean)) {
+    for (const sub of ['', ...extraSubdirs]) {
+      const p = path.join(root, sub, raw)
+      try {
+        if (fs.existsSync(p)) return p
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return findModelFile(scan, ctx.modelsDir, raw, ctx.extraDirs) || raw
+}
+
+/** 显式模型路径（Plato Key / Tokenizer / 视频与音频 VAE）；留空不传走 Tela 默认 */
+function pushModelPaths(args: string[], body: Record<string, unknown>, scan: TelaScan | null, ctx: CompileCtx, kind: 'video' | 'image' | 'swap'): void {
+  const plato = resolveModelPath(scan, ctx, body.plato_key, ['plato_keys'])
+  if (plato) pushFlag(args, '--plato-key', plato.replace(/\\/g, '/'))
+  const tokenizer = resolveModelPath(scan, ctx, body.tokenizer, ['tokenizer', 'tokenizers'])
+  if (tokenizer) pushFlag(args, '--tokenizer', tokenizer.replace(/\\/g, '/'))
+  if (kind === 'image') return
+  const venc = resolveModelPath(scan, ctx, body.video_vae, ['vae'])
+  if (venc) pushFlag(args, '--video-vae', venc.replace(/\\/g, '/'))
+  const vdec = resolveModelPath(scan, ctx, body.video_vae_decode, ['vae'])
+  if (vdec) pushFlag(args, '--video-vae-decode', vdec.replace(/\\/g, '/'))
+  const avae = resolveModelPath(scan, ctx, body.audio_vae, ['vae'])
+  if (avae) pushFlag(args, '--audio-vae', avae.replace(/\\/g, '/'))
+}
+
+const DEFAULT_H3_TEXT_ENCODER = 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors'
+
+function pushTextEncoder(args: string[], body: Record<string, unknown>, scan: TelaScan | null, ctx: CompileCtx, kind: 'video' | 'image' | 'swap'): void {
+  const rawBody = String(body.text_encoder ?? '').trim()
+  const textQuant = String(body.text_quant ?? ctx.config.text_quant ?? '').trim().toLowerCase()
+  let raw = rawBody
+  // H3 视频未显式指定编码器时固定到 INT8 oracle：旧 Studio 是显式传该文件；
+  // Tela auto 在模型目录出现 W4A8/INT4 时会优先切到 4-bit，画质会无声下降。
+  // 用户显式选了 int4/nvfp4 量化则尊重其选择。
+  if ((!raw || raw.toLowerCase() === 'auto') && kind === 'video') {
+    const nonInt8 = ['int4', 'w4a8', 'w4a16', 'nvfp4', 'nvfp4a8'].includes(textQuant)
+    const hasInt8 = (scan?.available_text_encoders ?? []).some((n) => path.basename(n).toLowerCase() === DEFAULT_H3_TEXT_ENCODER)
+    if (!nonInt8 && hasInt8) raw = DEFAULT_H3_TEXT_ENCODER
+  }
+  if (!raw || raw.toLowerCase() === 'auto') return
+  const resolved = findModelFile(scan, ctx.modelsDir, raw, ctx.extraDirs) || raw
+  if (raw === DEFAULT_H3_TEXT_ENCODER && !fs.existsSync(resolved)) return
+  pushFlag(args, '--text-encoder', resolved.replace(/\\/g, '/'))
+}
+
+/**
+ * Windows CreateProcessW 命令行上限 32767 字符。Tela 会把 RenderSpec JSON（含长提示词/分镜）
+ * 交给 FFmpeg 写入 MP4 metadata，转义后容易超限（WinError 206）。对齐 Studio：估算接近阈值时
+ * 自动切 --metadata sidecar，把元数据旁路写到输出同名 .json，不占用命令行。
+ */
+const WIN_FFMPEG_EMBED_SAFE_CHARS = 8000
+
+function estimateWindowsMetadataChars(body: Record<string, unknown>, ctx: CompileCtx): number {
+  let prompt = ''
+  try {
+    prompt = fs.readFileSync(ctx.promptPath, 'utf8')
+  } catch {
+    prompt = String(body.prompt ?? body.custom_prompt ?? '')
+  }
+  const promptNeg = String(body.prompt_neg ?? '')
+  const shots = Array.isArray(body.shots) && body.shots.length ? JSON.stringify(body.shots) : ''
+  const json = JSON.stringify({ prompt, prompt_neg: promptNeg, shots })
+  const escapes = (json.match(/["\\]/g) || []).length
+  // 留 2500 字符给 RenderSpec 其余字段与 FFmpeg 包装参数
+  return json.length + escapes * 2 + 2500
+}
+
+function pushMetadataMode(
+  args: string[],
+  body: Record<string, unknown>,
+  ctx: CompileCtx,
+  kind: 'video' | 'image' | 'swap',
+  notes?: string[]
+): 'embed' | 'sidecar' | 'none' {
+  const meta = String(body.metadata_mode ?? '').trim().toLowerCase()
+  if (meta === 'sidecar' || meta === 'none') {
+    pushFlag(args, '--metadata', meta)
+    return meta
+  }
+  if (process.platform === 'win32' && (kind === 'video' || kind === 'swap')) {
+    const chars = estimateWindowsMetadataChars(body, ctx)
+    if (chars >= WIN_FFMPEG_EMBED_SAFE_CHARS) {
+      args.push('--metadata', 'sidecar')
+      notes?.push(`[Metadata] Windows 命令行元数据过长（估算 ${chars} 字符），已自动切换 --metadata sidecar（元数据另存为输出同名 .json）`)
+      return 'sidecar'
+    }
+  }
+  return 'embed'
+}
+
+/** 读取 safetensors 头判断视频 VAE 解码权重是 INT8 还是浮点，避免与 --quant vae-video-dec 冲突。 */
+function probeVideoVaeDtype(abs: string): 'int8' | 'float' | '' {
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(abs, 'r')
+    const head = Buffer.alloc(8)
+    if (fs.readSync(fd, head, 0, 8, 0) !== 8) return ''
+    const n = Number(head.readBigUInt64LE(0))
+    if (!Number.isFinite(n) || n <= 0 || n > 32 * 1024 * 1024) return ''
+    const buf = Buffer.alloc(n)
+    if (fs.readSync(fd, buf, 0, n, 8) !== n) return ''
+    const hdr = JSON.parse(buf.toString('utf8')) as Record<string, { dtype?: string }>
+    const probe = hdr['decoder.transformer_blocks.0.attn.to_qkv.weight']?.dtype
+    if (probe) {
+      const dt = String(probe).toUpperCase()
+      if (dt === 'I8') return 'int8'
+      if (dt === 'F16' || dt === 'BF16' || dt === 'F32') return 'float'
+    }
+    for (const [k, v] of Object.entries(hdr)) {
+      if (!k.startsWith('decoder.transformer_blocks.') || !k.endsWith('.weight')) continue
+      const dt = String(v?.dtype || '').toUpperCase()
+      if (dt === 'I8') return 'int8'
+      if (dt === 'F16' || dt === 'BF16' || dt === 'F32') return 'float'
+    }
+    return ''
+  } catch {
+    return ''
+  } finally {
+    if (fd !== null) try { fs.closeSync(fd) } catch { /* ignore */ }
+  }
+}
+
+function videoVaeKindByPath(p: string): 'int8' | 'float' | '' {
+  const low = path.basename(p).toLowerCase()
+  if (low.includes('int8')) return 'int8'
+  if (/fp16|bf16|fp32/.test(low)) return 'float'
+  return ''
+}
+
+function resolveVideoDecQuant(
+  body: Record<string, unknown>,
+  cfg: DirectConfig,
+  scan: TelaScan | null,
+  ctx: CompileCtx,
+  kind: 'video' | 'image' | 'swap'
+): string {
+  const decValid = ['int8', 'int8:bf16', 'int4', 'fp16']
+  const rawDec = String(body.vae_dec_quant ?? cfg.vae_video_dec_quant ?? '').trim().toLowerCase()
+  let dec = decValid.includes(rawDec) ? rawDec : kind === 'image' ? 'int8' : 'int8:bf16'
+  if (kind === 'image') return dec
+  const rawPath = String(body.video_vae_decode ?? '').trim()
+  const hasExplicitPath = !!rawPath && rawPath.toLowerCase() !== 'auto'
+  if (hasExplicitPath) {
+    const abs = resolveModelPath(scan, ctx, rawPath, ['vae'])
+    const actual = fs.existsSync(abs) ? probeVideoVaeDtype(abs) : videoVaeKindByPath(abs)
+    if (actual === 'float' && dec !== 'fp16') dec = 'fp16'
+    else if (actual === 'int8' && dec === 'fp16') dec = 'int8:bf16'
+  } else if (dec !== 'fp16') {
+    // Tela 对非 fp16 解码量化会自动选 int8 VAE；若本机没有 int8 文件但有 fp16，回退 fp16 避免找不到权重
+    const int8Abs = findModelFile(scan, ctx.modelsDir, 'minimax_h3_video_vae_int8_convrot.safetensors', ctx.extraDirs)
+    const fp16Abs = findModelFile(scan, ctx.modelsDir, 'minimax_h3_video_vae_fp16.safetensors', ctx.extraDirs)
+    if (!fs.existsSync(int8Abs) && fs.existsSync(fp16Abs)) dec = 'fp16'
+  }
+  return dec
+}
+
+function pushQuant(args: string[], body: Record<string, unknown>, scan: TelaScan | null, ctx: CompileCtx, ckpt: string, kind: 'video' | 'image' | 'swap'): void {
   const cfg = ctx.config
   const lowCkpt = ckpt.toLowerCase()
   const autoDit = /int4|w4a|nvfp4/.test(lowCkpt) ? (/nvfp4/.test(lowCkpt) ? 'nvfp4' : (/w4a8/.test(lowCkpt) ? 'w4a8' : 'w4a8')) : /bf16/.test(lowCkpt) ? 'bf16' : 'int8'
@@ -282,15 +510,11 @@ function pushQuant(args: string[], body: Record<string, unknown>, ctx: CompileCt
   if (dit) args.push('--quant', `dit=${dit}`)
   const attn = String(body.attn_quant ?? '').trim().toLowerCase()
   if (['fp4', 'fp8', 'int8'].includes(attn)) args.push('--quant', `attn=${attn}`)
-  const decValid = ['int8', 'int8:bf16', 'int4', 'fp16']
-  const rawDec = String(body.vae_dec_quant ?? cfg.vae_video_dec_quant ?? '').trim().toLowerCase()
-  const dec = decValid.includes(rawDec) ? rawDec : 'int8'
-  if (kind !== 'image' || true) {
-    if (dec) args.push('--quant', `vae-video-dec=${dec}`)
-  }
+  const dec = resolveVideoDecQuant(body, cfg, scan, ctx, kind)
+  args.push('--quant', `vae-video-dec=${dec}`)
   const enc = String(body.vae_enc_quant ?? '').trim().toLowerCase()
   if (enc === 'int8' || enc === 'fp16') args.push('--quant', `vae-video-enc=${enc}`)
-  const textQuant = String(body.text_quant ?? '').trim().toLowerCase()
+  const textQuant = String(body.text_quant ?? cfg.text_quant ?? '').trim().toLowerCase()
   if (['auto', 'int8', 'int4', 'w4a8', 'w4a16', 'nvfp4', 'nvfp4a8', 'bf16'].includes(textQuant)) args.push('--quant', `text=${textQuant}`)
 }
 
@@ -339,14 +563,38 @@ function pushSampling(args: string[], body: Record<string, unknown>, kind: 'vide
     if (sp === 'off' || sp === 'none') args.push('--spectral', 'off')
     else args.push('--spectral', sp.startsWith('speed') || sp.startsWith('on') ? sp : `on:${sp}`)
   }
+  const pushSparkTunables = (): void => {
+    if (body.spark_tau !== undefined) {
+      const v = Number(body.spark_tau)
+      if (Number.isFinite(v) && v > 0) pushFlag(args, '--spark-tau', fmt(v))
+    }
+    if (body.spark_warmup !== undefined) {
+      const v = Number(body.spark_warmup)
+      if (Number.isFinite(v) && v >= 0 && v <= 1) pushFlag(args, '--spark-warmup', fmt(v))
+    }
+    if (body.spark_min_rows !== undefined) {
+      const v = Number(body.spark_min_rows)
+      if (Number.isFinite(v) && v > 0) pushFlag(args, '--spark-min-rows', String(Math.round(v)))
+    }
+    if (body.spark_topk !== undefined) {
+      const v = Number(body.spark_topk)
+      if (Number.isFinite(v) && v > 0 && v <= 1) pushFlag(args, '--spark-topk', fmt(v))
+    }
+  }
   if (body.spark_mode !== undefined && String(body.spark_mode) !== '') {
     const sm = String(body.spark_mode).trim().toLowerCase()
     if (sm === 'off') args.push('--spark', 'off')
-    else if (sm === 'on' || sm === 'auto') args.push('--spark', 'on')
+    else if (sm === 'on' || sm === 'auto') {
+      args.push('--spark', 'on')
+      pushSparkTunables()
+    }
   } else if (kind !== 'image') {
     // 与 Studio 一致：vram_policy=quality 时默认不强行开 spark，其余档位默认开
     const policy = String(config?.vram_policy || 'auto').toLowerCase()
-    if (policy !== 'quality') args.push('--spark', 'on')
+    if (policy !== 'quality') {
+      args.push('--spark', 'on')
+      pushSparkTunables()
+    }
   }
 }
 
@@ -450,16 +698,78 @@ function pushVideoCodecFlags(args: string[], ctx: CompileCtx): void {
   else if (codec === 'h264_nvenc') args.push('--video-preset', 'p4')
 }
 
-function pushOutput(args: string[], ctx: CompileCtx, outPath: string, promptPath: string, preview: { on: boolean; fps?: number }): void {
+function pushOutput(args: string[], ctx: CompileCtx, outPath: string, promptPath: string, preview: { on: boolean; fps?: number }, extra: string[] = []): void {
   if (preview.on) args.push('--preview', `on:fps=${Math.max(1, Math.round(preview.fps || 24))}`)
   else args.push('--preview', 'off')
   pushFlag(args, '--prompt', `@${promptPath}`)
+  if (extra.length) args.push(...extra)
   args.push('-o', outPath)
 }
 
 export interface CompiledPlan {
   cmd: string[]
   effective: Record<string, unknown>
+  /** 同分辨率双阶段接力第二段（一采 --stop-after-step 输出 latent，二采 --canvas + --resume-step 续跑） */
+  dualPass?: { cmd: string[]; latentPath: string }
+  notes?: string[]
+}
+
+function truthyFlag(v: unknown): boolean {
+  return v === true || String(v ?? '').trim().toLowerCase() === 'true' || String(v ?? '').trim() === '1'
+}
+
+interface DualPassSpec {
+  splitStep: number
+  totalSteps: number
+  pass2Sampler: string
+  pass2Spark: 'on' | 'off'
+  pass2Lora: string
+  pass2LoraStrength: number
+}
+
+function resolveDualPass(raw: Record<string, unknown>, sampling: Record<string, unknown>, mainLora: string): DualPassSpec | null {
+  if (!truthyFlag(raw.dual_pass_enabled)) return null
+  const submode = String(raw.video_submode || 'standard').toLowerCase()
+  if (!['standard', 'multiref', 'fl2va', ''].includes(submode)) {
+    throw new Error(`同分辨率双阶段接力不支持当前模式（${submode}）；仅支持常规 / 多图参考 / 首尾帧，分镜、局部重绘、配音、延长与分镜队列请关闭双采`)
+  }
+  if (String(raw.dwd_adapter || '').trim()) throw new Error('同分辨率双阶段接力不能与 DWD 适配器同时开启，请关闭其中一项')
+  const lu = String(raw.latent_upscaler || '').trim().toLowerCase()
+  if (lu && lu !== 'off' && lu !== 'none') throw new Error('同分辨率双阶段接力不能与潜空间二采（latent-upscaler）同时开启')
+  const spectral = String(raw.spectral || '').trim().toLowerCase()
+  if (spectral && spectral !== 'off' && spectral !== 'none') throw new Error('同分辨率双阶段接力不能与 spectral/speed 同时开启，请把 Spectral 设为 off')
+  const cn = String(raw.controlnet || '').trim().toLowerCase()
+  if (cn && cn !== 'off' && cn !== 'none') throw new Error('同分辨率双阶段接力不能与结构控制（ControlNet）同时开启')
+  if (String(raw.ref_tokens || '').trim().toLowerCase().startsWith('pcrg')) {
+    throw new Error('同分辨率双阶段接力不支持 ref-tokens pcrg，请改用 full / codec 或关闭')
+  }
+
+  const knots = String(sampling.knots || '').trim()
+  let totalSteps = 0
+  if (knots) {
+    const parts = knots.split(',').map((s) => s.trim()).filter(Boolean)
+    totalSteps = Math.max(0, parts.length - 1)
+  } else {
+    totalSteps = Math.round(num(sampling.steps))
+  }
+  if (totalSteps < 2) throw new Error('同分辨率双阶段接力至少需要 2 个采样步数（请检查 Steps / Sigmas）')
+
+  const splitRaw = num(raw.dual_pass_split_step)
+  const splitStep = splitRaw > 0 ? Math.round(splitRaw) : Math.max(1, totalSteps - 2)
+  if (splitStep < 1 || splitStep >= totalSteps) {
+    throw new Error(`双阶段切分步数必须在 1..${totalSteps - 1} 之间（当前 ${splitStep}；总步数 ${totalSteps}）`)
+  }
+
+  const pass2Sampler = String(raw.dual_pass_sampler || '').trim().toLowerCase() || 'euler'
+  const pass2Spark: 'on' | 'off' = String(raw.dual_pass_spark_mode || 'off').trim().toLowerCase() === 'on' ? 'on' : 'off'
+  const loraRaw = String(raw.dual_pass_lora ?? '').trim()
+  const low = loraRaw.toLowerCase()
+  const pass2Lora = !loraRaw || low === 'same' || low === 'auto' ? mainLora : low === 'none' ? '' : loraRaw
+  const strengthNum = Number(raw.dual_pass_lora_strength)
+  const hasStrength = raw.dual_pass_lora_strength !== undefined && raw.dual_pass_lora_strength !== null && raw.dual_pass_lora_strength !== ''
+  const pass2LoraStrength = hasStrength && Number.isFinite(strengthNum) ? strengthNum : 1
+
+  return { splitStep, totalSteps, pass2Sampler, pass2Spark, pass2Lora, pass2LoraStrength }
 }
 
 export function compileVideoPlan(body: TelaVideoRequest, ctx: CompileCtx): CompiledPlan {
@@ -473,110 +783,205 @@ export function compileVideoPlan(body: TelaVideoRequest, ctx: CompileCtx): Compi
   const reqLora = String(raw.lora ?? 'none')
   const lora = reqLora === '' || reqLora === 'auto' ? resolveAutoLora(scan, 'auto', ckpt, preferRole, ctx.modelsDir, ctx.extraDirs) : resolveAutoLora(scan, reqLora, ckpt, preferRole, ctx.modelsDir, ctx.extraDirs)
 
-  const args: string[] = [ctx.telaExe, 'render']
-  args.push('--checkpoint', ckpt.replace(/\\/g, '/'))
-  const imageRole = inferCkptRole(ckpt) === 'image'
-  if (imageRole) {
-    const iv = raw.image_vae ? resolveRef(scan, ctx, String(raw.image_vae)).replace(/\\/g, '/') : 'auto'
-    args.push('--image-vae', iv)
-  }
-  pushQuant(args, raw, ctx, ckpt, submode === 'inpaint' ? 'image' : 'video')
-  pushLoras(args, scan, ctx, raw, lora, raw.lora_strength)
-  pushGlobalTuning(args, raw, ctx)
-  // 采样参数缺省时按加速 LoRA 路线补齐（pika 8step = euler/8；无 LoRA = euler/25），避免引擎按 25 步跑加速权重
-  {
-    const loraLow = lora.toLowerCase()
-    const sampling: Record<string, unknown> = { ...raw }
-    if (num(sampling.steps) <= 0 && !String(sampling.knots || '').trim()) {
-      if (/pika/.test(loraLow)) sampling.steps = /8step|8_step|turbo_8/.test(loraLow) ? 8 : 6
-      else if (/lightx2v/.test(loraLow)) sampling.steps = /4step/.test(loraLow) ? 4 : 8
-      else if (/anyflow2|dwd/.test(loraLow)) sampling.steps = 4
-      else if (!lora) sampling.steps = 25
+  const pushHead = (target: string[]): void => {
+    target.push('--checkpoint', ckpt.replace(/\\/g, '/'))
+    pushTextEncoder(target, raw, scan, ctx, 'video')
+    pushModelPaths(target, raw, scan, ctx, 'video')
+    const imageRole = inferCkptRole(ckpt) === 'image'
+    if (imageRole) {
+      const iv = raw.image_vae ? resolveRef(scan, ctx, String(raw.image_vae)).replace(/\\/g, '/') : 'auto'
+      target.push('--image-vae', iv)
     }
-    const sp = String(sampling.sampler || 'auto').trim().toLowerCase()
-    if (!sp || sp === 'auto') sampling.sampler = 'euler'
-    pushSampling(args, sampling, 'video', ctx.config)
+    pushQuant(target, raw, scan, ctx, ckpt, submode === 'inpaint' ? 'image' : 'video')
   }
 
+  // 采样参数缺省时按加速 LoRA 路线补齐（pika 8step = euler/8；无 LoRA = euler/25），避免引擎按 25 步跑加速权重
+  const sampling: Record<string, unknown> = { ...raw }
+  const loraLow = lora.toLowerCase()
+  if (num(sampling.steps) <= 0 && !String(sampling.knots || '').trim()) {
+    if (/pika/.test(loraLow)) sampling.steps = /8step|8_step|turbo_8/.test(loraLow) ? 8 : 6
+    else if (/lightx2v/.test(loraLow)) sampling.steps = /4step/.test(loraLow) ? 4 : 8
+    else if (/anyflow2|dwd/.test(loraLow)) sampling.steps = 4
+    else if (!lora) sampling.steps = 25
+  }
+  const sp = String(sampling.sampler || 'auto').trim().toLowerCase()
+  if (!sp || sp === 'auto') sampling.sampler = 'euler'
+  const dual = resolveDualPass(raw, sampling, lora)
+
   const size = resolveVideoSize(String(body.aspect || '16:9'), String(body.mp || '0.98'), String(raw.size || ''))
-  args.push('--size', size)
   const seconds = Number(body.seconds) || 5
   const frames = secondsToH3Frames(seconds)
-  args.push('--frames', String(frames))
   const audioArg = (() => {
     const am = String(body.audio_mode || (submode === 'inpaint' ? 'none' : 'generate'))
     if (am === 'custom_file') return body.audio_file || 'generate'
     if (am === 'off' || am === 'none') return 'none'
     return am
   })()
-  args.push('--audio', audioArg)
-  args.push('--crf', String(Math.max(0, Math.min(51, Math.round(num(raw.crf ?? 16))))))
-  args.push('--pix-fmt', String(raw.pix_fmt || 'yuv420p'))
-  pushVideoCodecFlags(args, ctx)
-  args.push('--seed', String(Number.isFinite(Number(body.seed)) ? Math.round(Number(body.seed)) : -1))
 
-  if (Number(body.cfg || 1) > 1 && body.prompt_neg) args.push('--prompt-neg', `@${ctx.tempDir}/neg.txt`)
+  const pushCore = (target: string[]): void => {
+    target.push('--size', size)
+    target.push('--frames', String(frames))
+    target.push('--audio', audioArg)
+    target.push('--crf', String(Math.max(0, Math.min(51, Math.round(num(raw.crf ?? 16))))))
+    target.push('--pix-fmt', String(raw.pix_fmt || 'yuv420p'))
+    pushVideoCodecFlags(target, ctx)
+    target.push('--seed', String(Number.isFinite(Number(body.seed)) ? Math.round(Number(body.seed)) : -1))
 
-  // 参考素材
-  const refItems = Array.isArray(body.ref_items)
-    ? body.ref_items.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
-    : []
-  const pushRef = (p: string): void => {
-    const t = p.trim()
-    if (t) args.push('--ref', t)
+    if (Number(body.cfg || 1) > 1 && body.prompt_neg) target.push('--prompt-neg', `@${ctx.tempDir}/neg.txt`)
+
+    // 参考素材
+    const refItems = Array.isArray(body.ref_items)
+      ? body.ref_items.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+      : []
+    const pushRef = (p: string): void => {
+      const t = p.trim()
+      if (t) target.push('--ref', t)
+    }
+    if (submode === 'dub') {
+      if (body.dub_video) target.push('--dub', String(body.dub_video))
+    } else if (submode === 'extend') {
+      if (body.extend_clip) {
+        let spec = String(body.extend_clip)
+        if (Number(body.extend_frames) > 0) spec += `:${Math.round(Number(body.extend_frames))}`
+        if (body.extend_at !== undefined && Number(body.extend_at) >= 0) spec += `:at=${Math.round(Number(body.extend_at))}`
+        if (body.extend_no_audio) spec += ':no-audio'
+        if (body.extend_soft) spec += ':soft'
+        target.push('--extend', spec)
+      }
+    } else if (submode === 'fl2va') {
+      if (body.first_frame) target.push('--first-frame', String(body.first_frame))
+      if (body.last_frame) target.push('--last-frame', String(body.last_frame))
+      for (const r of refItems) pushRef(r)
+    } else if (submode === 'inpaint') {
+      if (body.canvas_path) target.push('--canvas', String(body.canvas_path))
+      if (body.mask_path) {
+        let ms = String(body.mask_path)
+        if (body.mask_invert) ms += ':invert'
+        if (Number(body.mask_grow) > 0) ms += `:grow=${Math.round(Number(body.mask_grow))}`
+        if (Number(body.mask_feather) > 0) ms += `:feather=${Math.round(Number(body.mask_feather))}`
+        target.push('--mask', ms)
+      }
+      if (raw.denoise !== undefined) target.push('--denoise', fmt(Math.max(0.01, Math.min(1, Number(raw.denoise)))))
+      if (raw.diff_diffusion) target.push('--diff-diffusion', String(raw.diff_diffusion))
+      if (raw.facefix) target.push('--facefix')
+      for (const r of refItems) pushRef(r)
+      if (body.ref_image && !refItems.length) pushRef(String(body.ref_image))
+    } else if (submode === 'shots') {
+      for (const r of refItems) pushRef(r)
+      if (body.ref_image && !refItems.length) pushRef(String(body.ref_image))
+      if (body.first_frame) target.push('--first-frame', String(body.first_frame))
+      if (body.last_frame) target.push('--last-frame', String(body.last_frame))
+      const shotsPath = path.join(ctx.tempDir, 'shots.json')
+      fs.writeFileSync(shotsPath, JSON.stringify(body.shots ?? [], null, 2), 'utf8')
+      target.push('--shots', `@${shotsPath}`)
+    } else {
+      // standard / multiref
+      for (const r of refItems) pushRef(r)
+      if (!refItems.length && body.ref_image) pushRef(String(body.ref_image))
+      // Studio 的 multiref 分支会显式下发首尾帧；直连链路不能丢（软首帧仍由 extra_args 追加）
+      if (body.first_frame) target.push('--first-frame', String(body.first_frame))
+      if (body.last_frame) target.push('--last-frame', String(body.last_frame))
+    }
   }
-  if (submode === 'dub') {
-    if (body.dub_video) args.push('--dub', String(body.dub_video))
-  } else if (submode === 'extend') {
-    if (body.extend_clip) {
-      let spec = String(body.extend_clip)
-      if (Number(body.extend_frames) > 0) spec += `:${Math.round(Number(body.extend_frames))}`
-      if (body.extend_at !== undefined && Number(body.extend_at) >= 0) spec += `:at=${Math.round(Number(body.extend_at))}`
-      if (body.extend_no_audio) spec += ':no-audio'
-      if (body.extend_soft) spec += ':soft'
-      args.push('--extend', spec)
+
+  if (!dual) {
+    const args: string[] = [ctx.telaExe, 'render']
+    pushHead(args)
+    pushLoras(args, scan, ctx, raw, lora, raw.lora_strength)
+    pushGlobalTuning(args, raw, ctx, true)
+    pushSampling(args, sampling, 'video', ctx.config)
+    pushCore(args)
+    pushAdvanced(args, raw, scan, ctx)
+    const notes: string[] = []
+    const metaMode = pushMetadataMode(args, raw, ctx, 'video', notes)
+    pushOutput(args, ctx, ctx.outPath, ctx.promptPath, previewOpts(ctx))
+    return {
+      cmd: args,
+      effective: { checkpoint: ckpt, lora, size, frames, submode, metadata_mode: metaMode },
+      ...(notes.length ? { notes } : {})
     }
-  } else if (submode === 'fl2va') {
-    if (body.first_frame) args.push('--first-frame', String(body.first_frame))
-    if (body.last_frame) args.push('--last-frame', String(body.last_frame))
-    for (const r of refItems) pushRef(r)
-  } else if (submode === 'inpaint') {
-    if (body.canvas_path) args.push('--canvas', String(body.canvas_path))
-    if (body.mask_path) {
-      let ms = String(body.mask_path)
-      if (body.mask_invert) ms += ':invert'
-      if (Number(body.mask_grow) > 0) ms += `:grow=${Math.round(Number(body.mask_grow))}`
-      if (Number(body.mask_feather) > 0) ms += `:feather=${Math.round(Number(body.mask_feather))}`
-      args.push('--mask', ms)
-    }
-    if (raw.denoise !== undefined) args.push('--denoise', fmt(Math.max(0.01, Math.min(1, Number(raw.denoise)))))
-    if (raw.diff_diffusion) args.push('--diff-diffusion', String(raw.diff_diffusion))
-    if (raw.facefix) args.push('--facefix')
-    for (const r of refItems) pushRef(r)
-    if (body.ref_image && !refItems.length) pushRef(String(body.ref_image))
-  } else if (submode === 'shots') {
-    for (const r of refItems) pushRef(r)
-    if (body.ref_image && !refItems.length) pushRef(String(body.ref_image))
-    if (body.first_frame) args.push('--first-frame', String(body.first_frame))
-    if (body.last_frame) args.push('--last-frame', String(body.last_frame))
-    const shotsPath = path.join(ctx.tempDir, 'shots.json')
-    fs.writeFileSync(shotsPath, JSON.stringify(body.shots ?? [], null, 2), 'utf8')
-    args.push('--shots', `@${shotsPath}`)
-    if (body.shots_follow_first === false) {
-      // 引擎逐镜继承首镜参数为默认；关闭时按镜独立档位，由各镜自带字段
-    }
-  } else {
-    // standard / multiref
-    for (const r of refItems) pushRef(r)
-    if (!refItems.length && body.ref_image) pushRef(String(body.ref_image))
-    // Studio 的 multiref 分支会显式下发首尾帧；直连链路不能丢（软首帧仍由 extra_args 追加）
-    if (body.first_frame) args.push('--first-frame', String(body.first_frame))
-    if (body.last_frame) args.push('--last-frame', String(body.last_frame))
   }
 
-  pushAdvanced(args, raw, scan, ctx)
-  pushOutput(args, ctx, ctx.outPath, ctx.promptPath, previewOpts(ctx))
-  return { cmd: args, effective: { checkpoint: ckpt, lora, size, frames, submode } }
+  // 同分辨率双阶段接力：两段都必须单段直出（Tela 的 stop-after-step / resume-step 不支持分窗）
+  const latentPath = path.join(ctx.tempDir, 'dual_pass1.safetensors')
+  const preview = previewOpts(ctx)
+  const notes: string[] = []
+  const pass1Body: Record<string, unknown> = { ...raw, window_mode: 'off' }
+  const pass1Args: string[] = [ctx.telaExe, 'render']
+  pushHead(pass1Args)
+  pushLoras(pass1Args, scan, ctx, pass1Body, lora, raw.lora_strength)
+  // 一采不解码（stop-after-step 只落 latent），无需为 VAE 解码预留 2GB 显存，避免 12GB 卡被迫分窗
+  pushGlobalTuning(pass1Args, pass1Body, ctx, false)
+  pushSampling(pass1Args, sampling, 'video', ctx.config)
+  pushCore(pass1Args)
+  pushAdvanced(pass1Args, raw, scan, ctx, { allowUpscaler: false })
+  const metaMode1 = pushMetadataMode(pass1Args, raw, ctx, 'video')
+  pushOutput(pass1Args, ctx, latentPath, ctx.promptPath, preview, ['--stop-after-step', String(dual.splitStep)])
+
+  // 二采：只挂选定的单 LoRA（留空沿用一采主 LoRA / none 不挂），关掉 step-cache/ref-cache 与分窗
+  const pass2Body: Record<string, unknown> = {
+    ...raw,
+    window_mode: 'off',
+    step_cache: 'off',
+    step_cache_thresh: undefined,
+    step_cache_alpha: undefined,
+    reuse: undefined,
+    reuse_blocks: undefined,
+    reuse_anchor: undefined,
+    reuse_schedule: undefined,
+    ref_cache: undefined,
+    lora2: '',
+    extra_loras: [],
+    spark_mode: dual.pass2Spark,
+    window_frames: undefined,
+    window_overlap: undefined,
+    window_rope: undefined,
+    window_blend: undefined
+  }
+  const sampling2: Record<string, unknown> = {
+    ...sampling,
+    sampler: dual.pass2Sampler,
+    spark_mode: dual.pass2Spark,
+    spectral: undefined
+  }
+  const pass2Args: string[] = [ctx.telaExe, 'render']
+  pushHead(pass2Args)
+  pushLoras(pass2Args, scan, ctx, pass2Body, dual.pass2Lora, dual.pass2LoraStrength)
+  pushGlobalTuning(pass2Args, pass2Body, ctx, true)
+  pushSampling(pass2Args, sampling2, 'video', ctx.config)
+  pushCore(pass2Args)
+  pushAdvanced(pass2Args, raw, scan, ctx)
+  const metaMode2 = pushMetadataMode(pass2Args, raw, ctx, 'video', notes)
+  pushOutput(pass2Args, ctx, ctx.outPath, ctx.promptPath, preview, [
+    '--canvas',
+    latentPath,
+    '--resume-step',
+    String(dual.splitStep),
+    '--denoise',
+    '1.0'
+  ])
+
+  return {
+    cmd: pass1Args,
+    dualPass: { cmd: pass2Args, latentPath },
+    effective: {
+      checkpoint: ckpt,
+      lora,
+      size,
+      frames,
+      submode,
+      metadata_mode: metaMode2 || metaMode1,
+      dual_pass: {
+        split_step: dual.splitStep,
+        total_steps: dual.totalSteps,
+        pass2_sampler: dual.pass2Sampler,
+        pass2_lora: dual.pass2Lora || 'none',
+        pass2_lora_strength: dual.pass2LoraStrength,
+        pass2_spark: dual.pass2Spark
+      }
+    },
+    ...(notes.length ? { notes } : {})
+  }
 }
 
 export function compileImagePlan(body: TelaImageRequest, ctx: CompileCtx): CompiledPlan {
@@ -589,12 +994,18 @@ export function compileImagePlan(body: TelaImageRequest, ctx: CompileCtx): Compi
   const lora = resolveAutoLora(scan, String(raw.lora ?? 'none'), ckpt, preferRole, ctx.modelsDir, ctx.extraDirs)
   const args: string[] = [ctx.telaExe, 'render']
   args.push('--checkpoint', ckpt.replace(/\\/g, '/'))
+  pushTextEncoder(args, raw, scan, ctx, 'image')
+  pushModelPaths(args, raw, scan, ctx, 'image')
   if (inferCkptRole(ckpt) === 'image') {
     args.push('--image-vae', raw.image_vae ? resolveRef(scan, ctx, String(raw.image_vae)).replace(/\\/g, '/') : 'auto')
   }
-  pushQuant(args, raw, ctx, ckpt, 'image')
+  if (raw.snapback) {
+    const sb = String(raw.snapback).trim().toLowerCase()
+    if (sb === 'on' || sb === 'off') args.push('--snapback', sb)
+  }
+  pushQuant(args, raw, scan, ctx, ckpt, 'image')
   pushLoras(args, scan, ctx, raw, lora, raw.lora_strength)
-  pushGlobalTuning(args, raw, ctx)
+  pushGlobalTuning(args, raw, ctx, false)
   pushSampling(args, raw, 'image', ctx.config)
   const size = resolveImageSize(String(body.megapixels || '4mp'), String(body.aspect || '16:9'), String(raw.size || ''))
   args.push('--size', size)
@@ -639,10 +1050,12 @@ export function compileSwapPlan(body: TelaSwapRequest, ctx: CompileCtx): Compile
   const lora = isRemake ? '' : resolveAutoLora(scan, String(raw.lora ?? 'auto'), ckpt, 'ref2va', ctx.modelsDir, ctx.extraDirs)
   const args: string[] = [ctx.telaExe, 'render']
   args.push('--checkpoint', ckpt.replace(/\\/g, '/'))
+  pushTextEncoder(args, raw, scan, ctx, 'swap')
+  pushModelPaths(args, raw, scan, ctx, 'swap')
   if (raw.image_vae) args.push('--image-vae', resolveRef(scan, ctx, String(raw.image_vae)).replace(/\\/g, '/'))
-  pushQuant(args, raw, ctx, ckpt, 'swap')
+  pushQuant(args, raw, scan, ctx, ckpt, 'swap')
   pushLoras(args, scan, ctx, raw, lora, raw.lora_strength)
-  pushGlobalTuning(args, isRemake ? { ...raw, step_cache: undefined } : raw, ctx)
+  pushGlobalTuning(args, isRemake ? { ...raw, step_cache: undefined } : raw, ctx, true)
   if (isRemake) {
     // Viggle Remake 固定 euler + cfg1 + 专用 sigma 曲线；步数/采样器/频谱不跟普通 H3 走
     args.push('--sampler', 'euler', '--cfg', '1.0')
@@ -736,8 +1149,14 @@ export function compileSwapPlan(body: TelaSwapRequest, ctx: CompileCtx): Compile
     // full 以外的 codec/pcrg 由下方通用参数处理
   }
   pushAdvanced(args, raw, scan, ctx)
+  const notes: string[] = []
+  const metaMode = pushMetadataMode(args, raw, ctx, 'swap', notes)
   pushOutput(args, ctx, ctx.outPath, ctx.promptPath, previewOpts(ctx))
-  return { cmd: args, effective: { checkpoint: ckpt, lora, size, frames, swap_engine: engine } }
+  return {
+    cmd: args,
+    effective: { checkpoint: ckpt, lora, size, frames, swap_engine: engine, metadata_mode: metaMode },
+    ...(notes.length ? { notes } : {})
+  }
 }
 
 export function compileUpscalePlan(body: TelaUpscaleRequest, ctx: CompileCtx): CompiledPlan {
@@ -762,14 +1181,7 @@ export function compileUpscalePlan(body: TelaUpscaleRequest, ctx: CompileCtx): C
     const cfg = ctx.config
     const spill = String(cfg.spill_dir || ctx.spillDir || '').trim()
     if (spill) args.push('--spill-dir', spill)
-    if (raw.vram_budget) args.push('--vram-budget', String(raw.vram_budget))
-    else {
-      const vbm = String(cfg.vram_budget_mode || '').toLowerCase()
-      if (vbm && vbm !== 'unlimited' && vbm !== 'auto') {
-        const gb = Number(cfg.vram_budget_custom_gb)
-        if (gb > 0) args.push('--vram-budget', `${fmt(gb)}gb`)
-      }
-    }
+    pushVramBudget(args, raw, ctx, true)
     const glText = String(raw.gpu_limit ?? cfg.gpu_limit ?? '').trim().toLowerCase()
     if (glText && glText !== 'off' && glText !== 'auto' && glText !== '0' && Number(glText.replace('%', '')) > 0) {
       args.push('--gpu-limit', glText)

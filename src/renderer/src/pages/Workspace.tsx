@@ -11,9 +11,11 @@ import { CanvasLogsPanel } from './SettingsTelaExtras'
 import { NodeCard, KIND_META, type CanvasNodeData, type NodeKind } from '../components/canvas/CanvasNode'
 import { NodePanel } from '../components/canvas/NodePanel'
 import { ShortcutsPanel } from '../components/canvas/ShortcutsPanel'
+import { SponsorDialog } from '../components/SponsorDialog'
 import { EffectsPanel } from '../components/canvas/EffectsPanel'
 import { QueueDrawer } from '../components/canvas/QueueDrawer'
 import { CanvasMiniMap } from '../components/canvas/CanvasMiniMap'
+import FlowCanvas, { type FlowCanvasHandle } from '../components/canvas/FlowCanvas'
 import { useAnimatedPresence } from '../lib/useAnimatedPresence'
 import { buildVisionPrefix } from '../components/canvas/presets'
 import { defaultImageData, defaultVideoData } from '../components/ParamPanels'
@@ -277,14 +279,43 @@ export default function Workspace({
   const projectId = useApp((s) => s.currentProjectId)
   const projects = useApp((s) => s.projects)
   const assets = useApp((s) => s.assets)
+  const missingAssets = useApp((s) => s.missingAssets)
   const refreshAssets = useApp((s) => s.refreshAssets)
   const toast = useApp((s) => s.toast)
   const project = projects.find((p) => p.id === projectId)
+  const missingSet = useMemo(
+    () => new Set((missingAssets ?? []).map((p) => p.toLowerCase())),
+    [missingAssets]
+  )
+  const isAssetMissing = (p?: string): boolean => !!p && missingSet.has(p.toLowerCase())
+  /** 节点引用的参考资产（refs/refPick/mentions/compare）中已失效的数量 */
+  const nodeMissingRefCount = (n: CanvasNodeData): number => {
+    if (missingSet.size === 0) return 0
+    const refs: Array<string | undefined> = [
+      ...(n.refs ?? []),
+      ...(n.refPick ?? []),
+      ...((n.mentions ?? []).map((m) => m.path).filter(Boolean) as string[]),
+      n.compare?.a,
+      n.compare?.b
+    ]
+    const seen = new Set<string>()
+    for (const p of refs) {
+      if (!p) continue
+      const key = p.toLowerCase()
+      if (seen.has(key) || key === (n.assetPath ?? '').toLowerCase()) continue
+      if (missingSet.has(key)) seen.add(key)
+    }
+    return seen.size
+  }
 
   const [nodes, setNodes] = useState<CanvasNodeData[]>([])
   const [previews, setPreviews] = useState<Record<string, string>>({})
   const [edges, setEdges] = useState<Edge[]>([])
   const [view, setView] = useState({ x: 0, y: 0, k: 1 })
+  /** 主画布固定使用 React Flow 实现，旧版画布已停用，不再提供回退切换 */
+  const flowMode = true
+  const [sponsorOpen, setSponsorOpen] = useState(false)
+  const flowRef = useRef<FlowCanvasHandle>(null)
   const [selected, setSelected] = useState<string | null>(null)
   /** 拖过节点的这一下不要再被当成点击：浏览器 pointerup 之后还会补一个 click，会把刚收起的卡片又弹出来 */
   const suppressClickRef = useRef(false)
@@ -296,7 +327,7 @@ export default function Workspace({
   /** 画布左下角日志面板展开态 */
   const [logsOpen, setLogsOpen] = useState(false)
   /** 画布左下角画布地图（缩略导航）展开态 */
-  const [mapOpen, setMapOpen] = useState(false)
+  const [mapOpen, setMapOpen] = useState(flowMode)
   /** 日志/地图关闭时保留到收起动画结束再卸载（否则内容瞬间消失，看不到关闭动画） */
   const logsShown = useAnimatedPresence(logsOpen, 290)
   const mapShown = useAnimatedPresence(mapOpen, 210)
@@ -386,6 +417,18 @@ export default function Workspace({
   /** 提交请求在途中的节点 id：防同一节点连点并发起第二个任务 */
   const submittingRef = useRef<Set<string>>(new Set())
   const stateRef = useRef({ nodes, edges, view })
+  // React Flow 自己维护视口；把当前视口同步回旧逻辑读取的 stateRef，派发/粘贴/聚焦都用最新视图
+  if (flowMode && flowRef.current) {
+    stateRef.current = { nodes, edges, view: flowRef.current.getViewport() }
+  } else {
+    stateRef.current = { nodes, edges, view }
+  }
+  /** 修改视口的统一入口：React Flow 模式下要同步驱动节点实例，旧模式只改旧画布 */
+  const applyViewport = useCallback((next: { x: number; y: number; k: number }, duration = 0): void => {
+    stateRef.current = { ...stateRef.current, view: next }
+    setView(next)
+    if (flowMode) flowRef.current?.setViewport(next, { duration })
+  }, [flowMode])
   const historyRef = useRef<{ past: Array<{ nodes: CanvasNodeData[]; edges: Edge[] }>; future: Array<{ nodes: CanvasNodeData[]; edges: Edge[] }> }>({
     past: [],
     future: []
@@ -1515,6 +1558,44 @@ export default function Workspace({
     })
   }
 
+  /** React Flow 连线落下：沿用旧画布的连线语义（资源节点→生成节点=input，其余=lineage）与环路保护 */
+  const connectFlow = (from: string, to: string): void => {
+    if (!from || !to || from === to) return
+    const fromNode = stateRef.current.nodes.find((n) => n.id === from)
+    const targetNode = stateRef.current.nodes.find((n) => n.id === to)
+    if (!fromNode || !targetNode) return
+    if (stateRef.current.edges.some((x) => x.from === to && x.to === from)) {
+      toast('已存在反向连线，会形成环路，已阻止', 'warn')
+      return
+    }
+    if (stateRef.current.edges.some((x) => x.from === from && x.to === to)) {
+      toast('这两个节点已经连过了', 'warn')
+      return
+    }
+    // 对比节点第一次接进素材：按这份素材的比例定节点尺寸，免得竖屏内容被默认框裁掉
+    if (targetNode.kind === 'compare' && fromNode.assetPath) {
+      const inCount = stateRef.current.edges.filter((x) => x.to === to).length
+      const cmp = targetNode.compare ?? {}
+      if (inCount === 0 && !cmp.a && !cmp.b) {
+        void probeMediaSize(fromNode.assetPath).then((s) => {
+          if (!s) return
+          const fit = fitNodeSize(s.w, s.h)
+          patchNode(to, { w: fit.w, h: fit.h })
+        })
+      }
+    }
+    const isInput = resourceKindOf(fromNode) !== null
+    pushHistory()
+    setEdges((prev) => {
+      if (prev.some((x) => x.from === from && x.to === to)) return prev
+      const next: Edge[] = [...prev, { id: uid('e'), from, to, kind: isInput ? 'input' : 'lineage' }]
+      stateRef.current = { ...stateRef.current, edges: next }
+      persist(stateRef.current.nodes, next, stateRef.current.view)
+      return next
+    })
+    toast(isInput ? '已连接（参考输入）' : '已连接（生成谱系）', 'ok')
+  }
+
   /* ---------- 节点操作 ---------- */
   const spawn = (
     kind: NodeKind,
@@ -1523,9 +1604,10 @@ export default function Workspace({
   ): CanvasNodeData => {
     const rect = areaRef.current?.getBoundingClientRect()
     const cascade = (nodes.length % 6) * 46
+    const curView = stateRef.current.view
     const pos = at ?? {
-      x: ((rect?.width ?? 900) / 2 - view.x) / view.k - 160 + cascade,
-      y: ((rect?.height ?? 700) / 2 - view.y) / view.k - 120 + cascade
+      x: ((rect?.width ?? 900) / 2 - curView.x) / curView.k - 160 + cascade,
+      y: ((rect?.height ?? 700) / 2 - curView.y) / curView.k - 120 + cascade
     }
     const c = config?.comfy
     const seq = nextSeq(nodes)
@@ -1560,6 +1642,7 @@ export default function Workspace({
     }
     pushHistory()
     commit((l) => [...l, base])
+    setMultiSelected(new Set())
     setSelected(base.id)
     setAddMenu(null)
 
@@ -1632,14 +1715,15 @@ export default function Workspace({
     setDropHot(false)
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
+    const curView = stateRef.current.view
     const dropAt = (dx = 0, dy = 0): { x: number; y: number } => ({
-      x: (e.clientX - rect.left - view.x) / view.k + dx,
-      y: (e.clientY - rect.top - view.y) / view.k + dy
+      x: (e.clientX - rect.left - curView.x) / curView.k + dx,
+      y: (e.clientY - rect.top - curView.y) / curView.k + dy
     })
 
     // 落在已有的对比节点上 → 填进 A/B，不再新建节点（标题也算命中区）
-    const wx = (e.clientX - rect.left - view.x) / view.k
-    const wy = (e.clientY - rect.top - view.y) / view.k
+    const wx = (e.clientX - rect.left - curView.x) / curView.k
+    const wy = (e.clientY - rect.top - curView.y) / curView.k
     const hitCompare = nodes.find(
       (n) => n.kind === 'compare' && wx >= n.x && wx <= n.x + n.w && wy >= n.y - 28 && wy <= n.y + (n.h || n.w * RATIO('compare'))
     )
@@ -1816,6 +1900,7 @@ export default function Workspace({
       return next
     })
     commit((l) => l.filter((n) => n.id !== id))
+    setMultiSelected(new Set())
     setSelected(null)
   }
 
@@ -1835,6 +1920,7 @@ export default function Workspace({
       progress: 0
     }
     commit((l) => [...l, copy])
+    setMultiSelected(new Set())
     setSelected(copy.id)
   }
 
@@ -2572,6 +2658,7 @@ export default function Workspace({
             const nextView = { x: nx, y: ny, k }
             stateRef.current = { ...stateRef.current, view: nextView }
             setView(nextView)
+            if (flowMode) flowRef.current?.setViewport(nextView, { duration: 0 })
             persist(nextNodes, nextEdges, nextView)
           }
           applied++
@@ -2629,6 +2716,7 @@ export default function Workspace({
           }
           stateRef.current = { ...stateRef.current, view: nextView }
           setView(nextView)
+          if (flowMode) flowRef.current?.setViewport(nextView, { duration: 0 })
           persist(stateRef.current.nodes, stateRef.current.edges, nextView)
           setSelected(target.id)
           applied++
@@ -2825,7 +2913,7 @@ export default function Workspace({
   /** 面板位置跟随画布：直接改 style，不触发 React 渲染，和画布动画同帧对齐 */
   useEffect(() => {
     const el = panelRef.current
-    if (!el) return
+    if (!el || flowMode) return
     const n = nodes.find((x) => x.id === selected)
     if (!n) return
     const cw = areaRef.current?.clientWidth ?? 1000
@@ -2842,7 +2930,7 @@ export default function Workspace({
 
   /** 节点自身的渲染高度变了（图片加载完、内容撑开）时也重贴一次卡片，别等状态变化 */
   useEffect(() => {
-    if (!selected) return
+    if (!selected || flowMode) return
     const area = areaRef.current
     const host = area?.querySelector(`[data-node-id="${selected}"]`) as HTMLElement | null
     const card = (host?.firstElementChild as HTMLElement | null) ?? host
@@ -2864,6 +2952,7 @@ export default function Workspace({
   /** 按给定 view 立刻把卡片贴到节点下方（纯算，不读 DOM）：缩放/平移/聚焦动画逐帧调用，
    *  避免「视口已经动了、卡片还停在上一帧」 */
   const placePanelAt = useCallback((v: { x: number; y: number; k: number }): void => {
+    if (flowMode) return
     const el = panelRef.current
     const id = panelSelRef.current
     if (!el || !id) return
@@ -2880,7 +2969,7 @@ export default function Workspace({
     const t = `${top}px`
     if (el.style.left !== l) el.style.left = l
     if (el.style.top !== t) el.style.top = t
-  }, [])
+  }, [flowMode])
 
   /** 面板内容高度实测（取可视高度：max-h 已经夹住，再拿 scrollHeight 会让聚焦把画布缩得过头）
    *  layout effect 保证绘制前就拿到真实高度，选中瞬间不会有错位帧 */
@@ -2899,6 +2988,14 @@ export default function Workspace({
    *  路径严格单调 —— 位置和缩放不会互相打架，绝不会出现中途回弹 */
   const animateView = (target: { x: number; y: number; k: number }, anchor?: { wx: number; wy: number }): void => {
     if (animRef.current) cancelAnimationFrame(animRef.current)
+    if (flowMode) {
+      // React Flow 自己跑视口过渡；面板由 FlowCanvas 的 onMove 回调逐帧贴边
+      stateRef.current = { ...stateRef.current, view: target }
+      setView(target)
+      flowRef.current?.setViewport(target, { duration: 260 })
+      persist(stateRef.current.nodes, stateRef.current.edges, target)
+      return
+    }
     const el = areaRef.current
     const cw = el?.clientWidth ?? 1200
     const ch = el?.clientHeight ?? 800
@@ -2942,7 +3039,8 @@ export default function Workspace({
    *  避免动画中途被重启造成顿挫 */
   useEffect(() => {
     focusAtRef.current = selected ? Date.now() : 0
-    if (!selected) return
+    // React Flow 预览风皮肤下面板固定在右侧，不再把画布缩放/平移到节点下方
+    if (!selected || flowMode) return
     const el = areaRef.current
     const n = stateRef.current.nodes.find((x) => x.id === selected)
     if (!el || !n) return
@@ -3115,6 +3213,14 @@ export default function Workspace({
     const rect = areaRef.current?.getBoundingClientRect()
     const px = (rect?.width ?? 900) / 2
     const py = (rect?.height ?? 700) / 2
+    if (flowMode) {
+      const cur = flowRef.current?.getViewport() ?? stateRef.current.view
+      const k = Math.min(2.2, Math.max(0.2, cur.k * factor))
+      const s = k / cur.k
+      applyViewport({ k, x: px - (px - cur.x) * s, y: py - (py - cur.y) * s }, 180)
+      persist(stateRef.current.nodes, stateRef.current.edges, { k, x: px - (px - cur.x) * s, y: py - (py - cur.y) * s })
+      return
+    }
     setView((v) => {
       const k = Math.min(2.2, Math.max(0.2, v.k * factor))
       const s = k / v.k
@@ -3129,8 +3235,7 @@ export default function Workspace({
     const rect = areaRef.current?.getBoundingClientRect()
     if (!rect) return
     if (!nodes.length) {
-      setView({ x: 0, y: 0, k: 1 })
-      stateRef.current = { ...stateRef.current, view: { x: 0, y: 0, k: 1 } }
+      applyViewport({ x: 0, y: 0, k: 1 }, 260)
       persist(nodes, edges, { x: 0, y: 0, k: 1 })
       return
     }
@@ -3147,9 +3252,8 @@ export default function Workspace({
       x: (rect.width - w * k) / 2 - (minX - pad) * k,
       y: (rect.height - h * k) / 2 - (minY - pad) * k
     }
-    setView(next)
+    applyViewport(next, 260)
     // P2-4：适应视口结果也要持久化
-    stateRef.current = { ...stateRef.current, view: next }
     persist(nodes, edges, next)
   }
 
@@ -3434,9 +3538,9 @@ export default function Workspace({
   if (!loaded) return <div className="p-6 text-[13px] text-dim">加载画布…</div>
 
   return (
-    <div className="relative flex h-full overflow-hidden bg-[#0b0d13] text-white">
+    <div className={`relative flex h-full overflow-hidden text-white ${flowMode ? 'flow-skin' : 'bg-[#0b0d13]'}`}>
       {/* 左栏 */}
-      <div className="flex w-[60px] shrink-0 flex-col border-r border-white/[0.05] bg-gradient-to-b from-[#10121a] to-[#0a0c11] px-2 pb-3">
+      <div className="flow-old-rail flex w-[60px] shrink-0 flex-col border-r border-white/[0.05] bg-gradient-to-b from-[#10121a] to-[#0a0c11] px-2 pb-3">
         <div className="mt-1 flex flex-col">
           {onOpenWorkbench ? (
             <button
@@ -3514,7 +3618,7 @@ export default function Workspace({
 
       {/* 主区 */}
       <div className="relative min-w-0 flex-1">
-        <div className="absolute inset-x-0 top-0 z-30 flex h-12 items-center justify-between px-3">
+        <div className="flow-old-topbar absolute inset-x-0 top-0 z-30 flex h-12 items-center justify-between px-3">
           <div className="flex items-center gap-2">
             <button className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[14px] text-white/85 hover:bg-white/5" onClick={onExit}>
               <Icon name="folder" size={14} className="text-white/50" />
@@ -3539,6 +3643,14 @@ export default function Workspace({
             </button>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              className="flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] text-white/55 hover:bg-white/8 hover:text-white"
+              onClick={() => setSponsorOpen(true)}
+              title="支持作者"
+            >
+              <Icon name="heart" size={13} />
+              支持作者
+            </button>
             <button
               className={`flex h-7 items-center gap-1 rounded-lg px-2 text-[12px] ${
                 queueOpen ? 'bg-white/12 text-white' : 'text-white/55 hover:bg-white/8 hover:text-white'
@@ -3566,25 +3678,108 @@ export default function Workspace({
         <div
           ref={areaRef}
           className={`canvas-dots absolute inset-x-0 bottom-0 top-12 overflow-hidden ${toolMode === 'pan' ? 'cursor-grab active:cursor-grabbing' : ''}`}
-          style={{
-            backgroundSize: `${26 * view.k}px ${26 * view.k}px`,
-            backgroundPosition: `${view.x}px ${view.y}px`
-          }}
-          onWheel={onWheel}
+          style={
+            flowMode
+              ? undefined
+              : {
+                  backgroundSize: `${26 * view.k}px ${26 * view.k}px`,
+                  backgroundPosition: `${view.x}px ${view.y}px`
+                }
+          }
+          onWheel={flowMode ? undefined : onWheel}
           onDragOver={onCanvasDragOver}
           onDragLeave={onCanvasDragLeave}
           onDrop={onCanvasDrop}
-          onPointerDown={(e) => (toolMode === 'pan' || e.button === 1 ? startPan(e) : startMarquee(e))}
-          onDoubleClick={(e) => {
-            const rect = areaRef.current?.getBoundingClientRect()
-            if (!rect) return
-            setAddMenu({ x: e.clientX, y: e.clientY })
-            setPendingPoint({
-              x: (e.clientX - rect.left - view.x) / view.k,
-              y: (e.clientY - rect.top - view.y) / view.k
-            })
-          }}
+          onPointerDown={flowMode ? undefined : (e) => (toolMode === 'pan' || e.button === 1 ? startPan(e) : startMarquee(e))}
+          onDoubleClick={
+            flowMode
+              ? undefined
+              : (e) => {
+                  const rect = areaRef.current?.getBoundingClientRect()
+                  if (!rect) return
+                  setAddMenu({ x: e.clientX, y: e.clientY })
+                  setPendingPoint({
+                    x: (e.clientX - rect.left - view.x) / view.k,
+                    y: (e.clientY - rect.top - view.y) / view.k
+                  })
+                }
+          }
         >
+          {flowMode ? (
+            <>
+              <FlowCanvas
+                ref={flowRef}
+                nodes={nodes}
+                edges={edges}
+                view={view}
+                selected={selected}
+                multiSelected={multiSelected}
+                previews={previews}
+                upByNode={upByNode}
+                missingSet={missingSet}
+                toolMode={toolMode}
+                onSelectionChange={(ids, primary) => {
+                  setMultiSelected(new Set(ids))
+                  setSelected(primary && ids.includes(primary) ? primary : ids.length === 1 ? ids[0] : null)
+                }}
+                onSelectGroup={(ids) => {
+                  setMultiSelected(new Set(ids))
+                  setSelected(null)
+                }}
+                onDelete={(id) => deleteNode(id)}
+                onEditText={(id) => setEditTextId(id)}
+                onFullscreen={(n) => {
+                  if (!n.assetPath) return
+                  setLightbox({ path: n.assetPath, name: n.assetName ?? `${KIND_META[n.kind].label} ${n.seq}` })
+                }}
+                onExtend={(n) => void extendFrom(n)}
+                onComparePick={(id, slot) => void pickCompareMedia(id, slot)}
+                onCompareZoom={(id) => setCmpZoom(id)}
+                onDragStart={pushHistory}
+                onMoveNodes={(updates) => {
+                  const map = new Map(updates.map((u) => [u.id, u]))
+                  commit((list) =>
+                    list.map((n) => {
+                      const u = map.get(n.id)
+                      return u && (u.x !== n.x || u.y !== n.y) ? { ...n, x: u.x, y: u.y } : n
+                    })
+                  )
+                }}
+                onConnect={connectFlow}
+                onRemoveEdge={(id) => {
+                  removeEdge(id)
+                  toast('已切断连线', 'ok')
+                }}
+                onLinkDrop={(from, side, clientX, clientY, world) => {
+                  setPendingPoint(world)
+                  setAddMenu({ x: clientX, y: clientY, link: { from, side } })
+                }}
+                onViewportMove={(vp) => {
+                  stateRef.current = { ...stateRef.current, view: vp }
+                  setView(vp)
+                  placePanelAt(vp)
+                }}
+                onViewportEnd={(vp) => {
+                  stateRef.current = { ...stateRef.current, view: vp }
+                  setView(vp)
+                  persist(stateRef.current.nodes, stateRef.current.edges, vp)
+                }}
+                onPaneDoubleClick={(clientX, clientY, world) => {
+                  setAddMenu({ x: clientX, y: clientY })
+                  setPendingPoint(world)
+                }}
+                onGroupRename={(gid, name) => commitGroupName(gid, name)}
+              />
+              {dropHot && (
+                <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-[#4df2c8]/55 bg-[#4df2c8]/[0.05]">
+                  <span className="rounded-md bg-black/60 px-3 py-1.5 text-[12px] text-[#8ef7dd]">
+                    松手就放进画布：图片 → 图片节点，视频 → 视频节点，素材按类型归类
+                  </span>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
           {dropHot && (
             <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-[#4df2c8]/55 bg-[#4df2c8]/[0.05]">
               <span className="rounded-md bg-black/60 px-3 py-1.5 text-[12px] text-[#8ef7dd]">
@@ -3745,6 +3940,8 @@ export default function Workspace({
                     multi={multiSelected.has(n.id)}
                     upstream={upstreamPaths}
                     preview={previews[n.id]}
+                    missing={isAssetMissing(n.assetPath)}
+                    missingRefs={nodeMissingRefCount(n)}
                     onSelect={(ev) => {
                       // 拖动结束后浏览器补发的 click 落在这里：吃掉这一下，卡片保持收起
                       if (suppressClickRef.current) {
@@ -3796,11 +3993,14 @@ export default function Workspace({
               />
             )}
           </div>
+            </>
+          )}
 
           {/* 控制面板：缩放层之外，1:1 像素渲染 */}
           {selectedNode && panelBase && (
             <NodePanel
               node={selectedNode}
+              inspector={flowMode}
               rootRef={panelRef}
               // 位置只给初值，之后由 effect 逐帧直写，避免 style 每帧变化触发整块面板重渲染
               style={panelStyle}
@@ -3841,13 +4041,18 @@ export default function Workspace({
           )}
         </div>
 
-        {/* 底部工具条 */}
-        <div className="absolute bottom-2 left-2 z-20 flex h-11 items-center gap-2">
+        {/* 底部工具条（旧版画布 / 旧布局） */}
+        {!flowMode && (
+        <div className="flow-old-toolbar absolute bottom-2 left-2 z-20 flex h-11 items-center gap-2">
           <button
             title="适应画布（显示全部节点）"
             className="group relative flex h-9 w-9 items-center justify-center rounded-xl text-white/55 transition-all hover:bg-white/[0.08] hover:text-white"
             onClick={() => {
               if (!nodes.length) return
+              if (flowMode) {
+                flowRef.current?.fitView()
+                return
+              }
               const minX = Math.min(...nodes.map((n) => n.x))
               const minY = Math.min(...nodes.map((n) => n.y))
               const maxX = Math.max(...nodes.map((n) => n.x + n.w))
@@ -3867,7 +4072,15 @@ export default function Workspace({
           <button
             title="重置视图（回到原点 100%）"
             className="group relative flex h-9 w-9 items-center justify-center rounded-xl text-white/55 transition-all hover:bg-white/[0.08] hover:text-white"
-            onClick={() => animateView({ x: 0, y: 0, k: 1 })}
+            onClick={() => {
+              if (flowMode) {
+                const reset = { x: 0, y: 0, k: 1 }
+                applyViewport(reset, 260)
+                persist(nodes, edges, reset)
+              } else {
+                animateView({ x: 0, y: 0, k: 1 })
+              }
+            }}
           >
             <Icon name="refresh" size={17} />
             <span className="ui-tool-tip pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-40 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0f1118]/95 px-2.5 py-1 text-[11px] text-white/85 shadow-xl backdrop-blur-md group-hover:block">重置视图（回到原点 100%）</span>
@@ -3910,10 +4123,11 @@ export default function Workspace({
             <span className="ui-tool-tip pointer-events-none absolute bottom-[calc(100%+8px)] left-1/2 z-40 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/10 bg-[#0f1118]/95 px-2.5 py-1 text-[11px] text-white/85 shadow-xl backdrop-blur-md group-hover:block">生成日志 · 展开 / 收起</span>
           </button>
         </div>
+        )}
 
         {/* 画布地图面板：锚在左下角工具条上方 */}
         {mapShown && (
-          <div className={`absolute bottom-16 left-2 z-30 ${mapOpen ? 'ui-map-in' : 'ui-map-out'}`}>
+          <div className={`flow-map-wrap absolute bottom-16 left-2 z-30 ${mapOpen ? 'ui-map-in' : 'ui-map-out'}`}>
             <CanvasMiniMap
               open={mapShown}
               nodes={nodes}
@@ -3927,8 +4141,7 @@ export default function Workspace({
                 const ch = el?.clientHeight ?? 800
                 const k = stateRef.current.view.k
                 const next = { x: cw / 2 - wx * k, y: ch / 2 - wy * k, k }
-                setView(next)
-                stateRef.current = { ...stateRef.current, view: next }
+                applyViewport(next)
                 persist(nodes, edges, next)
               }}
             />
@@ -3938,7 +4151,7 @@ export default function Workspace({
         {/* 日志抽屉：锚在左下角工具条上方，展开动画 */}
         <div
           data-panel="logs"
-          className={`absolute bottom-16 left-2 z-30 w-[460px] overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-b from-[#121522] to-[#0c0f16] shadow-2xl transition-[height,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          className={`flow-logs-wrap absolute bottom-16 left-2 z-30 w-[460px] overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-b from-[#121522] to-[#0c0f16] shadow-2xl transition-[height,transform,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
             logsOpen ? 'h-[340px] translate-y-0 opacity-100' : 'pointer-events-none h-0 translate-y-3 opacity-0'
           }`}
         >
@@ -3957,7 +4170,10 @@ export default function Workspace({
           onOpenSettings={onSettings}
           telaOnline={!!tela?.online}
           projectId={projectId}
+          shiftOrb={flowMode && !!selected}
         />
+
+        <SponsorDialog open={sponsorOpen} onClose={() => setSponsorOpen(false)} />
 
         {/* 节点设置卡的原生 select 统一自绘为带逐步展开/收缩动画的下拉 */}
         <AnimatedSelects />
@@ -4224,6 +4440,251 @@ export default function Workspace({
               )}
             </div>
           </div>
+        )}
+
+        {flowMode && (
+          <>
+            {/* 预览风画布顶栏：标题 + 节点统计 + 视图切换（保留队列 / 支持作者） */}
+            <div className="flow-topstrip">
+              <div className="flow-top-left">
+                <button className="flow-crumb-btn" onClick={onExit} title="返回首页">
+                  <Icon name="folder" size={12} />
+                  项目 / {project?.name ?? '未命名项目'}
+                </button>
+                <span className="flow-crumb-sep">/</span>
+                <span className="flow-canvas-title">主画布</span>
+                <span className="flow-canvas-sub">{nodes.length} 个节点 · {edges.length} 条连线</span>
+                <span className="flow-saved-chip">
+                  <Icon name="check" size={10} />
+                  已保存
+                </span>
+              </div>
+              <div className="flow-top-right">
+                <div className="flow-view-tabs">
+                  <span className="flow-view-tab active">画布</span>
+                  {onOpenWorkbench && (
+                    <button className="flow-view-tab" onClick={onOpenWorkbench} title="打开多分镜工作台（时间轴 · 分集 · 提示词）">
+                      多分镜工作台
+                    </button>
+                  )}
+                  <button
+                    className={`flow-view-tab${rail === 'library' ? ' active' : ''}`}
+                    onClick={() => setRail((p) => (p === 'library' ? 'none' : 'library'))}
+                  >
+                    素材库
+                  </button>
+                </div>
+                <button
+                  className={`flow-top-pill${queueOpen ? ' active' : ''}`}
+                  onClick={() => setQueueOpen((v) => !v)}
+                  title="Tela 队列：暂停 / 调序 / 清空"
+                >
+                  <Icon name="list" size={12} />
+                  队列
+                </button>
+                <button className="flow-sponsor-pill" onClick={() => setSponsorOpen(true)} title="支持作者">
+                  <Icon name="heart" size={12} />
+                  支持作者
+                </button>
+                {EDITOR_ENABLED && (
+                  <>
+                    <button className="flow-top-pill" onClick={() => setEditorOpen(true)}>
+                      <Icon name="scissors" size={12} />
+                      剪辑
+                    </button>
+                    <button className="flow-top-pill primary" onClick={() => setEditorOpen(true)}>
+                      <Icon name="download" size={12} />
+                      导出
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 左侧悬浮胶囊导航：与预览版一致，保留全部旧入口 */}
+            <div className="flow-rail" data-panel="flow-rail">
+              <button
+                className="flow-rail-btn primary"
+                title="添加节点"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect()
+                  setAddMenu({ x: r.right + 10, y: r.top })
+                }}
+              >
+                <Icon name="plus" size={16} />
+                <span className="flow-rail-tip">添加节点</span>
+              </button>
+              <div className="flow-rail-divider" />
+              <button
+                className={`flow-rail-btn${toolMode === 'select' ? ' active' : ''}`}
+                title="选择 (V)"
+                onClick={() => setToolMode('select')}
+              >
+                <Icon name="cursor" size={15} />
+                <span className="flow-rail-tip">选择 (V)</span>
+              </button>
+              <button
+                className={`flow-rail-btn${toolMode === 'pan' ? ' active' : ''}`}
+                title="抓手 (H)"
+                onClick={() => setToolMode('pan')}
+              >
+                <Icon name="hand" size={15} />
+                <span className="flow-rail-tip">抓手 (H)</span>
+              </button>
+              <button
+                className="flow-rail-btn"
+                title="适应画布（显示全部节点）"
+                onClick={() => {
+                  if (nodes.length) flowRef.current?.fitView()
+                }}
+              >
+                <Icon name="fit" size={15} />
+                <span className="flow-rail-tip">适应画布</span>
+              </button>
+              <div className="flow-rail-divider" />
+              <button
+                className={`flow-rail-btn${rail === 'nodes' ? ' active' : ''}`}
+                title="节点列表"
+                onClick={() => setRail((p) => (p === 'nodes' ? 'none' : 'nodes'))}
+              >
+                <Icon name="list" size={15} />
+                <span className="flow-rail-tip">节点列表</span>
+              </button>
+              <button
+                className={`flow-rail-btn${rail === 'assets' ? ' active' : ''}`}
+                title="素材广场"
+                onClick={() => setRail((p) => (p === 'assets' ? 'none' : 'assets'))}
+              >
+                <Icon name="image" size={15} />
+                <span className="flow-rail-tip">素材广场</span>
+              </button>
+              <button
+                className={`flow-rail-btn${rail === 'library' ? ' active' : ''}`}
+                title="资产库"
+                onClick={() => setRail((p) => (p === 'library' ? 'none' : 'library'))}
+              >
+                <Icon name="folder" size={15} />
+                <span className="flow-rail-tip">资产库</span>
+              </button>
+              <button
+                className={`flow-rail-btn${rail === 'all' ? ' active' : ''}`}
+                title="全部功能"
+                onClick={() => setRail((p) => (p === 'all' ? 'none' : 'all'))}
+              >
+                <Icon name="grid" size={15} />
+                <span className="flow-rail-tip">全部功能</span>
+              </button>
+              {onOpenWorkbench && (
+                <button className="flow-rail-btn" title="打开多分镜工作台（时间轴 · 分集 · 提示词）" onClick={onOpenWorkbench}>
+                  <Icon name="film" size={15} />
+                  <span className="flow-rail-tip">多分镜工作台</span>
+                </button>
+              )}
+              <div className="flow-rail-divider" />
+              <button className="flow-rail-btn" title="快捷键对照表（?）" onClick={() => setShowShortcuts(true)}>
+                <span className="flex h-[15px] w-[15px] items-center justify-center rounded-full border border-current text-[10px] leading-none">?</span>
+                <span className="flow-rail-tip">快捷键</span>
+              </button>
+              <button className="flow-rail-btn" title="设置" onClick={onSettings}>
+                <Icon name="settings" size={15} />
+                <span className="flow-rail-tip">设置</span>
+              </button>
+              <button className="flow-rail-btn" title="返回首页" onClick={onExit}>
+                <Icon name="home" size={15} />
+                <span className="flow-rail-tip">首页</span>
+              </button>
+            </div>
+
+            {/* 底部悬浮 dock：撤销/重做、选择/抓手、缩放、适配、重置、地图、日志、新节点 */}
+            <div className="flow-dock" data-panel="flow-dock">
+              <button className="flow-dock-btn" title="撤销 (Ctrl+Z)" onClick={undo}>
+                <Icon name="undo" size={14} />
+              </button>
+              <button className="flow-dock-btn" title="重做 (Ctrl+Shift+Z)" onClick={redo}>
+                <Icon name="redo" size={14} />
+              </button>
+              <span className="flow-dock-sep" />
+              <button
+                className={`flow-dock-btn${toolMode === 'select' ? ' active' : ''}`}
+                title="选择 (V)"
+                onClick={() => setToolMode('select')}
+              >
+                <Icon name="cursor" size={13} />
+                选择
+              </button>
+              <button
+                className={`flow-dock-btn${toolMode === 'pan' ? ' active' : ''}`}
+                title="抓手 (H)"
+                onClick={() => setToolMode('pan')}
+              >
+                <Icon name="hand" size={13} />
+                抓手
+              </button>
+              <span className="flow-dock-sep" />
+              <button className="flow-dock-btn" title="缩小 (Ctrl+-)" onClick={() => zoomStep(1 / 1.2)}>
+                −
+              </button>
+              <span className="flow-zoom-text">{Math.round(view.k * 100)}%</span>
+              <button className="flow-dock-btn" title="放大 (Ctrl+=)" onClick={() => zoomStep(1.2)}>
+                +
+              </button>
+              <button
+                className="flow-dock-btn"
+                title="适应画布（显示全部节点）"
+                onClick={() => {
+                  if (nodes.length) flowRef.current?.fitView()
+                }}
+              >
+                <Icon name="fit" size={14} />
+              </button>
+              <button
+                className="flow-dock-btn"
+                title="重置视图（回到原点 100%）"
+                onClick={() => {
+                  const reset = { x: 0, y: 0, k: 1 }
+                  applyViewport(reset, 260)
+                  persist(nodes, edges, reset)
+                }}
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+              <span className="flow-dock-sep" />
+              <button
+                data-panel="map-toggle"
+                className={`flow-dock-btn${mapOpen ? ' active' : ''}`}
+                title="画布地图（展开 / 收起）"
+                onClick={() => {
+                  setMapOpen((v) => !v)
+                  setLogsOpen(false)
+                }}
+              >
+                <Icon name="map" size={14} />
+              </button>
+              <button
+                data-panel="logs-toggle"
+                className={`flow-dock-btn${logsOpen ? ' active' : ''}`}
+                title="生成日志（展开 / 收起）"
+                onClick={() => {
+                  setLogsOpen((v) => !v)
+                  setMapOpen(false)
+                }}
+              >
+                <Icon name="logs" size={14} />
+              </button>
+              <span className="flow-dock-sep" />
+              <button
+                className="flow-dock-btn run"
+                title="添加新节点"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect()
+                  setAddMenu({ x: r.left - 90, y: r.top - 420 })
+                }}
+              >
+                <Icon name="plus" size={14} />
+                新节点
+              </button>
+            </div>
+          </>
         )}
 
       </div>

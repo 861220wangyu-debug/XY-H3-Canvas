@@ -579,7 +579,7 @@ export function TelaParams({
 
       {/* 常驻 4 项：模式 / 分辨率 / 比例 / 时长。其余全部收进下面的「更多参数」，默认折叠 */}
       <section className="rounded-md bg-white/[0.035] px-1.5 py-1.5">
-        <div className="grid grid-cols-4 gap-1.5">
+        <div className="keep-4 grid grid-cols-4 gap-1.5">
           <label className={LBL + ' col-span-2'}>
             模式
             <select

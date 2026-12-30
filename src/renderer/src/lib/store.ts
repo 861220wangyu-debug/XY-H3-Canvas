@@ -12,6 +12,8 @@ interface AppState {
   projects: Project[]
   currentProjectId: string | null
   assets: Asset[]
+  /** 原始文件已被删除的资产/引用路径（保留节点、连线和分镜结构，只做提示） */
+  missingAssets: string[]
   jobs: Job[]
   comfy: ComfyStatus | null
   tela: BackendStatus | null
@@ -42,6 +44,7 @@ export const useApp = create<AppState>((set, get) => ({
   projects: [],
   currentProjectId: null,
   assets: [],
+  missingAssets: [],
   jobs: [],
   comfy: null,
   tela: null,
@@ -97,15 +100,25 @@ export const useApp = create<AppState>((set, get) => ({
 
   selectProject: async (id) => {
     localStorage.setItem(LAST_PROJECT_KEY, id)
-    set({ currentProjectId: id, assets: [], jobs: [] })
+    set({ currentProjectId: id, assets: [], missingAssets: [], jobs: [] })
     await Promise.all([get().refreshAssets(), get().refreshJobs()])
   },
 
   refreshAssets: async () => {
     const id = get().currentProjectId
     if (!id) return
-    const assets = await window.api.asset.list(id)
-    set({ assets })
+    try {
+      const pruned = await window.api.asset.pruneMissing(id)
+      // 清理期间可能已切换项目，避免把旧项目的缺失清单写到新项目上
+      if (get().currentProjectId !== id) return
+      const assets = await window.api.asset.list(id)
+      if (get().currentProjectId !== id) return
+      set({ assets, missingAssets: pruned.missing || [] })
+    } catch {
+      const assets = await window.api.asset.list(id)
+      if (get().currentProjectId !== id) return
+      set({ assets })
+    }
   },
 
   refreshJobs: async () => {

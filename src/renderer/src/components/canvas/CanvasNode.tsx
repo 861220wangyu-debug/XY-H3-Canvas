@@ -107,6 +107,8 @@ function NodeCardBase({
   multi,
   upstream,
   preview,
+  missing,
+  missingRefs,
   onPointerDown,
   onSelect,
   onDelete,
@@ -115,7 +117,8 @@ function NodeCardBase({
   onCompareZoom,
   onEditText,
   onFullscreen,
-  onExtend
+  onExtend,
+  flowMode = false
 }: {
   node: CanvasNodeData
   selected: boolean
@@ -125,10 +128,16 @@ function NodeCardBase({
   upstream?: string[]
   /** Tela 生成中的实时预览帧（data:image/png;base64） */
   preview?: string
-  onPointerDown: (e: React.PointerEvent) => void
-  onSelect: (e?: React.MouseEvent) => void
+  /** 节点主资产原始文件已被删除：保留节点，只显示替换/重新生成提示 */
+  missing?: boolean
+  /** 节点引用的参考资产中已失效的数量（主资产还在时用于提示） */
+  missingRefs?: number
+  onPointerDown?: (e: React.PointerEvent) => void
+  onSelect?: (e?: React.MouseEvent) => void
   onDelete: () => void
-  onStartLink: (side: 'left' | 'right', e: React.PointerEvent) => void
+  onStartLink?: (side: 'left' | 'right', e: React.PointerEvent) => void
+  /** React Flow 宿主：定位交给节点层，不再使用旧画布的绝对坐标和自绘端口 */
+  flowMode?: boolean
   /** 卡片内文本过长时打开叠层大编辑器 */
   onEditText?: () => void
   /** 右下角全屏查看生成结果 */
@@ -183,8 +192,18 @@ function NodeCardBase({
   const ringR = Math.max(2, Math.min(9, Math.min(frameW, h) / 2 - 2))
 
   return (
-    <div style={{ left: node.x, top: node.y, width: frameW, zIndex: selected ? 40 : 10 + node.seq }} className="absolute">
-      <div className="group/title mb-1.5 flex h-[24px] cursor-move items-center gap-1.5 px-1" onPointerDown={onPointerDown}>
+    <div
+      style={
+        flowMode
+          ? { position: 'relative', width: frameW }
+          : { left: node.x, top: node.y, width: frameW, zIndex: selected ? 40 : 10 + node.seq }
+      }
+      className={flowMode ? 'h3-flow-cardwrap' : 'absolute'}
+    >
+      <div
+        className={`group/title mb-1.5 flex h-[24px] cursor-move items-center gap-1.5 px-1${flowMode ? ' h3-flow-head' : ''}`}
+        onPointerDown={flowMode ? undefined : onPointerDown}
+      >
         <Icon name={meta.icon} size={12} className="text-white/45" />
         <span className={`truncate text-[12px] ${node.alias ? 'text-white/55' : 'text-white/40'}`} title={node.alias}>
           {node.alias || `${meta.label} ${node.seq}`}
@@ -200,6 +219,14 @@ function NodeCardBase({
               : typeof node.genStepsTotal === 'number' && node.genStepsTotal > 0
                 ? ` · ${node.genStepsTotal}步`
                 : ''}
+          </span>
+        )}
+        {!!missingRefs && missingRefs > 0 && !missing && !isBusy && node.status !== 'error' && (
+          <span
+            className="ml-auto shrink-0 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300"
+            title={`有 ${missingRefs} 个参考资产原始文件已删除，需要替换或重新生成`}
+          >
+            引用资产已删除
           </span>
         )}
         {node.status === 'error' && (
@@ -230,9 +257,9 @@ function NodeCardBase({
           </span>
         )}
         <div
-          onPointerDown={onPointerDown}
-          onClick={onSelect}
-          className={`h-full w-full cursor-move overflow-hidden rounded-2xl border bg-[#0f1118] transition-[border-color,box-shadow] duration-200 ${
+          onPointerDown={flowMode ? undefined : onPointerDown}
+          onClick={flowMode ? undefined : onSelect}
+          className={`h-full w-full cursor-move overflow-hidden rounded-2xl border bg-[#0f1118] transition-[border-color,box-shadow] duration-200${flowMode ? ` h3-flow-card${selected ? ' is-selected' : multi ? ' is-multi' : ''}` : ''} ${
             selected
               ? 'border-white/90 shadow-[0_0_0_1px_rgba(255,255,255,.55),0_0_28px_rgba(139,108,255,.38)]'
               : multi
@@ -257,6 +284,14 @@ function NodeCardBase({
                 <span className="h-1 w-1 animate-pulse rounded-full bg-[#4df2c8]" />
                 TAEH3 实时预览
               </span>
+            </div>
+          ) : missing ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#1a1014] p-4 text-center">
+              <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-rose-400/30 bg-rose-400/10 text-rose-200">
+                <Icon name="alert" size={18} />
+              </span>
+              <div className="text-[12px] font-medium text-rose-100">资产已删除</div>
+              <div className="text-[10.5px] leading-relaxed text-rose-200/70">原始文件不存在，需要替换或重新生成</div>
             </div>
           ) : node.assetPath ? (
             node.kind === 'video' || /\.(mp4|mov|webm|mkv)$/i.test(node.assetPath) ? (
@@ -449,8 +484,12 @@ function NodeCardBase({
           )}
 
           {/* 连接点与外层同高，top-1/2 = 预览区垂直中心，与连线算法一致 */}
-        <Handle side="left" active={selected} onStart={(e) => onStartLink('left', e)} />
-        <Handle side="right" active={selected} onStart={(e) => onStartLink('right', e)} />
+        {!flowMode && (
+          <>
+            <Handle side="left" active={selected} onStart={(e) => onStartLink?.('left', e)} />
+            <Handle side="right" active={selected} onStart={(e) => onStartLink?.('right', e)} />
+          </>
+        )}
       </div>
 
       {/* 失败详情：后端原话（已由主进程压成一句人话）+ 可复制 */}
@@ -805,7 +844,15 @@ function CompareStage({
 /** memo：画布状态一变（拖动、进度、其它节点改参数）父级会重渲染全部节点；
  *  这里只按「节点数据/选中态/预览帧/上游路径」判断，没变的节点直接跳过。 */
 export const NodeCard = React.memo(NodeCardBase, (a, b) => {
-  if (a.node !== b.node || a.selected !== b.selected || a.multi !== b.multi || a.preview !== b.preview) return false
+  if (
+    a.node !== b.node ||
+    a.selected !== b.selected ||
+    a.multi !== b.multi ||
+    a.preview !== b.preview ||
+    a.missing !== b.missing ||
+    a.missingRefs !== b.missingRefs ||
+    a.flowMode !== b.flowMode
+  ) return false
   const ua = a.upstream ?? []
   const ub = b.upstream ?? []
   if (ua.length !== ub.length) return false

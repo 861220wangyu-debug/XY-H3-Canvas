@@ -655,5 +655,106 @@
    "mp": "0.98",
    "seconds": 5
   }
+ },
+ {
+  "id": "builtin_studio_align",
+  "name": "旧 Studio 对齐质量 (Singularity INT8 + Pika 8步)",
+  "short_name": "旧 Studio 对齐",
+  "short_sub": "Pika 8步 · yuv420p · 无附加 LoRA",
+  "builtin": true,
+  "badge": "画质对齐",
+  "source": "builtin",
+  "schema_version": 2,
+  "target_task": "video",
+  "category": "quality",
+  "recommended_vram_gb": 12,
+  "required_models": [
+   "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+   "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+   "pika_h3_flex_turbo_8step_hd_ref2va.safetensors"
+  ],
+  "scene_tags": [
+   "studio",
+   "quality",
+   "pika",
+   "8step",
+   "ref2va",
+   "yuv420p"
+  ],
+  "slots": {
+   "base": {
+    "target_task": "video",
+    "prefer_role": "ref2va",
+    "checkpoint": "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+    "dit_quant": "int8",
+    "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+   },
+   "sampling": {
+    "preset": "studio_align",
+    "sampler": "euler",
+    "steps": 8,
+    "cfg": 1,
+    "shift": "12/3",
+    "knots": "",
+    "spark_mode": "on",
+    "step_cache": "off",
+    "ref_cache": "auto",
+    "spectral": "speed"
+   },
+   "loras": {
+    "primary": "pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+    "primary_strength": 1,
+    "secondary": "",
+    "secondary_strength": 1,
+    "extra": []
+   },
+   "upscale": {
+    "latent": "off",
+    "pixel": "off"
+   },
+   "hardware": {
+    "vram_policy": "auto",
+    "refiner_residency": "auto",
+    "video_codec": "auto",
+    "audio_mode": "generate",
+    "metadata_mode": "embed"
+   },
+   "bonus": {
+    "pix_fmt": "yuv420p",
+    "vae_dec_quant": "int8:bf16",
+    "attn_quant": "auto",
+    "slg": ""
+   }
+  },
+  "desc": "按旧 Studio 清晰参考还原的质量基线：Singularity INT8 底座 + INT8 ConvRot 文本编码器 + Pika 8step@1.0 单 LoRA + Euler 8步 + yuv420p + int8:bf16 VAE 解码；关闭额外 LoRA、step-cache、SLG 与异常 attention 量化，refiner 交给引擎 auto。",
+  "params": {
+   "prefer_role": "ref2va",
+   "checkpoint": "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+   "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+   "dit_quant": "int8",
+   "vae_dec_quant": "int8:bf16",
+   "vae_enc_quant": "int8",
+   "lora": "pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+   "lora_strength": 1,
+   "lora2": "",
+   "extra_loras": [],
+   "sampler": "euler",
+   "steps": 8,
+   "cfg": 1,
+   "shift": "12/3",
+   "knots": "",
+   "spark_mode": "on",
+   "step_cache": "off",
+   "ref_cache": "auto",
+   "spectral": "speed",
+   "attn_quant": "auto",
+   "slg": "",
+   "pix_fmt": "yuv420p",
+   "crf": 16,
+   "refiner_residency": "auto",
+   "window_mode": "auto",
+   "audio_mode": "generate",
+   "metadata_mode": "embed"
+  }
  }
 ]

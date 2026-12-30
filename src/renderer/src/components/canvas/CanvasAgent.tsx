@@ -169,7 +169,8 @@ export function CanvasAgent({
   onApply,
   onOpenSettings,
   telaOnline,
-  projectId
+  projectId,
+  shiftOrb
 }: {
   nodes: CanvasNodeData[]
   edges: CanvasEdge[]
@@ -179,6 +180,8 @@ export function CanvasAgent({
   telaOnline: boolean
   /** 附件（剧本）按项目记录，切项目 / 重启都还在 */
   projectId?: string | null
+  /** 右侧节点 Inspector 打开时，粒子球与对话面板整体左移，避免盖住 Inspector */
+  shiftOrb?: boolean
 }): JSX.Element {
   const config = useApp((s) => s.config)
   const toast = useApp((s) => s.toast)
@@ -517,7 +520,7 @@ export function CanvasAgent({
   if (!shown) {
     return (
       <>
-        <AgentOrb onClick={openPanel} />
+        <AgentOrb onClick={openPanel} shifted={shiftOrb} />
         {dramaLayer}
         {dramaNoticeLayer}
       </>
@@ -527,12 +530,13 @@ export function CanvasAgent({
   return (
     <>
       {/* 收起动画进行中：粒子球先在原中心位置露出来，面板向它收缩 */}
-      {!open ? <AgentOrb onClick={openPanel} /> : null}
+      {!open ? <AgentOrb onClick={openPanel} shifted={shiftOrb} /> : null}
       {dramaNoticeLayer}
       <div
       className={`agent-panel ${open ? 'agent-panel-in' : 'agent-panel-out'} fixed bottom-6 right-6 z-[71] flex h-[600px] w-[424px] max-w-[94vw] flex-col overflow-hidden rounded-[22px] border bg-[#10121a]/95 shadow-[0_24px_80px_rgba(0,0,0,.6)] backdrop-blur-xl ${
         dragOver ? 'border-[#4DF2C8]/70 ring-2 ring-[#4DF2C8]/20' : 'border-white/10'
       }`}
+      style={shiftOrb ? { right: 452 } : undefined}
       onDragOver={(e) => {
         if (!e.dataTransfer.types.includes('Files')) return
         e.preventDefault()

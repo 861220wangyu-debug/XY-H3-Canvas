@@ -20,7 +20,7 @@ interface OrbDot {
  * 平时缓慢自转；鼠标移入/移动时，以指针位置为中心产生向外扩散的排斥波（粒子被推离指针，随后弹簧回位）。
  * 用 canvas 2D 绘制（约 120 个粒子，DPR 适配），不依赖 WebGL。
  */
-export function AgentOrb({ onClick }: { onClick: () => void }): JSX.Element {
+export function AgentOrb({ onClick, shifted }: { onClick: () => void; shifted?: boolean }): JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const stateRef = useRef({ px: 0, py: 0, inside: false, burst: 0 })
 
@@ -173,6 +173,7 @@ export function AgentOrb({ onClick }: { onClick: () => void }): JSX.Element {
       title="画布 Agent"
       aria-label="打开画布 Agent"
       className="fixed bottom-5 right-5 z-[70] flex h-16 w-16 cursor-pointer items-center justify-center overflow-visible rounded-full border-0 bg-transparent p-0 shadow-none backdrop-blur-none"
+      style={{ right: shifted ? 452 : undefined, transition: 'right 0.2s ease' }}
       onPointerEnter={(e) => setPointer(e, true)}
       onPointerMove={(e) => setPointer(e)}
       onPointerLeave={() => {

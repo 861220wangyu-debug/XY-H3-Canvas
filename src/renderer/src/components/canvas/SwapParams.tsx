@@ -376,6 +376,20 @@ export function SwapParams({
               ))}
             </select>
           </label>
+          <label className={LBL + ' col-span-3'} title="换用小 Qwen3-VL（2B/4B/8B）时，必须同时选择对应的 Plato Key 才能投影到 H3 的 5120 维">
+            小文本编码器投影（Plato Key）
+            <select className={SEL} value={String(rp.plato_key ?? '')} onChange={(e) => setRecipe('plato_key', e.target.value)}>
+              <option value="">不使用（32B 编码器默认）</option>
+              {String(rp.plato_key ?? '') && !(scan?.available_plato_keys ?? []).includes(String(rp.plato_key)) ? (
+                <option value={String(rp.plato_key)}>{String(rp.plato_key)}</option>
+              ) : null}
+              {(scan?.available_plato_keys ?? []).map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       </Section>
 

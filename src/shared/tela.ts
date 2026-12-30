@@ -31,6 +31,29 @@ export interface TelaVideoRequest {
   dwd_adapter?: string
   checkpoint?: string
   text_encoder?: string
+  /** 小文本编码器（2B/4B/8B Qwen3-VL）投影到 H3 5120 维的 Plato Key 权重 */
+  plato_key?: string
+  tokenizer?: string
+  /** 显式指定 3D 视频 VAE 编码器 / 解码器 / 音频 VAE 权重（留空走引擎默认） */
+  video_vae?: string
+  video_vae_decode?: string
+  audio_vae?: string
+  /** 参考 token 剪枝：full / codec / pcrg（含可选 :drop / :sigma） */
+  ref_tokens?: string
+  ref_vlm_drop?: string
+  /** Taylor 步缓存外推系数（step_cache 含 taylor 时生效，范围 [-1, 2]） */
+  step_cache_alpha?: number
+  swiglu_quant?: 'on' | 'off'
+  strict_fastpath?: 'on' | 'off'
+  reuse?: 'on' | 'off'
+  reuse_blocks?: number
+  reuse_anchor?: number
+  reuse_schedule?: 'adaptive' | 'flat'
+  /** 引导视频 / 全部参考图的像素预算（megapixels） */
+  guide_megapixels?: number
+  sheet_megapixels?: number
+  /** 元数据写出方式：embed（默认）/ sidecar（输出同名 .json）/ none */
+  metadata_mode?: 'embed' | 'sidecar' | 'none'
   ref_image?: string
   ref_items?: string[]
   first_frame?: string
@@ -94,6 +117,18 @@ export interface TelaVideoRequest {
   spectral?: string
   /** 潜空间放大精炼步数（latent_upscaler_steps）：1 | 2；0/缺省 = 引擎默认 */
   latent_upscaler_steps?: number
+  /** 同分辨率双阶段接力：一采 --stop-after-step 落 latent，二采 --canvas + --resume-step 续跑 */
+  dual_pass_enabled?: boolean
+  /** 切分步数（1..总步数-1；缺省/0 = 总步数-2） */
+  dual_pass_split_step?: number
+  /** 二采采样器（缺省 euler） */
+  dual_pass_sampler?: string
+  /** 二采 Spark：on | off（缺省 off） */
+  dual_pass_spark_mode?: string
+  /** 二采主 LoRA：留空沿用一采主 LoRA / none 不挂 / 其它文件切换 */
+  dual_pass_lora?: string
+  /** 二采主 LoRA 强度（不夹值） */
+  dual_pass_lora_strength?: number
 }
 
 export interface TelaImageRequest {
@@ -112,7 +147,11 @@ export interface TelaImageRequest {
   lora2_strength?: number
   checkpoint?: string
   text_encoder?: string
+  plato_key?: string
+  tokenizer?: string
   image_vae?: string
+  /** Ideogram 4.6 编辑时保留原图背景（on/off） */
+  snapback?: 'on' | 'off'
   dit_quant?: string
   attn_quant?: string
   cuda_graph?: string
@@ -192,6 +231,23 @@ export interface TelaSwapRequest {
   // ── 换人进阶（SwapGenReq 同名，做全了才不是「只显示名字」）──
   lora?: string
   lora_strength?: number
+  /** 小文本编码器 Plato Key 投影；显式 video/audio VAE 与 tokenizer 路径 */
+  plato_key?: string
+  tokenizer?: string
+  video_vae?: string
+  video_vae_decode?: string
+  audio_vae?: string
+  step_cache_thresh?: number
+  step_cache_alpha?: number
+  swiglu_quant?: 'on' | 'off'
+  strict_fastpath?: 'on' | 'off'
+  reuse?: 'on' | 'off'
+  reuse_blocks?: number
+  reuse_anchor?: number
+  reuse_schedule?: 'adaptive' | 'flat'
+  guide_megapixels?: number
+  sheet_megapixels?: number
+  metadata_mode?: 'embed' | 'sidecar' | 'none'
   audio_mode?: 'generate' | 'forced' | 'custom_file' | 'none' | 'auto'
   batch_seed_mode?: 'random' | 'increment' | 'same'
   refmods?: unknown[]
@@ -513,6 +569,8 @@ export interface TelaScan {
   available_latent_upscalers?: string[]
   available_controlnets?: string[]
   available_dials?: string[]
+  /** tela v0.5.26：Plato Key（小 Qwen3-VL 2B/4B/8B 投影到 H3 5120 维） */
+  available_plato_keys?: string[]
   ready_for_upscale?: boolean
   ready_for_latent_upscaler?: boolean
   ready_for_controlnet?: boolean

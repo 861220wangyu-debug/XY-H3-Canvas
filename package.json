@@ -1,7 +1,7 @@
 {
   "name": "h3-canvas",
   "productName": "H3-Canvas",
-  "version": "2.1.10",
+  "version": "3.0.0",
   "description": "H3-Canvas - 无限画布 AI 视频/图像创作工作台（本地 Tela 引擎驱动）",
   "main": "out/main/index.js",
   "private": true,
@@ -19,6 +19,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },
   "dependencies": {
+    "@xyflow/react": "^12.8.2",
     "three": "^0.170.0",
     "zustand": "^4.5.7"
   },

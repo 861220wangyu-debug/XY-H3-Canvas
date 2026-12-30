@@ -249,7 +249,9 @@ const api = {
     remove: (projectId: string, assetId: string): Promise<boolean> =>
       ipcRenderer.invoke(IPC.assetDelete, projectId, assetId),
     removeMany: (projectId: string, assetIds: string[]): Promise<{ removed: number; failed: Array<{ id: string; error: string }> }> =>
-      ipcRenderer.invoke(IPC.assetDeleteMany, projectId, assetIds)
+      ipcRenderer.invoke(IPC.assetDeleteMany, projectId, assetIds),
+    pruneMissing: (projectId: string): Promise<{ removed: number; missing: string[] }> =>
+      ipcRenderer.invoke(IPC.assetPruneMissing, projectId)
   },
   library: {
     list: (): Promise<LibraryItem[]> => ipcRenderer.invoke(IPC.libraryList),

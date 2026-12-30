@@ -22,6 +22,8 @@ const ATTN = ['auto', 'int8', 'fp8', 'fp4']
 const LORA_MODE = ['auto', 'fold', 'branch', 'ref']
 const DIFF = ['auto', 'on', 'off']
 const SEED_MODE = ['random', 'increment', 'same']
+/** Tela v0.5.26 全部 10 个 Flow-Matching 采样器（双采二段同样可选） */
+const DUAL_SAMPLERS = ['euler', 'lcm', 'piflow', 'res_2s', 'euler_ancestral', 'res_multistep', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde']
 
 /**
  * 专家模式参数（写到 node.tela.recipeParams，原样透传给 Tela）。
@@ -53,6 +55,27 @@ export function TelaExpert({
   const num = (key: string): string => (typeof rp[key] === 'number' ? String(rp[key]) : '')
   const bool = (key: string): boolean => rp[key] === true
 
+  // 同分辨率双阶段接力（Dual-Pass Handoff）：Tela v0.5.26 两段都要求单段直出
+  const dualEnabled = bool('dual_pass_enabled')
+  const dualSubmode = String(gen.submode || 'standard').toLowerCase()
+  const dualSubmodeBlocked = ['shots', 'inpaint', 'dub', 'extend'].includes(dualSubmode)
+  const dualConflicts = [
+    str('dwd_adapter').trim() ? 'DWD 适配器' : '',
+    str('spectral').trim() && !['off', 'none'].includes(str('spectral').trim().toLowerCase()) ? 'Spectral' : '',
+    str('latent_upscaler').trim() && !['off', 'none'].includes(str('latent_upscaler').trim().toLowerCase()) ? '潜空间二采' : '',
+    str('controlnet').trim() && !['off', 'none'].includes(str('controlnet').trim().toLowerCase()) ? 'ControlNet' : ''
+  ].filter(Boolean)
+  const dualBlocked = dualSubmodeBlocked || dualConflicts.length > 0
+  const dualTotalSteps = (() => {
+    const kn = String(rp.knots ?? '').trim()
+    if (kn) {
+      const parts = kn.split(',').map((s) => s.trim()).filter(Boolean)
+      return Math.max(0, parts.length - 1)
+    }
+    const st = Number(gen.steps ?? 0)
+    return Number.isFinite(st) && st > 0 ? Math.round(st) : 0
+  })()
+
   const label = 'space-y-0.5 text-[10px] text-white/40'
   const checkbox = (key: string, text: string, title?: string): JSX.Element => (
     <label className="flex items-center gap-1.5 pt-3 text-[10px] text-white/45" title={title}>
@@ -70,11 +93,11 @@ export function TelaExpert({
           e.stopPropagation()
           setOpen((v) => !v)
         }}
-        className="flex w-full items-center gap-2 text-left text-[10.5px] font-medium text-white/55 hover:text-white/80"
+        className="flex w-full items-start gap-2 text-left text-[10.5px] font-medium text-white/55 hover:text-white/80"
       >
-        <Icon name="chevron" size={11} className={`transition-transform ${open ? '' : '-rotate-90'}`} />
-        专家参数
-        <span className="font-normal text-white/30">
+        <Icon name="chevron" size={11} className={`mt-0.5 shrink-0 transition-transform ${open ? '' : '-rotate-90'}`} />
+        <span className="shrink-0 whitespace-nowrap">专家参数</span>
+        <span className="min-w-0 flex-1 font-normal leading-snug text-white/30">
           {isImage
             ? '模型 / VAE / 量化 / LoRA / 采样 / 超分，与 Tela 工作台图片专家一致'
             : '模型 / 量化 / Sigma / Spark / Cache / 长视频窗口，原样交给 Tela'}
@@ -147,6 +170,34 @@ export function TelaExpert({
                 </option>
               ))}
             </select>
+          </label>
+          <label className={label + ' col-span-4'} title="Plato Key：把 2B/4B/8B 的小 Qwen3-VL 编码器投影回 H3 的 5120 维；换小文本编码器时必须同时选对应 Plato Key（放 models/plato_keys）">
+            Plato Key（小文本编码器投影）
+            <select
+              className={SEL}
+              value={str('plato_key')}
+              title={str('plato_key') || '不使用（32B 编码器默认）'}
+              onChange={(e) => set('plato_key', e.target.value)}
+            >
+              <option value="">不使用（32B 编码器默认）</option>
+              {str('plato_key') && !(scan?.available_plato_keys ?? []).includes(str('plato_key')) ? (
+                <option value={str('plato_key')}>{str('plato_key')}</option>
+              ) : null}
+              {(scan?.available_plato_keys ?? []).map((v, i) => (
+                <option key={i} value={v}>
+                  {String(v)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className={label + ' col-span-2'} title="显式指定 Qwen2 Tokenizer 目录（含 tokenizer.json 或 vocab.json + merges.txt）；留空使用引擎内置">
+            Tokenizer 目录
+            <input
+              className={NUM}
+              value={str('tokenizer')}
+              placeholder="留空 = 内置 tokenizer"
+              onChange={(e) => set('tokenizer', e.target.value)}
+            />
           </label>
 
           {isImage ? (
@@ -300,6 +351,14 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
+              <label className={label} title="Ideogram 4.6 编辑时保留原图背景（on/off）；留空走引擎默认 on">
+                Snapback
+                <select className={SEL} value={str('snapback')} onChange={(e) => set('snapback', e.target.value)}>
+                  <option value="">默认</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
               <div className="col-span-2">{checkbox('facefix', '人脸精修 facefix', '需要局部重绘遮罩，静帧局部重绘模式下才生效')}</div>
 
               <label className={label + ' pt-2.5'} title="需 tela v0.5.19+ 且本地有超分权重（RelayVSR / SeedVR2）">
@@ -422,7 +481,49 @@ export function TelaExpert({
                   </span>
                 )}
               </label>
-              <label className={label}>
+              <label className={label} title="显式指定 3D 视频 VAE 编码器权重；留空走引擎默认 minimax_h3_video_vae_fp16">
+                视频 VAE 编码器
+                <select className={SEL} value={str('video_vae')} onChange={(e) => set('video_vae', e.target.value)}>
+                  <option value="">默认</option>
+                  {str('video_vae') && !(scan?.available_image_vaes ?? []).includes(str('video_vae')) ? (
+                    <option value={str('video_vae')}>{str('video_vae')}</option>
+                  ) : null}
+                  {(scan?.available_image_vaes ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label} title="显式指定仅解码阶段使用的 Video VAE；留空走引擎默认 int8 解码权重">
+                视频 VAE 解码器
+                <select className={SEL} value={str('video_vae_decode')} onChange={(e) => set('video_vae_decode', e.target.value)}>
+                  <option value="">默认</option>
+                  {str('video_vae_decode') && !(scan?.available_image_vaes ?? []).includes(str('video_vae_decode')) ? (
+                    <option value={str('video_vae_decode')}>{str('video_vae_decode')}</option>
+                  ) : null}
+                  {(scan?.available_image_vaes ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label} title="显式指定 BigVGAN 音频 VAE；留空走引擎默认 minimax_h3_audio_vae_fp32">
+                音频 VAE
+                <select className={SEL} value={str('audio_vae')} onChange={(e) => set('audio_vae', e.target.value)}>
+                  <option value="">默认</option>
+                  {str('audio_vae') && !(scan?.available_image_vaes ?? []).includes(str('audio_vae')) ? (
+                    <option value={str('audio_vae')}>{str('audio_vae')}</option>
+                  ) : null}
+                  {(scan?.available_image_vaes ?? []).map((v, i) => (
+                    <option key={i} value={v}>
+                      {String(v)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className={label} title="CUDA Graph 仅支持自动 / 显式开关">
                 CUDA Graph
                 <select className={SEL} value={str('cuda_graph') || 'auto'} onChange={(e) => set('cuda_graph', e.target.value)}>
                   {['auto', 'on', 'off'].map((v) => (
@@ -485,6 +586,78 @@ export function TelaExpert({
                   onChange={(e) => set('step_cache_thresh', Number(e.target.value))}
                 />
               </label>
+              {(str('step_cache') || '').includes('taylor') && (
+                <label className={label} title="Taylor 外推系数，范围 [-1, 2]；0 = 直接沿用上一步，负值更保守">
+                  Cache Alpha
+                  <input
+                    className={NUM}
+                    type="number"
+                    step={0.05}
+                    min={-1}
+                    max={2}
+                    value={num('step_cache_alpha')}
+                    placeholder="-0.15"
+                    onChange={(e) => set('step_cache_alpha', e.target.value === '' ? '' : Number(e.target.value))}
+                  />
+                </label>
+              )}
+              {/* 块级 KV 复用：Tela 0.5.26 新增 reuse / reuse-blocks / reuse-anchor / reuse-schedule */}
+              <label className={label} title="块级 KV 复用；on = 复用 60% 块并自动切 step-cache=reuse，off = 关闭">
+                块级复用 reuse
+                <select className={SEL} value={str('reuse')} onChange={(e) => set('reuse', e.target.value)}>
+                  <option value="">默认 off</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label className={label} title="复用块数（0..block_count）；> 0 会自动切 step-cache=reuse">
+                复用块数
+                <input
+                  className={NUM}
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={num('reuse_blocks')}
+                  placeholder="自动"
+                  onChange={(e) => set('reuse_blocks', e.target.value === '' ? '' : Number(e.target.value))}
+                />
+              </label>
+              <label className={label} title="从第 k 步才开始参与块级 KV 复用">
+                复用起始步
+                <input
+                  className={NUM}
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={num('reuse_anchor')}
+                  placeholder="0"
+                  onChange={(e) => set('reuse_anchor', e.target.value === '' ? '' : Number(e.target.value))}
+                />
+              </label>
+              <label className={label} title="flat 固定复用块数；adaptive 按 48% → 60% → 72% 递进">
+                复用调度
+                <select className={SEL} value={str('reuse_schedule')} onChange={(e) => set('reuse_schedule', e.target.value)}>
+                  <option value="">默认</option>
+                  <option value="flat">flat</option>
+                  <option value="adaptive">adaptive</option>
+                </select>
+              </label>
+              <label className={label} title="量化 DiT MLP 的融合 SwiGLU+量化核；off 切回 BF16 SwiGLU 再量化">
+                SwiGLU quant
+                <select className={SEL} value={str('swiglu_quant')} onChange={(e) => set('swiglu_quant', e.target.value)}>
+                  <option value="">默认 on</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label className={label} title="严格快速路径：内核或 CUDA Graph 无法启用时直接失败，而不是静默降级">
+                严格快速路径
+                <select className={SEL} value={str('strict_fastpath')} onChange={(e) => set('strict_fastpath', e.target.value)}>
+                  <option value="">默认 off</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
               <label
                 className={label}
                 title="Spectral 频谱轨迹缓存：on 需 v0.5.23+，speed 需 v0.5.24+；与续写、分窗、ControlNet、局部重绘、潜空间二采等存在硬互斥"
@@ -508,7 +681,7 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
-              <label className={label}>
+              <label className={label + ' col-span-2'}>
                 窗口帧 / 重叠
                 <span className="flex gap-1">
                   <input
@@ -550,7 +723,7 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
-              <label className={label}>
+              <label className={label + ' col-span-2'}>
                 CRF / 像素格式
                 <span className="flex gap-1">
                   <input className={NUM} type="number" value={num('crf')} placeholder="16" onChange={(e) => set('crf', Number(e.target.value))} />
@@ -623,6 +796,38 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
+              <label className={label} title="参考 token 剪枝：full 完整；codec 需配 CodecOPSD :ref LoRA；pcrg 免训练剪枝（与分窗/多视频部分互斥）">
+                参考 token 策略
+                <select className={SEL} value={str('ref_tokens') || 'full'} onChange={(e) => set('ref_tokens', e.target.value)}>
+                  <option value="full">full（完整）</option>
+                  <option value="codec">codec</option>
+                  <option value="pcrg">pcrg</option>
+                </select>
+              </label>
+              <label className={label} title="引导视频编码前的像素预算（MP），默认 0.23；仅影响 --ref 视频，单条 :Xmp 仍优先">
+                引导视频预算 MP
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.01}
+                  min={0.01}
+                  value={num('guide_megapixels')}
+                  placeholder="0.23"
+                  onChange={(e) => set('guide_megapixels', e.target.value === '' ? '' : Number(e.target.value))}
+                />
+              </label>
+              <label className={label} title="全部参考图的像素预算（MP），留空 = 跟随输出画幅；单张 :0.5mp / :max 仍优先">
+                参考图预算 MP
+                <input
+                  className={NUM}
+                  type="number"
+                  step={0.01}
+                  min={0.01}
+                  value={num('sheet_megapixels')}
+                  placeholder="跟随画幅"
+                  onChange={(e) => set('sheet_megapixels', e.target.value === '' ? '' : Number(e.target.value))}
+                />
+              </label>
 
               <label className={label}>
                 注意力量化
@@ -672,6 +877,95 @@ export function TelaExpert({
                 SLG
                 <input className={NUM} value={str('slg')} placeholder="留空 = 关闭" onChange={(e) => set('slg', e.target.value)} />
               </label>
+              <section className="col-span-4 rounded-lg border border-[#7c5cff]/25 bg-[#7c5cff]/[0.06] p-2">
+                <label className="flex cursor-pointer items-start gap-2 text-[10.5px] text-white/70" title="一采跑到第 k 步把 x0/audio_state 落成 latent，二采不重建画布、从同一 sigma 尾部续跑；两段都会强制单段直出（--window-frames 0）">
+                  <input
+                    type="checkbox"
+                    className={BOX + ' mt-0.5 shrink-0'}
+                    checked={dualEnabled}
+                    disabled={!dualEnabled && dualBlocked}
+                    onChange={(e) => {
+                      if (e.target.checked && dualBlocked) return
+                      set('dual_pass_enabled', e.target.checked)
+                    }}
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block">同分辨率双阶段接力（Dual-Pass）</span>
+                    <span className="mt-0.5 block text-[9px] leading-snug text-white/30">v0.5.26+ · --stop-after-step → --canvas + --resume-step</span>
+                  </span>
+                </label>
+                {dualBlocked && (
+                  <p className="mt-1 rounded bg-rose-400/10 px-1.5 py-1 text-[9px] leading-relaxed text-rose-200/85">
+                    {dualSubmodeBlocked
+                      ? `当前模式（${dualSubmode}）不支持双采：Tela 仅在常规 / 多图参考 / 首尾帧单段视频上支持 --stop-after-step；多分镜队列、局部重绘、配音、延长请关闭双采。`
+                      : `与 ${dualConflicts.join(' / ')} 互斥：请先关闭对应功能，或关闭双采。`}
+                  </p>
+                )}
+                {dualEnabled && (
+                  <>
+                    <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+                      <label className={label} title={`一采跑到第 k 步提前交棒（1..总步数-1）；留空自动取总步数-2${dualTotalSteps ? `，当前总步数 ${dualTotalSteps}` : ''}`}>
+                        切分步数 k
+                        <input
+                          className={NUM}
+                          type="number"
+                          min={1}
+                          max={dualTotalSteps > 1 ? dualTotalSteps - 1 : undefined}
+                          step={1}
+                          value={num('dual_pass_split_step')}
+                          placeholder={dualTotalSteps > 1 ? `自动（${Math.max(1, dualTotalSteps - 2)}）` : '自动（总步数-2）'}
+                          onChange={(e) => set('dual_pass_split_step', e.target.value === '' ? null : Number(e.target.value))}
+                        />
+                      </label>
+                      <label className={label} title="二采使用的采样器（缺省 euler）">
+                        二采采样器
+                        <select className={SEL} value={str('dual_pass_sampler') || 'euler'} onChange={(e) => set('dual_pass_sampler', e.target.value)}>
+                          {DUAL_SAMPLERS.map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={label} title="二采 Spark 模式；缺省 off 与 Studio 一致">
+                        二采 Spark
+                        <select className={SEL} value={str('dual_pass_spark_mode') || 'off'} onChange={(e) => set('dual_pass_spark_mode', e.target.value)}>
+                          <option value="off">off</option>
+                          <option value="on">on</option>
+                        </select>
+                      </label>
+                      <label className={label} title="二采只挂这一支 LoRA；强度不夹值，支持负数与超过 2">
+                        二采 LoRA 强度
+                        <LoraStrengthInput
+                          className={NUM}
+                          value={typeof rp['dual_pass_lora_strength'] === 'number' ? rp['dual_pass_lora_strength'] : 1}
+                          disabled={(str('dual_pass_lora') || '').toLowerCase() === 'none'}
+                          onChange={(v) => set('dual_pass_lora_strength', v)}
+                        />
+                      </label>
+                      <label className={label + ' col-span-4'} title="留空沿用一采主 LoRA；none = 二采裸跑不挂 LoRA；选文件 = 二采切换成该 LoRA（一采的副 LoRA/追加 LoRA 不会带入二采）">
+                        二采主 LoRA
+                        <select className={SEL} value={str('dual_pass_lora')} title={str('dual_pass_lora') || '沿用一采主 LoRA'} onChange={(e) => set('dual_pass_lora', e.target.value)}>
+                          <option value="">沿用一采主 LoRA</option>
+                          <option value="none">不使用 LoRA（裸跑）</option>
+                          {str('dual_pass_lora') && str('dual_pass_lora') !== 'none' && !(scan?.available_loras ?? []).includes(str('dual_pass_lora')) ? (
+                            <option value={str('dual_pass_lora')}>{str('dual_pass_lora')}</option>
+                          ) : null}
+                          {(scan?.available_loras ?? []).map((v, i) => (
+                            <option key={i} value={v}>
+                              {String(v)}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    <p className="mt-1 text-[9px] leading-relaxed text-white/35">
+                      两段同分辨率、不经过 VAE 来回；二采固定单段直出（自动关闭分窗、step-cache 与 ref-cache）。与 DWD、Spectral、潜空间二采、ControlNet、多图以外的多模式/分镜队列互斥；长片若依赖自动分窗请关闭双采。二采的像素超分（--upscaler）只挂在第二段。
+                    </p>
+                  </>
+                )}
+              </section>
+
               <label className="col-span-4 space-y-0.5 text-[10px] text-white/40">
                 额外 CLI 参数
                 <input

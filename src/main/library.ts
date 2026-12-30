@@ -134,6 +134,15 @@ export class LibraryStore {
     return { items, added, skipped }
   }
 
+  /** 移除全局素材库中托管文件已不存在的残留记录（不触碰用户的源文件） */
+  pruneMissing(): { removed: number } {
+    const before = this.items.length
+    this.items = this.items.filter((item) => !!item.filePath && fs.existsSync(item.filePath))
+    const removed = before - this.items.length
+    if (removed > 0) this.writeIndex()
+    return { removed }
+  }
+
   delete(ids: string[], deleteFiles = true): { removed: number; failed: Array<{ id: string; error: string }> } {
     const idSet = new Set(ids)
     const targets = this.items.filter((x) => idSet.has(x.id))

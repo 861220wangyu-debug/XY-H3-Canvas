@@ -26,3 +26,5 @@ vendor/director-desk/
 # 本地回滚备份与自动化验证脚本/截图
 _rollback/
 _verify/
+# 本地界面预览草稿
+preview/

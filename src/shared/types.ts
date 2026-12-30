@@ -459,6 +459,8 @@ export interface AppConfig {
   outputDir?: string
   /** 删除资产库条目时是否同步删除本地文件；默认关闭，避免误删原文件 */
   syncLocalAssets: boolean
+  /** 资产原始文件不存在时，自动清理资产库失效残留（不删画布节点/连线/分镜结构，只提示替换或重新生成）；默认开启 */
+  autoCleanMissingAssets?: boolean
   /** ffmpeg 路径（剪辑导出用） */
   ffmpegPath?: string
   /** 用户上传的自定义工作流 */
@@ -507,6 +509,8 @@ export interface LibraryItem {
 export interface Project {
   id: string
   name: string
+  /** 磁盘目录名：跟随画布项目名称生成（中文可见，重名自动加序号） */
+  dir?: string
   coverAssetId?: string
   createdAt: number
   updatedAt: number

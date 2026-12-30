@@ -29,7 +29,8 @@ export function useThumbUrl(filePath: string | undefined, size: number): string 
       .thumb(filePath, size)
       .then((r) => {
         if (!alive) return
-        const u = r?.path ? assetUrl(r.path) : assetUrl(filePath)
+        // 源文件已丢失/解码失败（ok=false 或空路径）：留空占位，不再回退原图去打 404
+        const u = r?.ok === false || !r?.path ? '' : assetUrl(r.path)
         cache.set(key, u)
         setUrl(u)
       })

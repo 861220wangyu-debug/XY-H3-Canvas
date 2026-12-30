@@ -126,7 +126,8 @@ function NodePanelInner({
   onClose,
   upstreamNodes,
   onReorderUpstream,
-  onImportLocal
+  onImportLocal,
+  inspector = false
 }: {
   node: CanvasNodeData
   style: React.CSSProperties
@@ -142,13 +143,15 @@ function NodePanelInner({
   onReorderUpstream?: (orderedIds: string[]) => void
   /** 「素材导入 → 本地文件」：打开系统选文件并存为节点内容 */
   onImportLocal?: () => void
+  /** React Flow 模式：固定在右侧的预览风 Inspector（不再跟随节点定位） */
+  inspector?: boolean
 }): JSX.Element {
   const toast = useApp((s) => s.toast)
   return (
     <div
       data-panel="node"
       ref={rootRef}
-      style={style}
+      style={inspector ? undefined : style}
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
@@ -157,7 +160,9 @@ function NodePanelInner({
        * 画布容器是 overflow-hidden：不加 max-h 的话 03/04/05 区和「开始换人」按钮直接被裁掉，
        * 看起来像「选项根本没做」。这里让面板自己滚，画布不跟着滚。
        */
-      className="absolute z-[55] max-h-[calc(100vh-210px)] w-[660px] overflow-y-auto rounded-[22px] border border-white/10 bg-[#0f1118] p-3.5 shadow-[0_24px_70px_rgba(0,0,0,.55)] backdrop-blur-xl"
+      className={`absolute z-[55] overflow-y-auto rounded-[22px] border border-white/10 bg-[#0f1118] p-3.5 shadow-[0_24px_70px_rgba(0,0,0,.55)] backdrop-blur-xl ${
+        inspector ? 'flow-inspector' : 'max-h-[calc(100vh-210px)] w-[660px]'
+      }`}
     >
       {node.kind === 'director' ? (
         <div className="px-2 py-6 text-center text-[12px] text-white/35">该节点类型已移除</div>
@@ -851,7 +856,7 @@ function GeneratePanel({
         aria-hidden={!visionOpen}
       >
         <div className="min-h-0 overflow-hidden">
-          <div className="grid grid-cols-3 gap-1.5 pb-1 pt-0.5">
+          <div className="keep-3 grid grid-cols-3 gap-1.5 pb-1 pt-0.5">
           <PillSelect icon="image" label="风格" options={GROUP_STYLE} value={node.vision?.style} onPick={(v) => setVision('style', v)} />
           <PillSelect icon="sparkle" label="配色" options={GROUP_COLOR} value={node.vision?.color} onPick={(v) => setVision('color', v)} />
           <PillSelect icon="grid" label="构图" options={GROUP_COMP} value={node.vision?.composition} onPick={(v) => setVision('composition', v)} />

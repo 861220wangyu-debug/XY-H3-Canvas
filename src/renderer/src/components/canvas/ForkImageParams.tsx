@@ -537,7 +537,7 @@ export function ForkImageParams({
           aria-hidden={!visionOpen}
         >
           <div className="min-h-0 overflow-hidden">
-            <div className="grid grid-cols-3 gap-1 pb-0.5 pt-0.5">
+            <div className="keep-3 grid grid-cols-3 gap-1 pb-0.5 pt-0.5">
               <PillSelect icon="image" label="风格" options={GROUP_STYLE} value={node.vision?.style} onPick={(v) => setVision('style', v)} />
               <PillSelect icon="sparkle" label="配色" options={GROUP_COLOR} value={node.vision?.color} onPick={(v) => setVision('color', v)} />
               <PillSelect icon="grid" label="构图" options={GROUP_COMP} value={node.vision?.composition} onPick={(v) => setVision('composition', v)} />
@@ -785,10 +785,9 @@ export function ForkImageParams({
         </div>
       </div>
 
-      {/* 04 · 画幅 + 05 · 采样：同一行。档位 / 比例用 H3 选项卡同款下拉（原生 select + SEL 样式），
-          三族统一，不再有按钮组；尺寸只读回显跟在右侧 */}
-      <div className="space-y-1">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* 04 · 画幅 + 05 · 采样：分两行排，侧栏 400px 里不再把画幅、步数、CFG、尺寸挤在同一行 */}
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5">
           <span className={LABEL + ' shrink-0'}>04 · 画幅</span>
           <select
             className={SEL_ROW + ' w-[104px] shrink-0 disabled:opacity-40'}
@@ -819,6 +818,8 @@ export function ForkImageParams({
               )
             })}
           </select>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <span className={LABEL + ' shrink-0'}>05 · 采样</span>
           {family?.id === 'qwen' ? (
             // Qwen 只有两套固定 knots：8 步（工作流 sigma 曲线）/ 9 步（细节强化），不给自由填
@@ -836,7 +837,7 @@ export function ForkImageParams({
               <span className="shrink-0 text-[10px] text-white/30">步数</span>
               <input
                 type="number"
-                className={NUM_ROW + ' w-[52px] shrink-0'}
+                className={NUM_ROW + ' w-[56px] shrink-0'}
                 value={Number(tela.steps ?? familyDefaultSteps ?? 25)}
                 min={1}
                 max={80}
@@ -848,7 +849,7 @@ export function ForkImageParams({
             <span className="shrink-0 text-[10px] text-white/30">CFG</span>
             <input
               type="number"
-              className={NUM_ROW + ' w-[50px] shrink-0'}
+              className={NUM_ROW + ' w-[52px] shrink-0'}
               value={Number(tela.cfg ?? familyDefaultCfg ?? 2.5)}
               min={0}
               max={20}
@@ -882,7 +883,7 @@ export function ForkImageParams({
             )}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <label className="flex items-center gap-1" title="种子里填 -1 = 每次随机，填固定值可复现">
             <span className="shrink-0 text-[10px] text-white/30">种子</span>
             <input
@@ -941,7 +942,7 @@ export function ForkImageParams({
           <button
             type="button"
             onClick={addRow}
-            className="ml-auto rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-white/60 hover:bg-white/[0.08] hover:text-white"
+            className="ml-auto shrink-0 whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-white/60 hover:bg-white/[0.08] hover:text-white"
             title={loraBlocked ? 'MOSS 参考改图会自动挂载官方 Edit LoRA，不支持叠加社区 LoRA' : '追加一个 LoRA（同一文件不会重复下发，--lora 按顺序叠加）'}
           >
             + 添加 LoRA

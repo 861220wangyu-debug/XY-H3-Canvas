@@ -52,7 +52,8 @@ export function LayersParams({
   hasRefVideo,
   caps,
   onChange,
-  defaultOpen
+  defaultOpen,
+  sections = 'all'
 }: {
   gen: NodeGen
   kind: 'video' | 'image' | 'swap'
@@ -62,6 +63,8 @@ export function LayersParams({
   onChange: (patch: NodeGen) => void
   /** 专家模式下默认展开：分区就在面板里，不用先点一次才知道有哪些能力 */
   defaultOpen?: boolean
+  /** all = 画布完整增强层；upscale = 只露「潜空间二采 + 生成后像素超分」（多分镜工作台复用） */
+  sections?: 'all' | 'upscale'
 }): JSX.Element {
   const [open, setOpen] = useState(!!defaultOpen)
   const [busy, setBusy] = useState(false)
@@ -134,17 +137,22 @@ export function LayersParams({
   const postOn = !!gen.postUpscale && (gen.upscaler ?? 'off') !== 'off'
   const refmodCount = (gen.refmods ?? []).filter((m) => m?.name).length
 
+  const upscaleOnly = sections === 'upscale'
   // 一行摘要：收起时也知道自己开了什么，不用每次展开确认
   const summary = [
     luOn ? `潜放大 ${gen.latentUpscaler}${luSizeRaw ? ` ${luSizeRaw}` : ` ×${luScaleRaw}`}` : '',
-    extraCount ? `+${extraCount} LoRA` : '',
-    cnOn ? '结构控制' : '',
-    postOn ? `生成后超分 ${gen.upscaler || 'relayvsr'} ×${gen.upscalerScale ?? 2}` : '',
-    sizeOn ? `${Math.round(Number(gen.sizeW) / 32) * 32}×${Math.round(Number(gen.sizeH) / 32) * 32}` : '',
-    dialCount ? `转向 ${dialCount}` : '',
-    refmodCount ? `RefMod ${refmodCount}` : '',
-    gen.refSizeMode && gen.refSizeMode !== 'auto' ? `参考 ${gen.refSizeMode}` : '',
-    String(gen.recipeParams?.spectral ?? 'off') !== 'off' ? `Spectral ${String(gen.recipeParams?.spectral)}` : ''
+    ...(upscaleOnly
+      ? []
+      : [
+          extraCount ? `+${extraCount} LoRA` : '',
+          cnOn ? '结构控制' : '',
+          sizeOn ? `${Math.round(Number(gen.sizeW) / 32) * 32}×${Math.round(Number(gen.sizeH) / 32) * 32}` : '',
+          dialCount ? `转向 ${dialCount}` : '',
+          refmodCount ? `RefMod ${refmodCount}` : '',
+          gen.refSizeMode && gen.refSizeMode !== 'auto' ? `参考 ${gen.refSizeMode}` : '',
+          String(gen.recipeParams?.spectral ?? 'off') !== 'off' ? `Spectral ${String(gen.recipeParams?.spectral)}` : ''
+        ]),
+    postOn ? `生成后超分 ${gen.upscaler || 'relayvsr'} ×${gen.upscalerScale ?? 2}` : ''
   ]
     .filter(Boolean)
     .join(' · ')
@@ -165,9 +173,11 @@ export function LayersParams({
         }}
         className="flex w-full items-center gap-2 text-left text-[10.5px] text-white/50 hover:text-white/75"
       >
-        <Icon name="chevron" size={11} className={`transition-transform ${open ? '' : '-rotate-90'}`} />
-        增强层
-        <span className="truncate text-[10px] font-normal text-white/30">{summary || '潜空间放大 / 多 LoRA / 结构控制 / 无级尺寸'}</span>
+        <Icon name="chevron" size={11} className={`shrink-0 transition-transform ${open ? '' : '-rotate-90'}`} />
+        <span className="shrink-0 whitespace-nowrap">{upscaleOnly ? '二采与超分' : '增强层'}</span>
+        <span className="min-w-0 flex-1 truncate text-[10px] font-normal text-white/30">
+          {summary || (upscaleOnly ? '潜空间二采 / 生成后像素超分' : '潜空间放大 / 多 LoRA / 结构控制 / 无级尺寸')}
+        </span>
       </button>
 
       {open && (
@@ -523,6 +533,8 @@ export function LayersParams({
             )}
           </section>
 
+          {!upscaleOnly && (
+            <>
           {/*
             LiteCa 步缓存（tela v0.5.24 的 --step-cache）：多步采样里跨步复用料，
             官方实测多步视频 1.7~1.8×。走 recipeParams 原样透传，不开独立通道。
@@ -592,15 +604,15 @@ export function LayersParams({
           {/* 多 LoRA */}
           <section className="rounded-md bg-white/[0.03] p-1.5">
             <div className="mb-1 flex items-center gap-1.5">
-              <span className="text-[10.5px] text-white/60">追加 LoRA</span>
-              <span className="text-[9px] text-white/25">可无限叠加，后端自动去重并与主 LoRA 合并</span>
+              <span className="shrink-0 text-[10.5px] text-white/60">追加 LoRA</span>
               <button
-                className="ml-auto rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/14"
+                className="ml-auto shrink-0 whitespace-nowrap rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/14"
                 onClick={() => setGen({ extraLoras: [...(gen.extraLoras ?? []), { file: '', strength: 1 }] })}
               >
                 + 追加
               </button>
             </div>
+            <div className="mb-1 text-[9px] leading-snug text-white/25">可无限叠加，后端自动去重并与主 LoRA 合并</div>
             {(gen.extraLoras ?? []).map((l, i) => (
               <div key={i} className="mb-1 grid grid-cols-6 items-center gap-1">
                 <select
@@ -649,15 +661,15 @@ export function LayersParams({
           {/* 参考模块 RefMod：选已有模块 + 强度 + 份数（studio 的 refmods 字段，以前画布一个都没发） */}
           <section className="rounded-md bg-white/[0.03] p-1.5">
             <div className="mb-1 flex items-center gap-1.5">
-              <span className="text-[10.5px] text-white/60">参考模块 RefMod</span>
-              <span className="text-[9px] text-white/25">参考图之外再挂一层预训练修饰，权重越界后端直接忽略</span>
+              <span className="shrink-0 text-[10.5px] text-white/60">参考模块 RefMod</span>
               <button
-                className="ml-auto rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/14"
+                className="ml-auto shrink-0 whitespace-nowrap rounded bg-white/8 px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/14"
                 onClick={() => setGen({ refmods: [...(gen.refmods ?? []), { name: '', strength: 1, copies: 1 }] })}
               >
                 + 挂模块
               </button>
             </div>
+            <div className="mb-1 text-[9px] leading-snug text-white/25">参考图之外再挂一层预训练修饰，权重越界后端直接忽略</div>
             {(gen.refmods ?? []).map((m, i) => (
               <div key={i} className="mb-1 grid grid-cols-6 items-center gap-1">
                 <select
@@ -1009,6 +1021,8 @@ export function LayersParams({
               <div className="mt-0.5 text-[9.5px] text-white/28">{missingHint('转向向量文件', 'models/dials')}</div>
             )}
           </section>
+            </>
+          )}
         </div>
       )}
     </div>

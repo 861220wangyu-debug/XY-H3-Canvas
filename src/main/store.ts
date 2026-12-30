@@ -93,7 +93,8 @@ function defaultConfig(): AppConfig {
     tela: { ...defaultTela },
     gen: { ...defaultGen },
     ui: { ...defaultUi },
-    syncLocalAssets: false
+    syncLocalAssets: false,
+    autoCleanMissingAssets: true
   }
 }
 

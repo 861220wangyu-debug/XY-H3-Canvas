@@ -1065,7 +1065,13 @@ function registerIpc(): void {
     repo.saveTimeline(id, timeline)
     return true
   })
-  ipcMain.handle(IPC.assetList, (_e, projectId: string) => repo.listAssets(projectId))
+  ipcMain.handle(IPC.assetList, (_e, projectId: string) => {
+    repo.pruneMissingAssets(projectId, store.all().autoCleanMissingAssets !== false)
+    return repo.listAssets(projectId)
+  })
+  ipcMain.handle(IPC.assetPruneMissing, (_e, projectId: string) =>
+    repo.pruneMissingAssets(projectId, store.all().autoCleanMissingAssets !== false)
+  )
   ipcMain.handle(IPC.assetImport, async (_e, projectId: string, filePath: string) => repo.importFile(projectId, filePath))
   ipcMain.handle(IPC.assetDelete, (_e, projectId: string, assetId: string) => {
     repo.deleteAsset(projectId, assetId, store.all().syncLocalAssets === true)
@@ -1074,7 +1080,10 @@ function registerIpc(): void {
   ipcMain.handle(IPC.assetDeleteMany, (_e, projectId: string, assetIds: string[]) =>
     repo.deleteAssets(projectId, Array.isArray(assetIds) ? assetIds : [], store.all().syncLocalAssets === true)
   )
-  ipcMain.handle(IPC.libraryList, () => library.list())
+  ipcMain.handle(IPC.libraryList, () => {
+    if (store.all().autoCleanMissingAssets !== false) library.pruneMissing()
+    return library.list()
+  })
   ipcMain.handle(IPC.libraryImportPaths, (_e, paths: string[], sourceProjectId?: string) =>
     library.importPaths(Array.isArray(paths) ? paths : [], sourceProjectId)
   )
@@ -1352,6 +1361,15 @@ app.whenReady().then(() => {
     ensureOutputLayout(resolveOutputDir(store.all().outputDir))
   } catch (e) {
     console.warn('[output] create output layout failed:', e)
+  }
+  // 启动时按开关清理所有项目/全局素材库的失效残留（只删资产库记录，不改动画布节点、连线与分镜结构）
+  if (store.all().autoCleanMissingAssets !== false) {
+    try {
+      for (const p of repo.listProjects()) repo.pruneMissingAssets(p.id, true)
+      library.pruneMissing()
+    } catch (e) {
+      console.warn('[assets] startup prune failed:', e)
+    }
   }
   try {
     ensureModelsLayout(resolveModelsDir(store.all().tela.modelsDir))

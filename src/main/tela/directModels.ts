@@ -81,6 +81,7 @@ const CATEGORY_DIR_NAMES = new Set([
   'upscalers',
   'upscaler',
   'latent_upscalers',
+  'latent_upscale_models',
   'controlnets',
   'controlnet',
   'dials',
@@ -89,7 +90,10 @@ const CATEGORY_DIR_NAMES = new Set([
   'dwd_adapters',
   'dwd-adapter',
   'dwd',
-  'embeddings'
+  'embeddings',
+  'plato_keys',
+  'plato-keys',
+  'plato'
 ])
 
 function hintFromName(name: string): string {
@@ -99,8 +103,10 @@ function hintFromName(name: string): string {
   if (/vae/.test(base)) return 'vae'
   if (/text[_-]?encoder|clip|\bt5\b/.test(base)) return 'text_encoders'
   if (/diffusion|checkpoint|unet|\bdit\b/.test(base)) return 'diffusion_models'
+  if (/latent.*upscal/.test(base)) return 'latent_upscalers'
   if (/upscal/.test(base)) return 'upscalers'
   if (/controlnet/.test(base)) return 'controlnets'
+  if (/plato/.test(base)) return 'plato_keys'
   return ''
 }
 
@@ -137,6 +143,86 @@ function hasSegment(rel: string, names: string[]): boolean {
   return parts.some((p) => names.includes(p))
 }
 
+interface WeightProbe {
+  stamp: string
+  keys: string[]
+  h3Dit: boolean
+  h3LatentUpscaler: boolean
+}
+
+const weightProbeCache = new Map<string, WeightProbe>()
+
+/**
+ * 读 safetensors 头判断模型身份，不再靠文件名猜：
+ * - H3 底模/二改混合模型都带 adaln_t_table（可能带 model.diffusion_model. 前缀）
+ * - H3 潜空间放大模型带 embed.0.weight + conv_in.weight（LTX 等其它家族没有）
+ */
+function probeWeight(abs: string): WeightProbe | null {
+  let stamp = ''
+  try {
+    const st = fs.statSync(abs)
+    stamp = `${st.mtimeMs}:${st.size}`
+    const hit = weightProbeCache.get(abs)
+    if (hit && hit.stamp === stamp) return hit
+  } catch {
+    return null
+  }
+  let fd: number | null = null
+  let keys: string[] = []
+  try {
+    fd = fs.openSync(abs, 'r')
+    const head = Buffer.alloc(8)
+    if (fs.readSync(fd, head, 0, 8, 0) !== 8) return null
+    const n = Number(head.readBigUInt64LE(0))
+    if (!Number.isFinite(n) || n <= 0 || n > 32 * 1024 * 1024) return null
+    const buf = Buffer.alloc(n)
+    if (fs.readSync(fd, buf, 0, n, 8) !== n) return null
+    const hdr = JSON.parse(buf.toString('utf8')) as Record<string, unknown>
+    keys = Object.keys(hdr).filter((k) => k !== '__metadata__')
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) try { fs.closeSync(fd) } catch { /* ignore */ }
+  }
+  const h3Dit = keys.some((k) => k === 'adaln_t_table' || k.endsWith('.adaln_t_table'))
+  const h3LatentUpscaler =
+    !h3Dit &&
+    keys.some((k) => k === 'embed.0.weight' || k.endsWith('.embed.0.weight')) &&
+    keys.some((k) => k === 'conv_in.weight' || k.endsWith('.conv_in.weight'))
+  const probe: WeightProbe = { stamp, keys, h3Dit, h3LatentUpscaler }
+  if (weightProbeCache.size > 2000) weightProbeCache.clear()
+  weightProbeCache.set(abs, probe)
+  return probe
+}
+
+function fallbackH3DitName(file: string): boolean {
+  const low = file.toLowerCase()
+  if (/lora|upscal|seedvr|relayvsr|vae|control|dwd|refmod|text|clip|qwen|moss|krea|kandinsky|music|detr/.test(low)) return false
+  return /(?:minimax[-_]?h3|h3[-_]?(?:ref2|fl2|image)|viggle.*remake|fasth3|handtie|dasiwa)/i.test(low)
+}
+
+function fallbackH3LatentUpscalerName(file: string): boolean {
+  const low = file.toLowerCase()
+  if (/lora|vae|control|dwd|refmod/.test(low)) return false
+  return /(?:h3.*(?:latent.*)?upscal|upscal.*h3|minimax.*latent.*upscal|taomate.*refvsr|refvsr.*upsampl|lms[_\-.v]*0?\.?1|latent_upscaler|selflift)/i.test(low)
+}
+
+function isH3DitModel(abs: string, file: string): boolean {
+  if (/\.safetensors$/i.test(abs)) {
+    const probe = probeWeight(abs)
+    if (probe) return probe.h3Dit
+  }
+  return fallbackH3DitName(file)
+}
+
+function isH3LatentUpscaler(abs: string, file: string): boolean {
+  if (/\.safetensors$/i.test(abs)) {
+    const probe = probeWeight(abs)
+    if (probe) return probe.h3LatentUpscaler
+  }
+  return fallbackH3LatentUpscalerName(file)
+}
+
 export interface ScanOptions {
   modelsDir: string
   extraDirs?: string[]
@@ -166,6 +252,7 @@ export function scanModelsDirect(opts: ScanOptions): TelaScan {
   const availableControlnets: string[] = []
   const availableDials: string[] = []
   const availableRefmods: string[] = []
+  const availablePlatoKeys: string[] = []
   const upscalerVaes: string[] = []
 
   for (const it of indexed) {
@@ -175,6 +262,7 @@ export function scanModelsDirect(opts: ScanOptions): TelaScan {
       /lora|slider/i.test(low) ||
       (/turbo|8step|4step|lightx2v|anyflow|dmad/i.test(low) && !/(minimax|pruned|int8|convrot|viggle)/i.test(low))
     if (hasSegment(it.rel, ['dwd_adapters', 'dwd-adapter', 'dwd'])) availableDwd.push(it.file)
+    else if (hasSegment(it.rel, ['plato_keys', 'plato-keys', 'plato'])) availablePlatoKeys.push(it.file)
     else if (hasSegment(it.rel, ['text_encoders', 'text_encoder', 'clip', 't5', 'qwen'])) {
       if (/qwen|text|clip|t5|llava|vlm/i.test(low)) availableTe.push(it.file)
     } else if (hasSegment(it.rel, ['vae'])) {
@@ -196,17 +284,16 @@ export function scanModelsDirect(opts: ScanOptions): TelaScan {
     } else if (/relayvsr|seedvr/i.test(low)) {
       if (/vae/.test(low)) upscalerVaes.push(it.file)
       else availableUpscalers.push(it.file)
-    } else if (/selflift|taomate|refvsr|lms[_-]?v01|3d[_-]?conv/i.test(low)) {
-      availableLatentUpscalers.push(it.file)
+    } else if (hasSegment(it.rel, ['latent_upscale_models', 'latent_upscalers']) || isH3LatentUpscaler(it.abs, it.file)) {
+      if (isH3LatentUpscaler(it.abs, it.file)) availableLatentUpscalers.push(it.file)
     } else if (/controlnet/i.test(low)) {
       availableControlnets.push(it.file)
     } else if (hasSegment(it.rel, ['upscalers', 'upscaler'])) {
       availableUpscalers.push(it.file)
-    } else if (hasSegment(it.rel, ['diffusion_models', 'checkpoints', 'unet']) || /minimax|h3|viggle|remake/i.test(low)) {
-      if (/relayvsr|seedvr/i.test(low)) availableUpscalers.push(it.file)
-      else if (/selflift|taomate|refvsr|lms[_-]?v01|3d[_-]?conv/i.test(low)) availableLatentUpscalers.push(it.file)
-      else if (/controlnet/i.test(low)) availableControlnets.push(it.file)
-      else availableDit.push(it.file)
+    } else if (hasSegment(it.rel, ['diffusion_models', 'checkpoints', 'unet']) || /minimax|h3|viggle|remake|fasth3|handtie|dasiwa/i.test(low)) {
+      // 主模型只收真正的 H3 底模与二改/混合底模：按权重头的 adaln_t_table 判定，
+      // 排除同目录里的检测器、音乐模型、放大模型、LoRA 等非底模文件。
+      if (isH3DitModel(it.abs, it.file)) availableDit.push(it.file)
     }
   }
 
@@ -269,6 +356,7 @@ export function scanModelsDirect(opts: ScanOptions): TelaScan {
     available_latent_upscalers: [...new Set(availableLatentUpscalers)],
     available_controlnets: [...new Set(availableControlnets)],
     available_dials: [...new Set(availableDials)],
+    available_plato_keys: [...new Set(availablePlatoKeys)],
     ready_for_upscale: availableUpscalers.length > 0 && upscalerVaes.length > 0,
     ready_for_latent_upscaler: availableLatentUpscalers.length > 0,
     ready_for_controlnet: availableControlnets.length > 0,
