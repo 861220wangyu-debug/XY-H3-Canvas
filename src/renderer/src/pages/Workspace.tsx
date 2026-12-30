@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Icon } from '../components/Icon'
 import { Button, Modal, Tag } from '../components/ui'
@@ -26,6 +26,7 @@ import { CONFIG_NODE_ENABLED, EDITOR_ENABLED } from '../lib/features'
 import { swapRolePlan } from '../lib/swap-roles'
 import { IMAGE_EXT, VIDEO_EXT, aspectOf, fitNodeSize, probeMediaSize } from '../lib/media'
 import { assetUrl, useApp } from '../lib/store'
+import { recipeParamsWithHardware } from '@shared/hardwareProfile'
 import { suggestBeats } from '../lib/prompt-segments'
 import { collectRefs } from '../lib/ai'
 import {
@@ -310,6 +311,9 @@ export default function Workspace({
 
   const [nodes, setNodes] = useState<CanvasNodeData[]>([])
   const [previews, setPreviews] = useState<Record<string, string>>({})
+  const pendingPreviewsRef = useRef<Map<string, string>>(new Map())
+  const previewTimerRef = useRef<number | null>(null)
+  const previewLastFlushRef = useRef(0)
   const [edges, setEdges] = useState<Edge[]>([])
   const [view, setView] = useState({ x: 0, y: 0, k: 1 })
   /** 主画布固定使用 React Flow 实现，旧版画布已停用，不再提供回退切换 */
@@ -650,6 +654,52 @@ export default function Workspace({
     [commit]
   )
 
+  /** 实时进度只改内存状态，不走画布落盘：每 300ms 一次 saveCanvas 会把主进程和 UI 一起拖顿 */
+  const patchNodeLive = useCallback((id: string, patch: Partial<CanvasNodeData>) => {
+    const next = stateRef.current.nodes.map((n) => (n.id === id ? { ...n, ...patch } : n))
+    stateRef.current = { ...stateRef.current, nodes: next }
+    setNodes(next)
+  }, [])
+
+  /** 预览帧合批 + 节流到约 15fps，并用 transition 降到低优先级，避免 24fps 预览刷新抢占画布拖动/缩放 */
+  const queuePreview = useCallback((nodeId: string, dataUrl: string) => {
+    pendingPreviewsRef.current.set(nodeId, dataUrl)
+    if (previewTimerRef.current != null) return
+    const wait = Math.max(0, 66 - (performance.now() - previewLastFlushRef.current))
+    previewTimerRef.current = window.setTimeout(() => {
+      previewTimerRef.current = null
+      const batch = pendingPreviewsRef.current
+      if (!batch.size) return
+      pendingPreviewsRef.current = new Map()
+      previewLastFlushRef.current = performance.now()
+      startTransition(() => {
+        setPreviews((prev) => {
+          let next: Record<string, string> | null = null
+          for (const [id, frame] of batch) {
+            if (prev[id] === frame) continue
+            if (!next) next = { ...prev }
+            next[id] = frame
+          }
+          return next ?? prev
+        })
+      })
+    }, wait)
+  }, [])
+
+  const clearPreview = useCallback((nodeId: string) => {
+    pendingPreviewsRef.current.delete(nodeId)
+    setPreviews((prev) => {
+      if (!(nodeId in prev)) return prev
+      const next = { ...prev }
+      delete next[nodeId]
+      return next
+    })
+  }, [])
+
+  useEffect(() => () => {
+    if (previewTimerRef.current != null) window.clearTimeout(previewTimerRef.current)
+  }, [])
+
   /** 尺寸兜底探测：图片读 naturalWidth、视频读 videoWidth，补 assetWidth/Height 并按真实画幅重排节点 */
   const probeNodeSizes = useCallback(
     (list: CanvasNodeData[], opts: { syncAspect?: boolean } = {}) => {
@@ -802,7 +852,7 @@ export default function Workspace({
         // 只接受「正在生成/排队」节点的预览帧：已完成/失败/空闲节点上的晚到帧一律丢弃，避免残像回填
         const cur = stateRef.current.nodes.find((x) => x.id === nodeId)
         if (!cur || (cur.status !== 'running' && (cur.status as string) !== 'queued')) return
-        setPreviews((prev) => ({ ...prev, [nodeId]: e.preview as string }))
+        queuePreview(nodeId, e.preview as string)
       } else if (e.type === 'queued' || e.type === 'progress') {
         const p = e.progress ?? 0.2
         const cur = stateRef.current.nodes.find((x) => x.id === nodeId)
@@ -811,11 +861,11 @@ export default function Workspace({
         if (
           !cur ||
           cur.status !== 'running' ||
-          Math.abs((cur.progress ?? 0) - p) >= 0.01 ||
+          Math.abs((cur.progress ?? 0) - p) >= 0.003 ||
           cur.progressText !== e.message ||
           (typeof e.stepsTotal === 'number' && e.stepsTotal !== cur.genStepsTotal)
         ) {
-          patchNode(nodeId, {
+          ;(e.type === 'progress' ? patchNodeLive : patchNode)(nodeId, {
             status: 'running',
             progress: p,
             progressText: e.message,
@@ -835,34 +885,22 @@ export default function Workspace({
         })
         // 9:16 / 3:4 这类竖版产物：按真实像素重排节点，否则会被 16:9 的固定框裁掉
         if (path) void applyNodeGeometry(nodeId, path)
-        setPreviews((prev) => {
-          const next = { ...prev }
-          delete next[nodeId]
-          return next
-        })
+        clearPreview(nodeId)
         void refreshAssets()
       } else if (e.type === 'canceled') {
         // 主动取消不是失败：回到空闲态，别在节点上留一条红字
         patchNode(nodeId, { status: 'idle', progress: 0, error: undefined })
-        setPreviews((prev) => {
-          const next = { ...prev }
-          delete next[nodeId]
-          return next
-        })
+        clearPreview(nodeId)
       } else if (e.type === 'failed') {
         patchNode(nodeId, { status: 'error', error: e.error ?? '任务失败' })
         // 失败必须有主动提示：以前只有节点上一行「失败」两个字，用户根本不知道后端说了什么
         const short = (e.error ?? '任务失败').replace(/^HTTP\s+\d+\s+\S+\n/, '')
         useApp.getState().toast(`生成失败：${short.slice(0, 120)}`, 'error')
-        setPreviews((prev) => {
-          const next = { ...prev }
-          delete next[nodeId]
-          return next
-        })
+        clearPreview(nodeId)
       }
     })
     return off
-  }, [patchNode, refreshAssets, applyNodeGeometry])
+  }, [patchNode, patchNodeLive, queuePreview, clearPreview, refreshAssets, applyNodeGeometry])
 
   /* ---------- 运行中/排队节点 vs 后端队列周期对账（意外退出的残留 running/queued） ---------- */
   useEffect(() => {
@@ -1128,7 +1166,8 @@ export default function Workspace({
         )
         if (hits.length) {
           setMultiSelected(new Set(hits.map((n) => n.id)))
-          setSelected(hits.length === 1 ? hits[0].id : null)
+          // 框选只更新多选集合，不弹设置卡片
+          setSelected(null)
         }
       }
     )
@@ -1967,12 +2006,7 @@ export default function Workspace({
    * 新任务从第一帧到第一帧之间，预览窗口是空的（显示占位文案），绝不显示上一次任务的残影。
    */
   const armGeneration = (nodeId: string): void => {
-    setPreviews((prev) => {
-      if (!(nodeId in prev)) return prev
-      const next = { ...prev }
-      delete next[nodeId]
-      return next
-    })
+    clearPreview(nodeId)
     patchNode(nodeId, {
       status: 'running',
       progress: 0.02,
@@ -2220,12 +2254,14 @@ export default function Workspace({
           : node.kind === 'video'
             ? stripPlaceholders(node.video?.prompt ?? '')
             : (node.text ?? '')
-      if (!rawPrompt.trim()) {
+      const latentDecodeInputs =
+        node.kind === 'video' ? String((node.tela?.recipeParams ?? {})['latent_decode_inputs'] ?? '').trim() : ''
+      if (!rawPrompt.trim() && !latentDecodeInputs) {
         releaseSubmit()
         return toast('请填写提示词', 'warn')
       }
       // 历史提示词：按项目留一份（上限 9999），面板右上角「历史提示词」可填回
-      void window.api.promptHistory.add(projectId, { text: rawPrompt, nodeId: node.id, kind }).catch(() => undefined)
+      if (rawPrompt.trim()) void window.api.promptHistory.add(projectId, { text: rawPrompt, nodeId: node.id, kind }).catch(() => undefined)
       // 长视频：单窗约 8.7s、硬上限 22.1s。Tela 引擎自己不认 `||`（--prompt 原样进模型），
       // 真正决定分窗的是 --window-frames，所以这里只做提示，绝不改写用户提示词。
       let finalPrompt = rawPrompt.replace(/\s*\|\|\s*/g, ' ').trim()
@@ -2301,7 +2337,13 @@ export default function Workspace({
             negative: gd.negative
           }
         : {}
-      const params: Record<string, unknown> = { ...genDefaults, ...(node.tela ?? {}) }
+      const nodeTela = node.tela ?? {}
+      const hwRecipe = recipeParamsWithHardware(config?.hardwareProfile, nodeTela.recipeParams, kind)
+      const params: Record<string, unknown> = {
+        ...genDefaults,
+        ...nodeTela,
+        ...(Object.keys(hwRecipe).length ? { recipeParams: hwRecipe } : {})
+      }
       // 生成配置节点的「张数」真正落到 batch_count（Tela 只在图像端消费，视频端忽略）
       if (kind === 'image' && Number(node.genCount) > 1) params.batchCount = Number(node.genCount)
       // 只有节点自己没定过画幅时才自动识别，别把用户/默认值显式选的画幅再改掉
@@ -3720,7 +3762,8 @@ export default function Workspace({
                 toolMode={toolMode}
                 onSelectionChange={(ids, primary) => {
                   setMultiSelected(new Set(ids))
-                  setSelected(primary && ids.includes(primary) ? primary : ids.length === 1 ? ids[0] : null)
+                  // 只认明确的 primary：框选时 FlowCanvas 会传 null，即使只框到 1 个也不弹设置卡片
+                  setSelected(primary && ids.includes(primary) ? primary : null)
                 }}
                 onSelectGroup={(ids) => {
                   setMultiSelected(new Set(ids))

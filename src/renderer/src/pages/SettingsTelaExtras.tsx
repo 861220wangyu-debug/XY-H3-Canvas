@@ -459,21 +459,115 @@ function DownloadStatusCard({
 
 /** Tela 日志流订阅（画布悬浮窗与设置页共用）：历史 + 实时，自动滚底 */
 const LOG_VIEW = 300
+const ANSI_16 = [
+  '#000000', '#cd3131', '#0dbc79', '#e5e510', '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5',
+  '#666666', '#f14c4c', '#23d18b', '#f5f543', '#3b8eea', '#d670d6', '#29b8db', '#ffffff'
+]
+function ansi256ToCss(n: number): string {
+  if (n < 16) return ANSI_16[Math.max(0, n)]
+  if (n >= 232) {
+    const v = 8 + (n - 232) * 10
+    return `rgb(${v},${v},${v})`
+  }
+  const i = n - 16
+  const r = Math.floor(i / 36)
+  const g = Math.floor((i % 36) / 6)
+  const b = i % 6
+  const v = (x: number): number => (x ? 55 + x * 40 : 0)
+  return `rgb(${v(r)},${v(g)},${v(b)})`
+}
+/** 把 Tela HUD 的 ANSI 真彩半块字符画转成 HTML（日志面板顶部固定区域渲染） */
+function ansiToHtml(raw: string): string {
+  const s = String(raw ?? '').replace(/\x1b\[[0-9;?]*[A-Za-ln-z]/g, '')
+  const re = /\x1b\[([0-9;]*)m/g
+  let out = ''
+  let last = 0
+  let fg = ''
+  let bg = ''
+  let bold = false
+  let dim = false
+  const esc = (t: string): string => t.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'))
+  const emit = (text: string): void => {
+    if (!text) return
+    const styles: string[] = []
+    if (fg) styles.push(`color:${fg}`)
+    if (bg) styles.push(`background:${bg}`)
+    if (bold) styles.push('font-weight:700')
+    if (dim) styles.push('opacity:0.72')
+    out += styles.length ? `<span style="${styles.join(';')}">${esc(text)}</span>` : esc(text)
+  }
+  let m: RegExpExecArray | null
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > last) emit(s.slice(last, m.index))
+    last = re.lastIndex
+    const parts = (m[1] === '' ? ['0'] : m[1].split(';')).map((x) => parseInt(x || '0', 10))
+    for (let i = 0; i < parts.length; i += 1) {
+      const c = parts[i]
+      if (c === 0) {
+        fg = ''
+        bg = ''
+        bold = false
+        dim = false
+      } else if (c === 1) bold = true
+      else if (c === 2) dim = true
+      else if (c === 22) {
+        bold = false
+        dim = false
+      } else if (c === 39) fg = ''
+      else if (c === 49) bg = ''
+      else if (c >= 30 && c <= 37) fg = ANSI_16[c - 30]
+      else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8]
+      else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40]
+      else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8]
+      else if (c === 38 && parts[i + 1] === 2 && i + 4 < parts.length) {
+        fg = `rgb(${parts[i + 2]},${parts[i + 3]},${parts[i + 4]})`
+        i += 4
+      } else if (c === 48 && parts[i + 1] === 2 && i + 4 < parts.length) {
+        bg = `rgb(${parts[i + 2]},${parts[i + 3]},${parts[i + 4]})`
+        i += 4
+      } else if (c === 38 && parts[i + 1] === 5 && i + 2 < parts.length) {
+        fg = ansi256ToCss(parts[i + 2])
+        i += 2
+      } else if (c === 48 && parts[i + 1] === 5 && i + 2 < parts.length) {
+        bg = ansi256ToCss(parts[i + 2])
+        i += 2
+      }
+    }
+  }
+  if (last < s.length) emit(s.slice(last))
+  return out
+}
+
+/** 日志面板顶部固定显示的字符进度条（只显示状态/进度行，不再重复渲染字符画预览） */
+function HudCharBar({ lines }: { lines: string[] }): JSX.Element | null {
+  if (!lines.length) return null
+  return (
+    <pre
+      className="scroll-area max-h-[190px] shrink-0 overflow-auto border-b border-white/8 bg-[#050811] px-3 py-2 font-mono text-[9px] leading-none text-white/85"
+      dangerouslySetInnerHTML={{ __html: ansiToHtml(lines.join('\n')) }}
+    />
+  )
+}
 
 export function useTelaLogStream(active: boolean): {
   lines: string[]
+  hudLines: string[]
   full: { lines: string[]; log_file?: string } | null
   clear: () => void
   boxRef: React.RefObject<HTMLDivElement>
 } {
   const [lines, setLines] = useState<string[]>([])
+  const [hudLines, setHudLines] = useState<string[]>([])
   const [full, setFull] = useState<{ lines: string[]; log_file?: string } | null>(null)
   const boxRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!active) return
     let off: (() => void) | null = null
+    let offHud: (() => void) | null = null
     let flushT: ReturnType<typeof setTimeout> | null = null
+    let hudT: ReturnType<typeof setTimeout> | null = null
+    let pendingHud: string[] = []
     const buf: string[] = []
     // 引擎日志一秒几十行，逐行 setState 会让 300 行 DOM 一秒重排几十次；攒 200ms 一起刷
     const flush = (): void => {
@@ -481,6 +575,16 @@ export function useTelaLogStream(active: boolean): {
       if (!buf.length) return
       const add = buf.splice(0, buf.length)
       setLines((prev) => [...prev, ...add].slice(-900))
+    }
+    const flushHud = (): void => {
+      hudT = null
+      // 日志里只保留状态/进度条行；带半块字符（▀▄）的字符画预览行会被画布节点预览重复，直接丢掉
+      const rows = pendingHud.filter((l) => !/[▀▄]/.test(l))
+      pendingHud = []
+      setHudLines((prev) => {
+        if (prev.length === rows.length && prev.every((l, i) => l === rows[i])) return prev
+        return rows
+      })
     }
     void (async () => {
       try {
@@ -495,11 +599,19 @@ export function useTelaLogStream(active: boolean): {
         buf.push(line)
         if (!flushT) flushT = setTimeout(flush, 200)
       })
+      offHud = window.api.tela.onHud((hud) => {
+        pendingHud = hud
+        if (!hudT) hudT = setTimeout(flushHud, 180)
+      })
     })()
     return () => {
       off?.()
+      offHud?.()
       if (flushT) clearTimeout(flushT)
+      if (hudT) clearTimeout(hudT)
       buf.length = 0
+      pendingHud = []
+      setHudLines([])
       void window.api.tela.logsStop()
     }
   }, [active])
@@ -509,12 +621,12 @@ export function useTelaLogStream(active: boolean): {
     if (el) el.scrollTop = el.scrollHeight
   }, [lines])
 
-  return { lines, full, clear: () => setLines([]), boxRef }
+  return { lines, hudLines, full, clear: () => setLines([]), boxRef }
 }
 
 /** 画布左下角 · 日志悬浮面板（展开动画由父级容器 transition 控制） */
 export function CanvasLogsPanel({ onClose }: { onClose: () => void }): JSX.Element {
-  const { lines, full, clear, boxRef } = useTelaLogStream(true)
+  const { lines, hudLines, full, clear, boxRef } = useTelaLogStream(true)
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-9 shrink-0 items-center justify-between border-b border-white/8 px-3">
@@ -541,6 +653,7 @@ export function CanvasLogsPanel({ onClose }: { onClose: () => void }): JSX.Eleme
           </button>
         </div>
       </div>
+      <HudCharBar lines={hudLines} />
       <div
         ref={boxRef}
         className="scroll-area min-h-0 flex-1 overflow-auto bg-black/45 px-3 py-2 font-mono text-[10.5px] leading-[1.55] text-white/65"
@@ -561,7 +674,7 @@ export function CanvasLogsPanel({ onClose }: { onClose: () => void }): JSX.Eleme
 
 /** 设置页 · 日志：Tela 生成日志（历史 + 实时；与画布悬浮窗共用 useTelaLogStream） */
 export function LogsTab(): JSX.Element {
-  const { lines, full, clear, boxRef } = useTelaLogStream(true)
+  const { lines, hudLines, full, clear, boxRef } = useTelaLogStream(true)
   return (
     <div className="flex h-full max-w-[1000px] flex-col gap-3">
       <div className="flex items-start justify-between">
@@ -586,6 +699,7 @@ export function LogsTab(): JSX.Element {
         </div>
       </div>
 
+      <HudCharBar lines={hudLines} />
       <div
         ref={boxRef}
         className="scroll-area min-h-0 flex-1 overflow-auto rounded-xl border border-white/8 bg-black/45 p-3 font-mono text-[11px] leading-[1.55] text-white/70"

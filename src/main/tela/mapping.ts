@@ -184,7 +184,13 @@ function proBits(gen: NodeGen, refs: RefBundle, kind: 'video' | 'image' | 'swap'
   // 多 LoRA：与主 LoRA 去重交给 Tela，空文件名的行直接丢
   const extras = (gen.extraLoras ?? [])
     .filter((l) => l && typeof l.file === 'string' && l.file.trim())
-    .map((l) => ({ file: l.file.trim(), strength: Number.isFinite(l.strength) ? Number(l.strength) : 1 }))
+    .map((l) => ({
+      file: l.file.trim(),
+      strength: Number.isFinite(l.strength) ? Number(l.strength) : 1,
+      ...(l.mode && l.mode.trim() ? { mode: l.mode.trim() } : {}),
+      ...(l.sigma && l.sigma.trim() ? { sigma: l.sigma.trim() } : {}),
+      ...(l.blocks && l.blocks.trim() ? { blocks: l.blocks.trim() } : {})
+    }))
   if (extras.length) out.extra_loras = extras
 
   if (gen.sparkReblockReuse === 'on' || gen.sparkReblockReuse === 'off') out.spark_reblock_reuse = gen.sparkReblockReuse
@@ -264,10 +270,17 @@ const RECIPE_KEYS = [
   'window_overlap',
   'window_blend',
   'window_rope',
+  'prefix_noise_aug',
   'dwd_adapter',
   'lora2',
   'lora2_strength',
+  'lora2_sigma',
+  'lora2_blocks',
   'lora_mode',
+  'lora_sigma',
+  'lora_blocks',
+  'latent_decode_inputs',
+  'latent_decode_overlap',
   'dual_pass_enabled',
   'dual_pass_split_step',
   'dual_pass_sampler',
@@ -359,6 +372,8 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
     if (!out.lora2) {
       delete out.lora2
       delete out.lora2_strength
+      delete out.lora2_sigma
+      delete out.lora2_blocks
     }
   }
   // 多分镜面板允许保留空行用于继续编辑；提交前统一丢掉空文件名并归一强度。
@@ -372,10 +387,12 @@ function recipeBits(gen: NodeGen): Record<string, unknown> {
         return {
           file,
           strength: Number.isFinite(strength) ? strength : 1,
-          ...(typeof item.mode === 'string' && item.mode.trim() ? { mode: item.mode.trim() } : {})
+          ...(typeof item.mode === 'string' && item.mode.trim() ? { mode: item.mode.trim() } : {}),
+          ...(typeof item.sigma === 'string' && item.sigma.trim() ? { sigma: item.sigma.trim() } : {}),
+          ...(typeof item.blocks === 'string' && item.blocks.trim() ? { blocks: item.blocks.trim() } : {})
         }
       })
-      .filter((item): item is { file: string; strength: number; mode?: string } => !!item)
+      .filter((item): item is { file: string; strength: number; mode?: string; sigma?: string; blocks?: string } => !!item)
     if (extras.length) out.extra_loras = extras
     else delete out.extra_loras
   }

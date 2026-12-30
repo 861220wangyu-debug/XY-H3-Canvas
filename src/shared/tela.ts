@@ -7,8 +7,11 @@ export interface TelaVideoRequest {
   prompt?: string
   prompt_neg?: string
   video_submode?: 'standard' | 'multiref' | 'fl2va' | 'inpaint' | 'shots' | 'dub' | 'extend'
-  /** dub：待配音的原片（视频流 copy、只换音轨） */
+  /** 视频子模式 dub：待配音的原片（视频流 copy、只换音轨） */
   dub_video?: string
+  /** v0.6.0+ 多段 Latent 合并解码（tela decode）：每行一个 .safetensors，后续段可带 :overlap=N|auto */
+  latent_decode_inputs?: string
+  latent_decode_overlap?: string
   /** extend：待续写的底片 */
   extend_clip?: string
   extend_frames?: number
@@ -26,8 +29,13 @@ export interface TelaVideoRequest {
   knots?: string
   lora?: string
   lora_strength?: number
+  /** Tela v0.6.3 LoRA 门控：sigma 区间（lo..hi）与 blocks（0..41 / 0,5..12） */
+  lora_sigma?: string
+  lora_blocks?: string
   lora2?: string
   lora2_strength?: number
+  lora2_sigma?: string
+  lora2_blocks?: string
   dwd_adapter?: string
   checkpoint?: string
   text_encoder?: string
@@ -49,8 +57,10 @@ export interface TelaVideoRequest {
   reuse_blocks?: number
   reuse_anchor?: number
   reuse_schedule?: 'adaptive' | 'flat'
-  /** 引导视频 / 全部参考图的像素预算（megapixels） */
+  /** 引导视频 / 全部参考图的像素预算（megapixels）；v0.6.2+ 同时用于解码时缩放（不放大） */
   guide_megapixels?: number
+  /** v0.6.0+ 前缀噪声增强（0..0.5，仅续写或 pin/warmup 分窗有意义；0=关闭） */
+  prefix_noise_aug?: number
   sheet_megapixels?: number
   /** 元数据写出方式：embed（默认）/ sidecar（输出同名 .json）/ none */
   metadata_mode?: 'embed' | 'sidecar' | 'none'
@@ -98,7 +108,7 @@ export interface TelaVideoRequest {
   /** 转向向量（Steering Vectors）：每项 "<file|path>[:strength[:hold]]" */
   dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
   /** 无限多 LoRA 叠加（Tela 自动折入 lora2 并去重） */
-  extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
+  extra_loras?: Array<{ file: string; strength?: number; mode?: string; sigma?: string; blocks?: string }>
   spark_reblock_reuse?: 'on' | 'off'
   color_match?: 'off' | 'reinhard'
   /**
@@ -143,8 +153,12 @@ export interface TelaImageRequest {
   lora?: string
   lora_strength?: number
   lora_mode?: string
+  lora_sigma?: string
+  lora_blocks?: string
   lora2?: string
   lora2_strength?: number
+  lora2_sigma?: string
+  lora2_blocks?: string
   checkpoint?: string
   text_encoder?: string
   plato_key?: string
@@ -185,7 +199,7 @@ export interface TelaImageRequest {
   /** 自定义尺寸（aspect 置 custom） */
   size?: string
   dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
-  extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
+  extra_loras?: Array<{ file: string; strength?: number; mode?: string; sigma?: string; blocks?: string }>
   color_match?: 'off' | 'reinhard'
   /** RefMod 参考调制器（studio ImageGenReq 同名） */
   refmods?: unknown[]
@@ -210,7 +224,7 @@ export interface TelaSwapRequest {
   seed?: number
   batch_count?: number
   out_name?: string
-  extra_loras?: Array<{ file: string; strength?: number; mode?: string }>
+  extra_loras?: Array<{ file: string; strength?: number; mode?: string; sigma?: string; blocks?: string }>
   dials?: Array<string | { file?: string; name?: string; path?: string; strength?: number; hold?: boolean }>
   latent_upscaler?: string
   latent_upscaler_mode?: 'split' | 'refine' | 'upscale_only'
@@ -459,7 +473,7 @@ export interface TelaStatusResponse {
     tela_exe_ok?: boolean
     ffmpeg_ok?: boolean
     ffmpeg_path?: string
-    gpus?: Array<{ index: number; name: string; vram_total_gb?: number }>
+    gpus?: Array<{ index: number; name: string; vram_total_gb?: number; vram_free_gb?: number; gpu_cc?: number }>
     active_gpu_device?: number
     vram_presets?: TelaVramPresets
     doctor?: {

@@ -841,7 +841,7 @@ export function TelaParams({
       {isVideo && (current === 'dub' || current === 'extend') && (
         <section className="space-y-1.5 rounded-md bg-white/[0.035] px-1.5 py-1.5">
           <div className="flex items-center gap-1.5">
-            <span className="shrink-0 text-[10.5px] font-medium text-white/60">{current === 'dub' ? '配音底片' : '续写底片'}</span>
+            <span className="shrink-0 text-[10.5px] font-medium text-white/60">{current === 'dub' ? '配音底片' : '续写底片（视频 / Latent）'}</span>
             <span className="min-w-0 flex-1 truncate text-[9px] text-white/25">
               {hasRefVideo ? '留空 = 用左侧连入的视频' : '左侧未连视频，需指定路径'}
             </span>
@@ -850,7 +850,7 @@ export function TelaParams({
             <input
               className="h-6 min-w-0 flex-1 rounded-md border border-white/8 bg-white/[0.04] px-1.5 text-[10.5px] text-white/80 outline-none"
               value={gen.srcVideo ?? ''}
-              placeholder={hasRefVideo ? '留空 = 连入视频' : '视频绝对路径'}
+              placeholder={hasRefVideo ? '留空 = 连入视频' : current === 'extend' ? '视频或 latent .safetensors 路径' : '视频绝对路径'}
               title={gen.srcVideo || undefined}
               onChange={(e) => set({ srcVideo: e.target.value })}
             />
@@ -858,7 +858,15 @@ export function TelaParams({
               className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 text-[9.5px] text-white/55 hover:bg-white/15 hover:text-white"
               onClick={() => {
                 void window.api.system
-                  .openFile({ filters: [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi'] }] })
+                  .openFile({
+                    filters:
+                      current === 'extend'
+                        ? [
+                            { name: '视频或 Latent', extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi', 'safetensors'] },
+                            { name: 'Latent', extensions: ['safetensors'] }
+                          ]
+                        : [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi'] }]
+                  })
                   .then((p) => {
                     if (p?.[0]) set({ srcVideo: p[0] })
                   })
@@ -924,6 +932,9 @@ export function TelaParams({
                 />
                 续写段不带音轨（沿用底片原有音轨）
               </label>
+              <div className="text-[9px] leading-tight text-white/30">
+                续写底片也可以选 Tela 落盘的 latent `.safetensors`（v0.6.0+ 无损潜空间续写，不经视频 VAE 来回）；latent 续写需同分辨率，像素超分不会改变它的大小。
+              </div>
               {extendClash && (
                 <div className="text-[9px] leading-tight text-rose-300/85">
                   硬掩码续写与潜空间二采互斥（引擎底层禁止两段共用同一条 stop-after-step 链）。切「软拼接」，或把二采关掉。

@@ -1,5 +1,4 @@
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import type { TelaImageRequest, TelaScan, TelaSwapRequest, TelaUpscaleRequest, TelaVideoRequest } from '../../shared/tela'
 import { findModelFile, inferCkptRole, resolveAutoCheckpoint, resolveAutoLora, scanModelsDirect } from './directModels'
@@ -181,6 +180,26 @@ export function buildUpscalerSpec(
   return parts.join(':')
 }
 
+/** split 二采自动拆步，和 Studio / 面板一致：S1+S2 必须等于本次总步数 */
+function autoSplitLatentSteps(total: number): [number, number] {
+  const preset: Record<number, [number, number]> = {
+    2: [1, 1],
+    3: [2, 1],
+    4: [3, 1],
+    5: [3, 2],
+    6: [4, 2],
+    7: [5, 2],
+    8: [6, 2],
+    10: [7, 3],
+    15: [10, 5],
+    25: [17, 8]
+  }
+  const hit = preset[Math.round(total)]
+  if (hit) return hit
+  const s2 = Math.max(1, Math.round(total * 0.3))
+  return [Math.max(1, total - s2), s2]
+}
+
 export function buildLatentUpscalerSpec(
   scan: TelaScan | null,
   ctx: CompileCtx,
@@ -195,6 +214,8 @@ export function buildLatentUpscalerSpec(
     size?: string
     steps?: number
     sampler?: string
+    /** 本次总采样步数：split 模式未手填 S1/S2 时用它自动拆步 */
+    totalSteps?: number
   }
 ): string {
   const raw = (opts.latent_upscaler || 'off').trim()
@@ -207,13 +228,25 @@ export function buildLatentUpscalerSpec(
   }
   const parts = [base]
   const mode = (opts.mode || 'split').toLowerCase()
-  if (mode === 'split' && (Number(opts.s1) > 0 || Number(opts.s2) > 0)) {
-    parts.push(`${Math.round(Number(opts.s1) || 0)}+${Math.round(Number(opts.s2) || 0)}`)
-  } else if (mode !== 'split' && Number(opts.denoise) > 0 && Math.abs(Number(opts.denoise) - 0.45) > 1e-4) {
+  if (mode === 'split') {
+    const total = Math.round(Number(opts.totalSteps) || 0)
+    let s1 = Math.round(Number(opts.s1) || 0)
+    let s2 = Math.round(Number(opts.s2) || 0)
+    if (s1 <= 0 && s2 <= 0 && total >= 2) {
+      ;[s1, s2] = autoSplitLatentSteps(total)
+    } else if (total > 0) {
+      if (s1 > 0 && s2 <= 0 && total > s1) s2 = total - s1
+      else if (s2 > 0 && s1 <= 0 && total > s2) s1 = total - s2
+    }
+    // Tela 没有收到 :S1+S2 时会把 --latent-upscaler 当成 upscale_only（只放大、不跑二采采样）
+    if (s1 > 0 && s2 > 0) parts.push(`${s1}+${s2}`)
+  } else if (mode === 'refine' && Number(opts.denoise) > 0) {
+    // refine 同样必须带 :denoise=，否则 Tela 也会退化成 upscale_only
     parts.push(`denoise=${fmt(Number(opts.denoise))}`)
   }
   if (Number(opts.split_sigma) > 0 && mode === 'split') parts.push(`split=${fmt(Number(opts.split_sigma))}`)
-  if (Number(opts.steps) > 0) parts.push(`steps=${Math.min(2, Math.round(Number(opts.steps)))}`)
+  // :steps=<n> 只服务于 refvsr/refine 路线的精炼步数；split 模式只能写 S1+S2，同时写会被引擎拒绝
+  if (Number(opts.steps) > 0 && mode !== 'split') parts.push(`steps=${Math.min(2, Math.round(Number(opts.steps)))}`)
   if (opts.sampler && opts.sampler !== 'auto') parts.push(`sampler=${opts.sampler}`)
   if (opts.size && /^\d+x\d+$/i.test(opts.size)) parts.push(`size=${opts.size}`)
   else if (Number(opts.scale) > 0 && Math.abs(Number(opts.scale) - 2) > 1e-3) parts.push(`x${fmt(Number(opts.scale))}`)
@@ -223,15 +256,20 @@ export function buildLatentUpscalerSpec(
 function resolveVramBudgetGb(ctx: CompileCtx, reserveDecode: boolean): number {
   const cfg = ctx.config
   const vbm = String(cfg.vram_budget_mode || '').toLowerCase()
-  if (vbm && vbm !== 'unlimited' && vbm !== 'auto') {
+  // 用户/Studio 明确选择 unlimited 时不注入显存上限，和官方 Studio 编译器一致；
+  // Tela 0.6.3 会在解码阶段自动卸载 DiT 腾出显存，不再需要画布强行压低预算。
+  if (vbm === 'unlimited') return 0
+  if (vbm && vbm !== 'auto') {
     const gb = Number(cfg.vram_budget_custom_gb)
     return gb > 0 ? gb : 0
   }
   if (!reserveDecode) return 0
   // Tela 在无显存上限时给 VAE 解码选最大方案，采样结束后 DiT 仍占着显存，12GB 卡会在解码阶段 OOM。
   // 自动下传「总显存 - 2GB」，让 Tela 按预算收缩解码方案并在解码前释放 DiT 占用。
+  // 开启实时预览时只预留 1GB：TAEH3 解码需要预算内还有余量（12GB 卡 10GB 预算余量不足时，
+  // 2MP 长片会在首次 step 解码失败并静默退回 ANSI 字符画，画布收不到 kitty 真帧）。
   const total = Number(ctx.vramTotalGb) || 0
-  if (total >= 10 && total <= 13) return Math.max(4, Math.floor(total - 2))
+  if (total >= 10 && total <= 13) return Math.max(4, Math.floor(total - (previewOpts(ctx).on ? 1 : 2)))
   return 0
 }
 
@@ -257,12 +295,9 @@ function pushGlobalTuning(args: string[], body: Record<string, unknown>, ctx: Co
   } else if (rbm === 'custom') {
     const gb = Number(cfg.ram_budget_custom_gb)
     if (gb >= 4) pushFlag(args, '--ram-budget', Math.abs(gb - Math.round(gb)) < 0.05 ? `${Math.round(gb)}gb` : `${Math.max(4096, Math.floor((gb * 1024) / 100) * 100)}mb`)
-  } else if (!rbm || rbm === 'auto') {
-    // 16GB 机型上 Tela 默认预留约 12.5% 内存（约 2GB），12 秒 2MP 视频在最后一帧解码时需要约 1.64GB，会被余量校验拦下。
-    // 小内存机型 auto 模式收紧预留到约 1GB，避免 Diff 采样 30 分钟后才在解码阶段失败。
-    const totalGb = os.totalmem() / 1024 ** 3
-    if (totalGb >= 8 && totalGb < 20) pushFlag(args, '--ram-budget', `${Math.max(4, Math.floor(totalGb - 0.5))}gb`)
   }
+  // auto 模式不注入 --ram-budget：官方 Studio 同样只在 custom 时下发，
+  // 画布自行收紧到 总内存-0.5GB 会让 Tela 更早进入磁盘溢写，拖慢模型加载。
   const gl = body.gpu_limit ?? cfg.gpu_limit
   const glText = String(gl ?? '').trim().toLowerCase()
   if (glText && glText !== 'off' && glText !== 'auto' && glText !== '0' && Number(glText.replace('%', '')) > 0) {
@@ -284,6 +319,11 @@ function pushGlobalTuning(args: string[], body: Record<string, unknown>, ctx: Co
     if (body.window_blend) pushFlag(args, '--window-blend', String(body.window_blend))
   } else if (wm === 'off') {
     args.push('--window-frames', '0')
+  }
+  const pna = Number(body.prefix_noise_aug)
+  if (Number.isFinite(pna) && pna > 0) {
+    // Tela v0.6.0：前缀噪声增强，仅续写 / pin|warmup 分窗有意义；0 = 保持旧行为，不显式下发
+    pushFlag(args, '--prefix-noise-aug', fmt(Math.min(0.5, pna)))
   }
   for (const key of ['step_cache', 'ref_cache', 'ref_tokens', 'ref_vlm_drop', 'ref_mask', 'guidance', 'slg', 'shift'] as const) {
     if (key === 'ref_tokens' && body.use_codecopsd) continue
@@ -519,18 +559,27 @@ function pushQuant(args: string[], body: Record<string, unknown>, scan: TelaScan
 }
 
 function pushLoras(args: string[], scan: TelaScan | null, ctx: CompileCtx, body: Record<string, unknown>, finalLora: string, loraStrength: unknown): void {
-  const pushOne = (file: string, strength: unknown, mode?: unknown): void => {
+  const pushOne = (file: string, strength: unknown, mode?: unknown, sigma?: unknown, blocks?: unknown): void => {
     if (!file || file === 'none') return
     const resolved = findModelFile(scan, ctx.modelsDir, file, ctx.extraDirs) || file
     let s = Number(strength)
     if (!Number.isFinite(s)) s = 1
+    const sig = typeof sigma === 'string' ? sigma.trim() : ''
+    const blk = typeof blocks === 'string' ? blocks.trim() : ''
+    let m = typeof mode === 'string' ? mode.trim().toLowerCase() : ''
+    if (m === 'auto') m = ''
+    if ((sig || blk) && m === 'ref') throw new Error('LoRA 门控（sigma / blocks）不能与 ref 挂载模式同时使用')
+    // Tela v0.6.3：sigma 门控要求 branch 挂载；user 留 auto/fold 时自动按 branch 下发
+    if (sig && (!m || m === 'fold')) m = 'branch'
     const parts = [resolved.replace(/\\/g, '/'), fmt(s)]
-    if (typeof mode === 'string' && mode.trim()) parts.push(mode.trim())
+    if (m) parts.push(m)
+    if (sig) parts.push(`sigma=${sig}`)
+    if (blk) parts.push(`blocks=${blk}`)
     args.push('--lora', parts.join(':'))
   }
-  if (finalLora) pushOne(finalLora, loraStrength ?? body.lora_strength ?? 1, body.lora_mode)
+  if (finalLora) pushOne(finalLora, loraStrength ?? body.lora_strength ?? 1, body.lora_mode, body.lora_sigma, body.lora_blocks)
   const lora2 = String(body.lora2 || '').trim()
-  if (lora2 && lora2 !== 'none') pushOne(lora2, body.lora2_strength ?? 1, body.lora_mode)
+  if (lora2 && lora2 !== 'none') pushOne(lora2, body.lora2_strength ?? 1, body.lora_mode, body.lora2_sigma, body.lora2_blocks)
   const extras = Array.isArray(body.extra_loras) ? (body.extra_loras as Array<Record<string, unknown>>) : []
   const seen = new Set<string>()
   const mainName = path.basename(finalLora || '').toLowerCase()
@@ -541,7 +590,7 @@ function pushLoras(args: string[], scan: TelaScan | null, ctx: CompileCtx, body:
     const base = path.basename(f).toLowerCase()
     if (seen.has(base)) continue
     seen.add(base)
-    pushOne(f, ex.strength, ex.mode)
+    pushOne(f, ex.strength, ex.mode, ex.sigma, ex.blocks)
   }
 }
 
@@ -607,7 +656,7 @@ function refmodSpec(scan: TelaScan | null, ctx: CompileCtx, item: Record<string,
   return `${name}:${fmt(strength)}:${copies}`
 }
 
-function pushAdvanced(args: string[], body: Record<string, unknown>, scan: TelaScan | null, ctx: CompileCtx, opts: { allowUpscaler?: boolean } = {}): void {
+function pushAdvanced(args: string[], body: Record<string, unknown>, scan: TelaScan | null, ctx: CompileCtx, opts: { allowUpscaler?: boolean; totalSteps?: number } = {}): void {
   // refmods
   const refmods = Array.isArray(body.refmods) ? (body.refmods as Array<Record<string, unknown>>) : []
   for (const rm of refmods) {
@@ -656,7 +705,8 @@ function pushAdvanced(args: string[], body: Record<string, unknown>, scan: TelaS
     scale: body.latent_upscaler_scale !== undefined ? Number(body.latent_upscaler_scale) : 2,
     size: body.latent_upscaler_size ? String(body.latent_upscaler_size) : '',
     steps: num(body.latent_upscaler_steps),
-    sampler: body.latent_upscaler_sampler ? String(body.latent_upscaler_sampler) : ''
+    sampler: body.latent_upscaler_sampler ? String(body.latent_upscaler_sampler) : '',
+    totalSteps: Math.max(0, Math.round(Number(opts.totalSteps ?? body.steps ?? 0)))
   })
   if (lu) args.push('--latent-upscaler', lu)
   // controlnet
@@ -772,8 +822,46 @@ function resolveDualPass(raw: Record<string, unknown>, sampling: Record<string, 
   return { splitStep, totalSteps, pass2Sampler, pass2Spark, pass2Lora, pass2LoraStrength }
 }
 
+function compileLatentDecodePlan(raw: Record<string, unknown>, ctx: CompileCtx, inputs: string[]): CompiledPlan {
+  const scan = scanModelsDirect({ modelsDir: ctx.modelsDir, extraDirs: ctx.extraDirs })
+  const args: string[] = [ctx.telaExe, 'decode', ...inputs, '-o', ctx.outPath]
+  const overlap = String(raw.latent_decode_overlap ?? '').trim()
+  if (overlap) pushFlag(args, '--overlap', overlap)
+  args.push('--crf', String(Math.max(0, Math.min(51, Math.round(num(raw.crf ?? 16))))))
+  args.push('--pix-fmt', String(raw.pix_fmt || 'yuv420p'))
+  pushVideoCodecFlags(args, ctx)
+  if (ctx.modelsDir) pushFlag(args, '--models', ctx.modelsDir)
+  const vdec = resolveModelPath(scan, ctx, raw.video_vae_decode, ['vae'])
+  if (vdec) pushFlag(args, '--video-vae-decode', vdec.replace(/\\/g, '/'))
+  const avae = resolveModelPath(scan, ctx, raw.audio_vae, ['vae'])
+  if (avae) pushFlag(args, '--audio-vae', avae.replace(/\\/g, '/'))
+  const ivae = resolveModelPath(scan, ctx, raw.image_vae, ['vae'])
+  if (ivae) pushFlag(args, '--image-vae', ivae.replace(/\\/g, '/'))
+  const q = resolveVideoDecQuant(raw, ctx.config, scan, ctx, 'video')
+  pushFlag(args, '--quant', `vae-video-dec=${q}`)
+  const spill = String(ctx.config.spill_dir || ctx.spillDir || '').trim()
+  if (spill) pushFlag(args, '--spill-dir', spill)
+  pushVramBudget(args, raw, ctx, false)
+  const dev = Number(ctx.config.gpu_device)
+  if (Number.isInteger(dev) && dev > 0) pushFlag(args, '--device', String(dev))
+  const rbm = String(ctx.config.ram_budget_mode || '').toLowerCase()
+  if (raw.ram_budget) pushFlag(args, '--ram-budget', String(raw.ram_budget))
+  else if (rbm === 'custom') {
+    const gb = Number(ctx.config.ram_budget_custom_gb)
+    if (gb >= 4) pushFlag(args, '--ram-budget', Math.abs(gb - Math.round(gb)) < 0.05 ? `${Math.round(gb)}gb` : `${Math.max(4096, Math.floor((gb * 1024) / 100) * 100)}mb`)
+  }
+  return {
+    cmd: args,
+    effective: { submode: 'latent_decode', latent_segments: inputs.length, overlap: overlap || 'auto' }
+  }
+}
+
 export function compileVideoPlan(body: TelaVideoRequest, ctx: CompileCtx): CompiledPlan {
   const raw = body as unknown as Record<string, unknown>
+  const latentInputs = typeof raw.latent_decode_inputs === 'string'
+    ? raw.latent_decode_inputs.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+    : []
+  if (latentInputs.length) return compileLatentDecodePlan(raw, ctx, latentInputs)
   const scan = scanModelsDirect({ modelsDir: ctx.modelsDir, extraDirs: ctx.extraDirs })
   const submode = String(body.video_submode || 'standard')
   let preferRole: 'fl2va' | 'ref2va' | 'remake_swap' | 'remake_edit' = 'ref2va'
@@ -891,7 +979,11 @@ export function compileVideoPlan(body: TelaVideoRequest, ctx: CompileCtx): Compi
     pushGlobalTuning(args, raw, ctx, true)
     pushSampling(args, sampling, 'video', ctx.config)
     pushCore(args)
-    pushAdvanced(args, raw, scan, ctx)
+    const knotsText = String(sampling.knots || '').trim()
+    const totalSamplingSteps = knotsText
+      ? Math.max(0, knotsText.split(',').map((s) => s.trim()).filter(Boolean).length - 1)
+      : Math.max(0, Math.round(num(sampling.steps)))
+    pushAdvanced(args, raw, scan, ctx, { totalSteps: totalSamplingSteps })
     const notes: string[] = []
     const metaMode = pushMetadataMode(args, raw, ctx, 'video', notes)
     pushOutput(args, ctx, ctx.outPath, ctx.promptPath, previewOpts(ctx))

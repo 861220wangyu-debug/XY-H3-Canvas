@@ -219,8 +219,8 @@ export interface NodeGen {
   controlnetEnd?: number
   /** 转向向量，一行一条 "<file>[:strength[:hold]]" */
   dials?: string
-  /** 无限多 LoRA 叠加 */
-  extraLoras?: Array<{ file: string; strength: number }>
+  /** 无限多 LoRA 叠加（可选 v0.6.3 sigma / blocks 门控） */
+  extraLoras?: Array<{ file: string; strength: number; mode?: string; sigma?: string; blocks?: string }>
   /** Spark block 复用：on/off（空 = 交给引擎自动） */
   sparkReblockReuse?: 'on' | 'off'
   /** 色彩迁移：off | reinhard */
@@ -446,6 +446,22 @@ export interface BackendStatus {
   queue?: { pending: number; active: string }
 }
 
+/** 首次启动自动套用（也可在设置页重新一键应用）的硬件推荐配置快照 */
+export interface HardwareProfile {
+  autoApplied: boolean
+  appliedAt: number
+  gpuName: string
+  vramTotalGb: number
+  gpuCc?: number
+  ramTotalGb: number
+  tier: 'low' | 'mid' | 'high' | 'ultra'
+  summary: string
+  /** 视频节点缺省专家参数（节点自己填过的项优先） */
+  recipeParams: Record<string, unknown>
+  /** 图片节点缺省专家参数 */
+  imageRecipeParams?: Record<string, unknown>
+}
+
 export interface AppConfig {
   version: number
   providers: Provider[]
@@ -463,6 +479,8 @@ export interface AppConfig {
   autoCleanMissingAssets?: boolean
   /** ffmpeg 路径（剪辑导出用） */
   ffmpegPath?: string
+  /** 第一次启动自动应用的硬件推荐配置；存在即不再自动改动，设置页仍可手动一键重应用 */
+  hardwareProfile?: HardwareProfile
   /** 用户上传的自定义工作流 */
   customWorkflows?: CustomWorkflow[]
 }

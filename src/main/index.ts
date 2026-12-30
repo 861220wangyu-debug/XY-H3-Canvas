@@ -734,6 +734,11 @@ function registerIpc(): void {
   ipcMain.handle(IPC.telaQueueReorder, async (_e, taskId: string, direction: 'up' | 'down' | 'top') =>
     telaClient.queueReorder(taskId, direction)
   )
+  ipcMain.handle(IPC.telaQueueCancel, async (_e, taskId: string) => {
+    const id = String(taskId || '').trim()
+    if (!id) return { ok: false, reason: '缺少任务 ID' }
+    return telaClient.cancel(id)
+  })
   ipcMain.handle(IPC.telaQueueClear, async () => telaClient.queueClear())
   // 抽尾帧：Tela 的 /api/extract-last-frame 只认它自己 outputs 里的文件，画布产物在项目目录，
   // 所以这里直接用 FFmpeg 抽，落成项目资产再回给节点

@@ -85,6 +85,29 @@ export function QueueDrawer({
     }
   }
 
+  /** 取消队列里的单个任务：排队中从队列移除；正在渲染则中止该任务 */
+  const cancelTask = async (taskId: string, isActive = false): Promise<void> => {
+    setBusy(true)
+    setErr('')
+    try {
+      let r = await window.api.tela.queueCancel(taskId)
+      if (!r.ok && isActive) {
+        // 官方 Tela 的 DELETE /api/queue/{id} 不取消正在渲染的任务；用户明确点了当前任务的取消，退回全局取消
+        const g = await window.api.tela.taskCancel()
+        r = g.ok ? { ok: true } : { ok: false, reason: g.message || r.reason || '取消失败' }
+      }
+      if (!r.ok) throw new Error(r.reason || '取消失败')
+      toast('已取消任务', 'ok')
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setErr(msg)
+      toast(`取消失败：${msg}`, 'error')
+    } finally {
+      setBusy(false)
+      void refresh()
+    }
+  }
+
   const doConcat = async (): Promise<void> => {
     if (sel.length < 2) return
     setBusy(true)
@@ -139,11 +162,21 @@ export function QueueDrawer({
             正在渲染
           </div>
           {active ? (
-            <div className="space-y-1">
-              <div className="truncate text-[12px] text-white/80">{active.title || active.id}</div>
-              <div className="truncate text-[10.5px] tabular-nums text-[#13d5ff]">
-                {active.progress_text || '渲染中…'}
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="truncate text-[12px] text-white/80">{active.title || active.id}</div>
+                <div className="truncate text-[10.5px] tabular-nums text-[#13d5ff]">
+                  {active.progress_text || '渲染中…'}
+                </div>
               </div>
+              <button
+                className="shrink-0 rounded-md bg-rose-500/15 px-2 py-1 text-[10.5px] text-rose-300/90 hover:bg-rose-500/25 hover:text-rose-200 disabled:opacity-40"
+                disabled={busy}
+                onClick={() => void cancelTask(active.id, true)}
+                title="取消当前任务"
+              >
+                取消
+              </button>
             </div>
           ) : (
             <div className="text-[11.5px] text-white/30">空闲</div>
@@ -179,6 +212,14 @@ export function QueueDrawer({
                   title="下移"
                 >
                   ↓
+                </button>
+                <button
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-white/35 hover:bg-rose-500/20 hover:text-rose-300 disabled:opacity-30"
+                  disabled={busy}
+                  onClick={() => void cancelTask(t.id)}
+                  title="取消任务"
+                >
+                  取消
                 </button>
               </div>
             ))}

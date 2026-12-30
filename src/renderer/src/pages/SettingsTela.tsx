@@ -5,6 +5,7 @@ import { useApp } from '../lib/store'
 import { IMAGE_MPS, IMAGE_SUBMODES, SAMPLER_OPTIONS, SECONDS, VIDEO_MPS, VIDEO_SUBMODES, samplerBlocked } from '@shared/presets'
 import type { TelaQueueSnapshot, TelaRecipe, TelaScan } from '@shared/tela'
 import { invalidateScan, loadScan } from '../lib/telaModels'
+import { collectHardwareInput, describeHardwareInput } from '@shared/hardwareProfile'
 
 const ENDPOINTS: Array<[string, string]> = [
   ['GET  /api/status', '版本 / GPU / FFmpeg / 队列概览'],
@@ -43,6 +44,11 @@ export function TelaTab(): JSX.Element {
   const setTelaStatus = useApp((s) => s.setTelaStatus)
   const patchConfig = useApp((s) => s.patchConfig)
   const toast = useApp((s) => s.toast)
+  const hardwareProfile = useApp((s) => s.config?.hardwareProfile)
+  const hardwareBusy = useApp((s) => !!s.busy['hardwareRecommend'])
+  const applyHardwareRecommendation = useApp((s) => s.applyHardwareRecommendation)
+  const hardwareInput = collectHardwareInput(tela)
+  const hardwareText = describeHardwareInput(hardwareInput)
   const [url, setUrl] = useState(config?.tela.baseUrl ?? '')
   const [checking, setChecking] = useState(false)
   const [recipes, setRecipes] = useState<TelaRecipe[]>([])
@@ -352,6 +358,32 @@ export function TelaTab(): JSX.Element {
             />
             启动画布时自动拉起内置 Tela 服务（不勾就自己开「启动Tela创作中台.bat」）
           </label>
+        </div>
+      </div>
+
+      <div className="card p-4">
+        <div className="mb-2 flex items-center justify-between gap-3">
+          <div className="text-[12.5px] font-medium">硬件推荐配置</div>
+          <span className="text-[10.5px] text-white/35">首次启动自动应用一次，之后不再自动改动</span>
+        </div>
+        <div className="flex items-end justify-between gap-4">
+          <div className="min-w-0 text-[11.5px] leading-relaxed text-white/55">
+            <div>
+              当前检测：
+              <span className="text-white/80">{hardwareText}</span>
+            </div>
+            <div className="mt-1 text-[10.5px] text-white/35">
+              {hardwareProfile
+                ? `上次应用：${new Date(hardwareProfile.appliedAt).toLocaleString('zh-CN', { hour12: false })} · ${hardwareProfile.summary}`
+                : '尚未应用推荐配置；点击右侧按钮会按当前显卡/内存写入引擎设置、画布默认值与专家参数缺省值'}
+            </div>
+          </div>
+          <Button variant="primary" loading={hardwareBusy} onClick={() => void applyHardwareRecommendation({ source: 'manual' })}>
+            一键应用推荐配置
+          </Button>
+        </div>
+        <div className="mt-2 text-[10.5px] leading-relaxed text-white/35">
+          推荐值按显存分档：12GB 档默认 2MP / 5 秒、DiT int8、注意力 int8、VAE 解码 int8:bf16、Spark 开、Step Cache / Spectral 关、NVENC p4；已有节点里手动改过的参数不会被覆盖。
         </div>
       </div>
 

@@ -348,14 +348,73 @@ const FlowCanvasInner = forwardRef<FlowCanvasHandle, FlowCanvasProps>(function F
 
   const [rfNodes, setRfNodesState] = useState<Node[]>(() => buildNodes())
   const rfNodesRef = useRef<Node[]>(rfNodes)
+  const dragPushedRef = useRef(false)
+  const dragIdsRef = useRef<Set<string>>(new Set())
+  const boxSelectingRef = useRef(false)
+  const boxSelectGuardRef = useRef(0)
   const setRfNodes = useCallback((next: Node[] | ((prev: Node[]) => Node[])) => {
     const value = typeof next === 'function' ? (next as (prev: Node[]) => Node[])(rfNodesRef.current) : next
     rfNodesRef.current = value
     setRfNodesState(value)
   }, [])
 
+  /**
+   * props.nodes 更新（生成进度、预览帧等）时只更新节点数据/选中态，
+   * 保留 React Flow 测好的 measured 与拖动中的 position。
+   * 否则每 300ms 的进度刷新都会把节点重建、丢掉 measured，连线会消失、拖动会被拽回起点。
+   */
   useEffect(() => {
-    setRfNodes(buildNodes())
+    const desired = buildNodes()
+    const prev = rfNodesRef.current
+    const prevMap = new Map(prev.map((n) => [n.id, n]))
+    const sameArray = (a: unknown, b: unknown): boolean => {
+      if (a === b) return true
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+      for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false
+      return true
+    }
+    let changed = desired.length !== prev.length
+    const next = desired.map((dn, i) => {
+      const old = prevMap.get(dn.id)
+      if (!old) {
+        changed = true
+        return dn
+      }
+      const keepPos = dragIdsRef.current.has(dn.id)
+      const nextPos = keepPos ? old.position : dn.position
+      const samePos = old.position.x === nextPos.x && old.position.y === nextPos.y
+      const od = old.data as Record<string, unknown>
+      const nd = dn.data as Record<string, unknown>
+      let sameData = true
+      for (const k of new Set([...Object.keys(od), ...Object.keys(nd)])) {
+        if (od[k] !== nd[k] && !sameArray(od[k], nd[k])) {
+          sameData = false
+          break
+        }
+      }
+      const sameNode =
+        sameData &&
+        samePos &&
+        old.width === dn.width &&
+        old.height === dn.height &&
+        old.selected === dn.selected &&
+        old.zIndex === dn.zIndex
+      if (sameNode) return old
+      changed = true
+      return {
+        ...old,
+        ...dn,
+        data: sameData ? old.data : { ...od, ...nd },
+        measured: old.measured,
+        dragging: old.dragging,
+        position: nextPos,
+        selected: dn.selected
+      } as Node
+    })
+    if (!changed) {
+      for (let i = 0; i < next.length; i += 1) if (next[i] !== prev[i]) { changed = true; break }
+    }
+    if (changed) setRfNodes(next)
   }, [buildNodes, setRfNodes])
 
   const rfEdges = useMemo<RFEdge[]>(() => {
@@ -387,11 +446,13 @@ const FlowCanvasInner = forwardRef<FlowCanvasHandle, FlowCanvasProps>(function F
     const selChanges = changes.filter((c) => c.type === 'select') as Array<{ type: 'select'; id: string; selected: boolean }>
     const ids = next.filter((n) => n.type === 'flowNode' && n.selected).map((n) => n.id)
     const turnedOn = selChanges.filter((c) => c.selected).map((c) => c.id)
+    const boxSelect = boxSelectingRef.current || Date.now() < boxSelectGuardRef.current
     let primary: string | null = cbRef.current.selected
-    if (turnedOn.length === 1) primary = turnedOn[0]
+    if (boxSelect) primary = null
+    else if (turnedOn.length === 1) primary = turnedOn[0]
     else if (turnedOn.length > 1) primary = null
     else if (primary && !ids.includes(primary)) primary = null
-    if (!primary && ids.length === 1) primary = ids[0]
+    if (!boxSelect && !primary && ids.length === 1) primary = ids[0]
     cbRef.current.onSelectionChange(ids, primary)
   }, [])
 
@@ -404,7 +465,6 @@ const FlowCanvasInner = forwardRef<FlowCanvasHandle, FlowCanvasProps>(function F
     if (safe.some((c) => c.type === 'select')) notifySelection(next, safe)
   }, [notifySelection, setRfNodes])
 
-  const dragPushedRef = useRef(false)
   const groupDragRef = useRef<{ id: string; lastX: number; lastY: number; memberIds: string[] } | null>(null)
   const connectStartRef = useRef<{ nodeId: string; handleType: string; x: number; y: number } | null>(null)
 
@@ -413,8 +473,10 @@ const FlowCanvasInner = forwardRef<FlowCanvasHandle, FlowCanvasProps>(function F
     if (node.type === 'flowGroup') {
       const members = ((node.data as { members?: string[] }).members ?? [])
       groupDragRef.current = { id: node.id, lastX: node.position.x, lastY: node.position.y, memberIds: members }
+      dragIdsRef.current = new Set([node.id, ...members])
     } else {
       groupDragRef.current = null
+      dragIdsRef.current = new Set([node.id])
     }
   }, [])
 
@@ -447,12 +509,20 @@ const FlowCanvasInner = forwardRef<FlowCanvasHandle, FlowCanvasProps>(function F
     }
     dragPushedRef.current = false
     groupDragRef.current = null
+    dragIdsRef.current = new Set()
   }, [])
 
   const onNodeClick = useCallback((e: React.MouseEvent, node: Node) => {
     if (node.type === 'flowGroup') {
       e.stopPropagation()
       apiRef.current.onGroupSelect(((node.data as { members?: string[] }).members ?? []))
+      return
+    }
+    if (node.type !== 'flowNode') return
+    // 框选后节点在 React Flow 里已是 selected（但没弹卡片），再次单击它不会触发 select 变更；
+    // 这里补一次明确的单选，保证单击能打开设置卡片。Shift/Ctrl 多选交给 React Flow 的 select 变更。
+    if (!e.shiftKey && !e.metaKey && !e.ctrlKey && cbRef.current.selected !== node.id) {
+      cbRef.current.onSelectionChange([node.id], node.id)
     }
   }, [])
 
@@ -523,6 +593,14 @@ const FlowCanvasInner = forwardRef<FlowCanvasHandle, FlowCanvasProps>(function F
           cbRef.current.onRemoveEdge(edge.id)
         }}
         onPaneClick={() => cbRef.current.onSelectionChange([], null)}
+        onSelectionStart={() => {
+          boxSelectingRef.current = true
+          cbRef.current.onSelectionChange([], null)
+        }}
+        onSelectionEnd={() => {
+          boxSelectingRef.current = false
+          boxSelectGuardRef.current = Date.now() + 180
+        }}
         onMove={(_, vp) => cbRef.current.onViewportMove({ x: vp.x, y: vp.y, k: vp.zoom })}
         onMoveEnd={(_, vp) => cbRef.current.onViewportEnd({ x: vp.x, y: vp.y, k: vp.zoom })}
         defaultViewport={initialViewport}

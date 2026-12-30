@@ -16,6 +16,7 @@ import type { DirectorPlan } from '../lib/director'
 import type { TelaScan } from '@shared/tela'
 import { Thumb } from '../components/Thumb'
 import { assetUrl, useApp } from '../lib/store'
+import { recipeParamsWithHardware } from '@shared/hardwareProfile'
 import { callLlm, llmMissingHint, llmReady } from '../lib/ai'
 import { shotPromptProblems } from '../lib/drama-graph'
 import type { Job, NodeGen } from '@shared/types'
@@ -248,7 +249,7 @@ const GLOBAL_MACHINE_RECIPE_KEYS = new Set([
   'preload_codecs'
 ])
 
-type ExtraLoraRow = { file: string; strength: number }
+type ExtraLoraRow = { file: string; strength: number; sigma?: string; blocks?: string }
 
 function readExtraLoras(value: unknown): ExtraLoraRow[] {
   if (!Array.isArray(value)) return []
@@ -257,7 +258,9 @@ function readExtraLoras(value: unknown): ExtraLoraRow[] {
     const strength = Number(row.strength)
     return {
       file: typeof row.file === 'string' ? row.file : '',
-      strength: Number.isFinite(strength) ? strength : 1
+      strength: Number.isFinite(strength) ? strength : 1,
+      ...(typeof row.sigma === 'string' && row.sigma.trim() ? { sigma: row.sigma.trim() } : {}),
+      ...(typeof row.blocks === 'string' && row.blocks.trim() ? { blocks: row.blocks.trim() } : {})
     }
   })
 }
@@ -1125,6 +1128,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
         if (g) {
           d = {
             ...d,
+            ...(g.mp && MPS.includes(g.mp) ? { mp: g.mp } : {}),
             sampler: g.sampler || 'auto',
             steps: Number.isFinite(g.steps) ? Number(g.steps) : 0,
             cfg: Number.isFinite(g.cfg) ? Number(g.cfg) : 1,
@@ -2220,7 +2224,10 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
       seed: Number.isFinite(d.seed) ? d.seed : -1,
       batchCount: 1,
       negative: d.negative || '',
-      ...(d.recipeParams && Object.keys(d.recipeParams).length ? { recipeParams: { ...d.recipeParams } } : {}),
+      ...(() => {
+        const mergedRecipe = recipeParamsWithHardware(config?.hardwareProfile, d.recipeParams, 'video')
+        return Object.keys(mergedRecipe).length ? { recipeParams: mergedRecipe } : {}
+      })(),
       ...(typeof d.denoise === 'number' && Number.isFinite(d.denoise) ? { denoise: d.denoise } : {}),
       ...wbUpscaleParams(d)
     }
@@ -3059,7 +3066,7 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                     ) : (
                       <div className="space-y-1">
                         {extraLoras.map((lora, index) => (
-                          <div key={index} className="grid grid-cols-[minmax(0,1fr)_96px_56px] items-center gap-1.5">
+                          <div key={index} className="grid grid-cols-[minmax(0,1fr)_84px_68px_76px_50px] items-center gap-1.5">
                             <LoraPicker
                               value={lora.file}
                               loras={scanData?.available_loras ?? []}
@@ -3079,6 +3086,30 @@ export default function MultiShotWorkbench({ projectId, onBack }: { projectId: s
                                 return { ...d, recipeParams: { ...d.recipeParams, extra_loras: next } }
                               })}
                               className="h-7 w-full rounded-lg border border-white/10 bg-black/30 px-2 text-[11.5px] tabular-nums text-white/80 outline-none focus:border-[#8b6cff]/50"
+                            />
+                            <input
+                              value={lora.sigma ?? ''}
+                              placeholder="sigma"
+                              title="v0.6.3 sigma 门控：lo..hi，如 0..0.5；填了自动按 branch 挂载"
+                              onChange={(e) => mutate((d) => {
+                                const next = readExtraLoras(d.recipeParams.extra_loras)
+                                const v = e.target.value.trim()
+                                next[index] = { ...next[index], sigma: v || undefined }
+                                return { ...d, recipeParams: { ...d.recipeParams, extra_loras: next } }
+                              })}
+                              className="h-7 w-full rounded-lg border border-white/10 bg-black/30 px-2 text-[11px] text-white/80 outline-none placeholder:text-white/20 focus:border-[#8b6cff]/50"
+                            />
+                            <input
+                              value={lora.blocks ?? ''}
+                              placeholder="blocks"
+                              title="v0.6.3 blocks 门控：如 0..41 或 0,5..12"
+                              onChange={(e) => mutate((d) => {
+                                const next = readExtraLoras(d.recipeParams.extra_loras)
+                                const v = e.target.value.trim()
+                                next[index] = { ...next[index], blocks: v || undefined }
+                                return { ...d, recipeParams: { ...d.recipeParams, extra_loras: next } }
+                              })}
+                              className="h-7 w-full rounded-lg border border-white/10 bg-black/30 px-2 text-[11px] text-white/80 outline-none placeholder:text-white/20 focus:border-[#8b6cff]/50"
                             />
                             <button
                               type="button"

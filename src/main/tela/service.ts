@@ -82,6 +82,12 @@ export class TelaService {
    * 预览会挂到 B 的节点上，看起来就是「新任务的预览窗里出现了上一个任务的残像」。
    */
   private previewJob: Job | null = null
+  /** 直连后端的实时 HUD 进度（300ms 级），供节点进度环/工作台显示；轮询读数时优先采用它避免回跳 */
+  private liveProgress: { jobId: string; value: number; text: string; stepsTotal?: number; at: number } | null = null
+  /** 每个任务已经通知给界面的最大进度：HUD 与轮询两路读数统一取历史最大值，保证进度只进不退 */
+  private progressSeen = new Map<string, number>()
+  /** 日志面板 HUD 状态行节流：字符预览不再下发，只保留进度条/状态摘要 */
+  private lastHudLogAt = 0
 
   constructor(
     private client: TelaClient,
@@ -96,6 +102,40 @@ export class TelaService {
   private ensureStream(): void {
     if (this.streamOff) return
     this.streamOff = this.client.streamLogs((ev) => {
+      const hudText = ev['hud_text']
+      // 只有日志面板打开（logSubs>0）才需要把 HUD 状态行发给界面；关闭时不再无意义地跨 IPC 传帧。
+      // 同时过滤掉含半块字符（▀▄）的字符画预览行——画面预览只保留画布节点/工作台那条，日志里只看字符进度条。
+      if (Array.isArray(hudText) && this.logSubs > 0) {
+        const nowHud = Date.now()
+        if (nowHud - this.lastHudLogAt >= 120) {
+          this.lastHudLogAt = nowHud
+          const rows = (hudText as unknown[]).map((x) => String(x)).filter((l) => !/[▀▄]/.test(l))
+          if (rows.length) this.emit({ jobId: '', nodeId: '', type: 'hud', hudLines: rows })
+        }
+      }
+      const hp = ev['hud_progress'] as { text?: unknown; progress?: unknown; stepsTotal?: unknown } | undefined
+      if (hp && this.previewJob) {
+        const raw = Number(hp.progress)
+        if (Number.isFinite(raw)) {
+          const pj = this.previewJob
+          const text = String(hp.text || '生成中')
+          const stepsTotal = typeof hp.stepsTotal === 'number' ? hp.stepsTotal : undefined
+          const prev = this.progressSeen.get(pj.id) ?? -1
+          const value = Math.max(prev < 0 ? 0 : prev, Math.min(0.99, raw))
+          this.liveProgress = { jobId: pj.id, value, text, stepsTotal, at: Date.now() }
+          if (prev < 0 || value > prev + 0.001) {
+            this.progressSeen.set(pj.id, value)
+            this.emit({
+              jobId: pj.id,
+              nodeId: pj.nodeId ?? '',
+              type: 'progress',
+              progress: value,
+              message: text,
+              ...(stepsTotal ? { stepsTotal } : {})
+            })
+          }
+        }
+      }
       let frame: HudImage | null = null
       const line = ev['line']
       // Studio 把 kitty 帧走独立字段（kitty）逐块下发：一帧会切成上百块、每块一行。
@@ -953,7 +993,6 @@ export class TelaService {
     let lastPollError = ''
     let missingTicks = 0
     // 上一次已经通知给界面的进度：进度文本没变就不重复发（每次 progress 都会让整画布重渲染）
-    let lastVal = -1
     let lastText = ''
     let lastTextAt = 0
     /** 后端这轮真正跑的总步数，完成事件里一并回写 */
@@ -982,35 +1021,46 @@ export class TelaService {
             this.kittySeenFor = ''
             this.lastPreviewAt = 0
             this.ratioLock = undefined
+            this.liveProgress = null
           }
           const text = q.active.progress_text ?? ''
           // 去掉终端块字符与多余空白，只留 "step 3/4 · 34s / ~150s" 这种能看懂的摘要
           // 注意：块字符必须先在原文里剥掉，否则 "step ███ 3/4" 会让下面的 step 正则匹配不到，
           // 进度就永远停在兜底值 0.35，看上去像卡死
           const clean = text.replace(/[█▓▒░▀▄·]+/g, ' ').replace(/\s+/g, ' ').trim()
-          const pretty = clean
+          const live =
+            this.liveProgress && this.liveProgress.jobId === job.id && Date.now() - this.liveProgress.at < 3000
+              ? this.liveProgress
+              : null
+          const pretty = live ? live.text : clean
           const pct = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(clean)
           const step = /step\s+(\d+)\s*\/\s*(\d+)/i.exec(clean)
+          const loading = /loading\s+(\d+)\s*\/\s*(\d+)/i.exec(clean)
           // HUD 的「760.7 s / ~1542 s」是整段已耗时/预估总时长，能给出步内更细的百分比
           const clock = /(\d+(?:\.\d+)?)\s*s\s*\/\s*~?\s*(\d+(?:\.\d+)?)\s*s/i.exec(clean)
           // step N/M 的 M 就是后端真正在跑的步数：蒸馏/加速底座会把 25 步压到 4~8 步，
           // 面板填的数字不可信，只有这个才准
-          const stepsTotal = step ? Number(step[2]) : undefined
+          const stepsTotal = live?.stepsTotal ?? (step ? Number(step[2]) : undefined)
           if (stepsTotal && stepsTotal > 0) lastSteps = stepsTotal
           const timeRatio = clock && Number(clock[2]) > 0 ? Number(clock[1]) / Number(clock[2]) : undefined
-          const value = pct
-            ? Math.min(0.96, Number(pct[1]) / 100)
-            : timeRatio !== undefined
-              ? Math.min(0.96, Math.max(0.02, timeRatio))
-              : step
-                ? Math.min(0.96, 0.08 + (Number(step[1]) / Math.max(1, Number(step[2]))) * 0.88)
-                : 0.35
-          // 进度没有实际前进就不写库、不通知，避免无意义的整画布重渲染与写盘；
-          // 但百分比长时间不动时每 3 秒补发一次文本，否则界面上看起来像卡死
-          const advanced = lastVal < 0 || Math.abs(value - lastVal) >= 0.002
+          const rawValue = live
+            ? live.value
+            : loading
+              ? Math.min(0.18, 0.03 + (Number(loading[1]) / Math.max(1, Number(loading[2]))) * 0.15)
+              : pct
+                ? Math.min(0.96, Number(pct[1]) / 100)
+                : timeRatio !== undefined
+                  ? Math.min(0.96, Math.max(0.02, timeRatio))
+                  : step
+                    ? Math.min(0.93, 0.18 + (Number(step[1]) / Math.max(1, Number(step[2]))) * 0.75)
+                    : 0.35
+          // 进度没有实际前进就不写库、不通知；HUD 与轮询共用 progressSeen 作为单调下限，绝不向回跳
+          const prevSeen = this.progressSeen.get(job.id) ?? -1
+          const value = Math.max(prevSeen < 0 ? 0 : prevSeen, Math.min(0.99, rawValue))
+          const advanced = prevSeen < 0 || value > prevSeen + 0.002
           const alive = pretty && pretty !== lastText && Date.now() - lastTextAt >= 3000
           if (advanced || alive) {
-            lastVal = value
+            if (advanced) this.progressSeen.set(job.id, value)
             if (alive) {
               lastText = pretty
               lastTextAt = Date.now()

@@ -70,6 +70,8 @@ export default function App(): JSX.Element {
   const patchJob = useApp((s) => s.patchJob)
   const refreshAssets = useApp((s) => s.refreshAssets)
   const currentProjectId = useApp((s) => s.currentProjectId)
+  const hardwareAutoApplied = useApp((s) => !!s.config?.hardwareProfile?.autoApplied)
+  const telaOnline = useApp((s) => !!s.tela?.online)
 
   const openWorkbench = async (): Promise<void> => {
     // 必须已有明确项目才进入工作台；首页入口会先弹项目选择，选定后再调用这里
@@ -110,6 +112,12 @@ export default function App(): JSX.Element {
       if (timer) clearTimeout(timer)
     }
   }, [])
+
+  // 首次启动（配置里还没有 hardwareProfile）自动按本机硬件写入推荐配置；之后不再自动改动，设置页可一键重新应用
+  useEffect(() => {
+    if (!ready || hardwareAutoApplied || !telaOnline) return
+    void useApp.getState().applyHardwareRecommendation({ source: 'startup' })
+  }, [ready, hardwareAutoApplied, telaOnline])
 
   useEffect(() => {
     const off = window.api.tela.on((e) => {

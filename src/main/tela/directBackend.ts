@@ -62,7 +62,8 @@ function isTelaHudLine(s: string): boolean {
     /[▀▄█▓▒░]/.test(s) ||
     /^vram\s+\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?\s*GiB/i.test(s) ||
     /\bstep\s+\d+\s*\/\s*\d+/.test(s) ||
-    /\bcompute\s+spark\b/i.test(s) ||
+    /\b(?:loading|done)\s+\d+\s*\/\s*\d+\b/i.test(s) ||
+    /\bcompute\s+(?:spark|dense)\b/i.test(s) ||
     /→\s+\S+\.(?:mp4|png|webp)\s*\(enc\s/i.test(s)
   )
 }
@@ -133,7 +134,7 @@ export class DirectBackend {
   private rootDir = ''
   private engineVersion = ''
   private doctor: Record<string, unknown> = {}
-  private gpus: Array<{ index: number; name: string; vram_total_gb?: number }> = []
+  private gpus: Array<{ index: number; name: string; vram_total_gb?: number; vram_free_gb?: number; gpu_cc?: number }> = []
   private downloadBusy = false
   private stopFlag = false
   private history: TelaTask[] = []
@@ -243,11 +244,20 @@ export class DirectBackend {
       this.engineVersion = 'tela'
     }
     try {
-      const g = spawnSync('nvidia-smi', ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'], { timeout: 4000, windowsHide: true })
+      // 一次拿全：型号 / 总显存 / 空闲显存 / 算力（老驱动不支持 compute_cap 时退回基础字段）
+      const querySmi = (fields: string): ReturnType<typeof spawnSync> =>
+        spawnSync('nvidia-smi', [`--query-gpu=${fields}`, '--format=csv,noheader,nounits'], { timeout: 4000, windowsHide: true })
+      let g = querySmi('name,memory.total,memory.free,compute_cap')
+      let hasCap = g.status === 0 && String(g.stdout || '').trim().length > 0
+      if (!hasCap) g = querySmi('name,memory.total,memory.free')
+      if (g.status !== 0 || !String(g.stdout || '').trim()) g = querySmi('name,memory.total')
       const lines = String(g.stdout || '').trim().split(/\r?\n/).filter(Boolean)
       this.gpus = lines.map((line, index) => {
-        const [name, mem] = line.split(',').map((s) => s.trim())
-        return { index, name: name || 'GPU', vram_total_gb: mem ? Math.round(Number(mem) / 102.4) / 10 : undefined }
+        const [name, mem, free, cap] = line.split(',').map((s) => s.trim())
+        const totalGb = mem && Number.isFinite(Number(mem)) ? Math.round((Number(mem) / 1024) * 10) / 10 : undefined
+        const freeGb = free && Number.isFinite(Number(free)) ? Math.round((Number(free) / 1024) * 10) / 10 : undefined
+        const cc = hasCap && cap && Number.isFinite(Number(cap)) ? Number(cap) : undefined
+        return { index, name: name || 'GPU', vram_total_gb: totalGb, vram_free_gb: freeGb, gpu_cc: cc }
       })
     } catch {
       this.gpus = []
@@ -543,6 +553,7 @@ export class DirectBackend {
       CUDA_DEVICE_ORDER: 'PCI_BUS_ID',
       TELA_MODELS: this.modelsDir(),
       TELA_SPILL_DIR: this.spillDir(),
+      ...(process.env.TELA_CACHE ? {} : { TELA_CACHE: path.join(path.dirname(this.spillDir()), 'cache') }),
       TELA_VIDEO_CODEC: String(this.config.video_codec || 'h264_nvenc'),
       ...(this.config.video_preset ? { TELA_VIDEO_PRESET: String(this.config.video_preset) } : {})
     }
@@ -572,23 +583,148 @@ export class DirectBackend {
         const finish = (res: { canceled: boolean; error?: string }): void => {
           if (settled) return
           settled = true
+          this.broadcast({ hud_text: [] })
           resolve(res)
         }
+
+        // 与官方 Studio 一致：HUD 每帧刷新只更新字符画和 progress_text，日志不再按 step/compute/vram 定时追加，
+        // 只在阶段里程碑变化时记一行（loading / encode / step N/M / decode / done），避免日志面板被刷屏。
+        let lastHudMilestone = ''
+        const logHudMilestone = (summary: string): void => {
+          if (!summary) return
+          const m = /\b(step\s+\d+\s*\/\s*\d+|done\s+\d+\s*\/\s*\d+|encode|decode|calibrate|loading)\b/i.exec(summary)
+          if (!m) return
+          const key = m[1].toLowerCase().replace(/\s+/g, ' ')
+          if (key === lastHudMilestone) return
+          lastHudMilestone = key
+          this.log(`[Tela] ${summary}`)
+        }
+
+        // 把 HUD 状态行换算成连续进度，实时推给节点/工作台：
+        // loading x/y → 3%..18%，step n/m 结合步内耗时估算 → 18%..93%，decode/done → 96%+。
+        // 二采/加速会产生两条并行的 step 进度（如 6 步本地条 + 8 步总条），且第二段会重置成 1/2：
+        // 这里按 CLI 的 --steps / --latent-upscaler S1+S2 只认主进度条，避免两条流来回覆盖导致进度环前后跳。
+        const stepsIdx = cmd.indexOf('--steps')
+        const cfgRawSteps = stepsIdx >= 0 ? Number(cmd[stepsIdx + 1]) : Number(job.body.steps)
+        const cfgTotalSteps = Number.isFinite(cfgRawSteps) && cfgRawSteps > 0 ? Math.round(cfgRawSteps) : 0
+        const luIdx = cmd.indexOf('--latent-upscaler')
+        const luSpec = luIdx >= 0 ? String(cmd[luIdx + 1] || '') : ''
+        const splitMatch = /:(\d+)\+(\d+)(?::|$)/.exec(luSpec)
+        const cfgSplitS1 = splitMatch ? Number(splitMatch[1]) : 0
+        const cfgSplitS2 = splitMatch ? Number(splitMatch[2]) : 0
+        const stepStartByDenom = new Map<number, { stepNo: number; startSec: number }>()
+        const computeHudProgress = (summary: string): { progress: number; stepsTotal?: number } | null => {
+          const load = /\bloading\s+(\d+)\s*\/\s*(\d+)\b/i.exec(summary)
+          if (load) {
+            const ratio = Math.max(0, Math.min(1, Number(load[1]) / Math.max(1, Number(load[2]))))
+            return { progress: 0.03 + ratio * 0.15 }
+          }
+          const step = /\bstep\s+(\d+)\s*\/\s*(\d+)\b/i.exec(summary)
+          if (step) {
+            const stepNo = Number(step[1])
+            const denom = Math.max(1, Number(step[2]))
+            const clock = /(\d+(?:\.\d+)?)\s*s\s*\/\s*~?\s*(\d+(?:\.\d+)?)\s*s/i.exec(summary)
+            const elapsed = clock ? Number(clock[1]) : 0
+            const total = clock ? Number(clock[2]) : 0
+            let st = stepStartByDenom.get(denom)
+            if (!st || st.stepNo !== stepNo) {
+              st = { stepNo, startSec: elapsed }
+              stepStartByDenom.set(denom, st)
+            }
+            const perStep = total > 0 ? total / denom : 0
+            const frac = perStep > 0 ? Math.max(0, Math.min(0.98, (elapsed - st.startSec) / perStep)) : 0.35
+
+            let overallTotal = denom
+            let overallStep = stepNo - 1 + frac
+            if (cfgTotalSteps > 0 && cfgSplitS1 > 0 && cfgSplitS2 > 0) {
+              if (denom === cfgTotalSteps) {
+                // 主进度条：总步数口径（二采第一段 step 1/8..6/8，或普通单段）
+                overallTotal = cfgTotalSteps
+                overallStep = stepNo - 1 + frac
+              } else if (denom === cfgSplitS2) {
+                // 第二段：Tela 会重置为 1/S2..S2/S2，换算回总步数的后半段
+                const base = Math.min(cfgSplitS1, cfgTotalSteps - 1)
+                const remain = Math.max(1, cfgTotalSteps - base)
+                overallTotal = cfgTotalSteps
+                overallStep = base + (stepNo - 1 + frac) * (remain / denom)
+              } else if (denom === cfgSplitS1) {
+                // 第一段并行的本地步数条（如 6/6），和总步数条重复，直接忽略
+                return null
+              } else {
+                return null
+              }
+            } else if (cfgTotalSteps > 0 && denom !== cfgTotalSteps) {
+              // 配置了总步数时，忽略其它辅助进度条，只认总步数
+              return null
+            }
+            const stepTotal = cfgTotalSteps > 0 ? cfgTotalSteps : denom
+            const norm = Math.max(0, Math.min(1, overallStep / Math.max(1, overallTotal)))
+            return {
+              progress: Math.min(0.93, 0.18 + norm * 0.75),
+              stepsTotal: stepTotal
+            }
+          }
+          const done = /\bdone\s+(\d+)\s*\/\s*(\d+)\b/i.exec(summary)
+          if (done) return { progress: 0.93 + Math.min(1, Number(done[1]) / Math.max(1, Number(done[2]))) * 0.03 }
+          if (/\bdecode\b/i.test(summary)) return { progress: 0.96 }
+          if (/\bencode\b/i.test(summary)) return { progress: 0.04 }
+          const pct = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(summary)
+          if (pct) return { progress: Math.min(0.96, Math.max(0.02, Number(pct[1]) / 100)) }
+          return null
+        }
+        let lastHudProgressAt = 0
+        let lastHudProgressVal = -1
+        let lastHudProgressText = ''
+
+        // Tela 每帧 HUD 用 ANSI 真彩半块字符画实时画面；直连模式需把整帧 hud_lines 发给 service，
+        // 由 hudToPng 转成 PNG（TAEH3 不可用时线性预览仍能显示）。每帧以「光标上移 N 行」开头。
+        let hudFrame: string[] = []
+        let hudArt: string[] = []
+        const hudStatus = new Map<string, string>()
+        let lastHudTextAt = 0
+        const broadcastHudText = (force = false): void => {
+          const rows = [...hudArt, ...hudStatus.values()]
+          if (!rows.length) return
+          const now = Date.now()
+          if (!force && now - lastHudTextAt < 100) return
+          lastHudTextAt = now
+          this.broadcast({ hud_text: rows })
+        }
+        const flushHudFrame = (): void => {
+          if (!hudFrame.length) return
+          const lines = hudFrame
+          hudFrame = []
+          hudArt = lines
+          this.broadcast({ hud_lines: lines })
+          broadcastHudText(true)
+        }
+        this.broadcast({ hud_text: [] })
 
         const handleLine = (rawLine: string, _isErr: boolean): void => {
           const line = rawLine.replace(/\r$/, '')
           if (!line) return
           if (line.includes('\x1b_G')) {
+            flushHudFrame()
             this.broadcast({ kitty: line })
             return
           }
           // HUD 会用 \r 覆盖同一行；按 \r 拆开，避免结尾的原始错误被整段当成 HUD 丢掉。
           for (const seg of line.split('\r')) {
             if (!seg.trim()) continue
+            if (/^\x1b\[\d+A$/.test(seg)) {
+              flushHudFrame()
+              continue
+            }
             const clean = stripAnsi(seg).trim()
             if (!clean) continue
-            this.log(clean)
+            const isArt = /[▀▄]/.test(clean)
+            if (isArt) {
+              hudFrame.push(seg)
+              if (hudFrame.length > 64) hudFrame = hudFrame.slice(-48)
+            }
             if (!isTelaHudLine(clean)) {
+              // HUD 行每帧都会通过 \r 刷新，不能写进日志流，否则 24fps 预览会把日志面板和 SSE 刷爆
+              this.log(clean)
               nonHudLines.push(clean)
               if (nonHudLines.length > 80) nonHudLines = nonHudLines.slice(-60)
               const isPerfTag = /^\[tela:perf\]/i.test(clean)
@@ -600,40 +736,77 @@ export class DirectBackend {
             // tela HUD 的进度行是「step 3/8 ███ 760.7 s / ~1542 s」，不含 %；
             // 只认 % 会让 progress_text 永远停在上一条，前端进度像卡在第一步。
             const hud = /step\s+\d+\s*\/\s*\d+/i.test(clean)
+            const loading = /\bloading\s+\d+\s*\/\s*\d+/i.test(clean) || /\bdone\s+\d+\s*\/\s*\d+/i.test(clean)
             const pct = /(\d{1,3}(?:\.\d+)?)\s*%/.exec(clean)
-            if (hud || pct) {
-              const summary = clean
-                .replace(/[█▓▒░▀▄·]+/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim()
-                .slice(0, 160)
-              if (summary) job.task.progress_text = summary
+            // 去掉半块预览字符后剩下的才是可读状态（step / compute / vram / tela）；纯预览行会变成空串
+            const summary = clean
+              .replace(/[█▓▒░▀▄·]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 200)
+            if ((hud || pct || loading) && summary) job.task.progress_text = summary
+            if (isTelaHudLine(clean)) {
+              if (!isArt) {
+                const cat = /\bstep\b/i.test(summary)
+                  ? 'step'
+                  : /\bloading\b/i.test(summary)
+                    ? 'loading'
+                    : /\bcompute\b/i.test(summary)
+                      ? 'compute'
+                      : /\bvram\b/i.test(summary)
+                        ? 'vram'
+                        : /\b(?:encode|decode|done)\b/i.test(summary)
+                          ? 'stage'
+                          : 'status'
+                hudStatus.set(cat, seg)
+                broadcastHudText()
+              }
+              logHudMilestone(summary)
+              const hp = computeHudProgress(summary)
+              if (hp) {
+                const now = Date.now()
+                // 进度只增不退：任何并行进度条/阶段切换都取历史最大值，节点进度环按实际进度向前走
+                const value = Math.max(lastHudProgressVal, Math.min(0.93, hp.progress))
+                if (value - lastHudProgressVal >= 0.002 || (now - lastHudProgressAt >= 300 && summary !== lastHudProgressText)) {
+                  lastHudProgressAt = now
+                  lastHudProgressVal = value
+                  lastHudProgressText = summary
+                  this.broadcast({
+                    hud_progress: {
+                      text: summary,
+                      progress: value,
+                      ...(typeof hp.stepsTotal === 'number' ? { stepsTotal: hp.stepsTotal } : {})
+                    }
+                  })
+                }
+              }
             }
           }
         }
 
         child.stdout.setEncoding('utf8')
         child.stderr.setEncoding('utf8')
-        child.stdout.on('data', (chunk: string) => {
-          outBuf += chunk
-          let idx = outBuf.indexOf('\n')
-          while (idx >= 0) {
-            handleLine(outBuf.slice(0, idx), false)
-            outBuf = outBuf.slice(idx + 1)
-            idx = outBuf.indexOf('\n')
+        // Tela 的终端预览（HUD 与 kitty 真帧）是用 \r 覆盖同一行刷新的，很多帧内部根本没有 \n。
+        // 如果只按 \n 切行，实时预览会一直憋在缓冲区里，直到任务结束才被当成一行吐出来，画布就看不到预览。
+        // 这里按 \r / \n 逐段切：HUD 进度行及时出日志，kitty 帧及时广播给 service 解码成 PNG。
+        const feed = (which: 'out' | 'err', chunk: string): void => {
+          const isErr = which === 'err'
+          let buf = (which === 'out' ? outBuf : errBuf) + chunk
+          let start = 0
+          for (let i = 0; i < buf.length; i += 1) {
+            const c = buf.charCodeAt(i)
+            if (c === 10 || c === 13) {
+              handleLine(buf.slice(start, i), isErr)
+              start = i + 1
+            }
           }
-          if (outBuf.length > 4_000_000) outBuf = ''
-        })
-        child.stderr.on('data', (chunk: string) => {
-          errBuf += chunk
-          let idx = errBuf.indexOf('\n')
-          while (idx >= 0) {
-            handleLine(errBuf.slice(0, idx), true)
-            errBuf = errBuf.slice(idx + 1)
-            idx = errBuf.indexOf('\n')
-          }
-          if (errBuf.length > 4_000_000) errBuf = ''
-        })
+          if (start > 0) buf = buf.slice(start)
+          if (buf.length > 4_000_000) buf = ''
+          if (which === 'out') outBuf = buf
+          else errBuf = buf
+        }
+        child.stdout.on('data', (chunk: string) => feed('out', chunk))
+        child.stderr.on('data', (chunk: string) => feed('err', chunk))
         child.on('error', (e) => {
           finish({ canceled: !!job.canceled, error: `Tela 引擎启动失败：${e.message}` })
         })
@@ -733,6 +906,20 @@ export class DirectBackend {
   private status(): TelaStatusResponse {
     const modelsDir = this.modelsDir()
     const scan: TelaScan = scanModelsDirect({ modelsDir, extraDirs: this.extraDirs() })
+    const activeIndex = Number(this.config.gpu_device || 0) || 0
+    const activeGpu = this.gpus.find((g) => g.index === activeIndex) ?? this.gpus[0]
+    const vramTotal = activeGpu?.vram_total_gb
+    const vramPresets = vramTotal
+      ? {
+          vram_total_gb: vramTotal,
+          safe_vram_gb: Math.max(2, Math.round((vramTotal - 2) * 10) / 10),
+          low_gb: Math.max(2, Math.round((vramTotal - 3) * 10) / 10),
+          recommended_gb: Math.max(2, Math.round((vramTotal - 2) * 10) / 10),
+          high_gb: Math.max(2, Math.round((vramTotal - 1) * 10) / 10),
+          min_custom_gb: 2,
+          max_custom_gb: vramTotal
+        }
+      : undefined
     return {
       version: `direct (${this.engineVersion})`,
       config: {
@@ -746,11 +933,16 @@ export class DirectBackend {
         tela_exe_ok: !!this.opts.engineExe() && fs.existsSync(this.opts.engineExe() as string),
         ffmpeg_ok: !!this.findFfmpeg(),
         gpus: this.gpus,
-        active_gpu_device: Number(this.config.gpu_device || 0),
+        active_gpu_device: activeIndex,
+        vram_presets: vramPresets,
         doctor: {
           ...this.doctor,
           tela_caps: ((this.doctor as { tela_caps?: Record<string, unknown> }).tela_caps ?? {}) as never,
-          vram_total_gb: this.gpus[0]?.vram_total_gb
+          vram_total_gb: vramTotal,
+          vram_free_gb: activeGpu?.vram_free_gb,
+          gpu_cc: activeGpu?.gpu_cc,
+          ram_total_gb: Math.round(os.totalmem() / 1024 ** 3),
+          ram_avail_gb: Math.round(os.freemem() / 1024 ** 3)
         } as never
       },
       models: scan,

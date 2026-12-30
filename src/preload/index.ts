@@ -126,6 +126,8 @@ const api = {
       ipcRenderer.invoke(IPC.telaQueuePause, paused),
     queueReorder: (taskId: string, direction: 'up' | 'down' | 'top'): Promise<{ ok: boolean; queue?: TelaQueueSnapshot }> =>
       ipcRenderer.invoke(IPC.telaQueueReorder, taskId, direction),
+    queueCancel: (taskId: string): Promise<{ ok: boolean; reason?: string }> =>
+      ipcRenderer.invoke(IPC.telaQueueCancel, taskId),
     queueClear: (): Promise<{ ok: boolean; queue?: TelaQueueSnapshot }> => ipcRenderer.invoke(IPC.telaQueueClear),
     /** 抽视频最后一帧（落项目资产），用于「尾帧续拍」 */
     lastFrame: (args: { projectId: string; videoPath: string }): Promise<TelaLastFrameResult> =>
@@ -159,6 +161,13 @@ const api = {
     onLog: (cb: (line: string) => void): (() => void) => {
       const handler = (_: unknown, e: TelaEvent): void => {
         if (e.type === 'logline' && e.line) cb(e.line)
+      }
+      ipcRenderer.on(IPC.telaEvent, handler)
+      return () => ipcRenderer.removeListener(IPC.telaEvent, handler)
+    },
+    onHud: (cb: (lines: string[]) => void): (() => void) => {
+      const handler = (_: unknown, e: TelaEvent): void => {
+        if (e.type === 'hud' && Array.isArray(e.hudLines)) cb(e.hudLines)
       }
       ipcRenderer.on(IPC.telaEvent, handler)
       return () => ipcRenderer.removeListener(IPC.telaEvent, handler)

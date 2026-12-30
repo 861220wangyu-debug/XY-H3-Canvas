@@ -4,6 +4,7 @@ import { useApp } from '../../lib/store'
 import { useTelaScan } from '../../lib/telaModels'
 import { LoraPicker } from './LoraPicker'
 import { LoraStrengthInput } from './LoraStrengthInput'
+import { recipeParamsWithHardware } from '@shared/hardwareProfile'
 import type { NodeGen } from '@shared/types'
 
 const SEL =
@@ -43,8 +44,10 @@ export function TelaExpert({
   // 模型清单走全应用共享缓存：挂载即取，展开时不会先空一拍
   const scan = useTelaScan()
   const [open, setOpen] = React.useState(false)
-  const rp = gen.recipeParams ?? {}
+  const hwProfile = useApp((s) => s.config?.hardwareProfile)
   const isImage = kind === 'image'
+  // 节点自己填过的项优先；没填过的专家参数用硬件推荐兜底（真实提交同样按这个口径合并）
+  const rp = recipeParamsWithHardware(hwProfile, gen.recipeParams, kind)
   /** 本机算力：给 fp8 / fp4 这类要硬件档位的选项做提示，不让它默默选错 */
   const gpuCc = Number(useApp((s) => s.tela?.env?.doctor?.gpu_cc ?? 0))
 
@@ -77,6 +80,33 @@ export function TelaExpert({
   })()
 
   const label = 'space-y-0.5 text-[10px] text-white/40'
+  const loraGateBlock = (
+    <div className="col-span-4 rounded-md border border-white/[0.06] bg-white/[0.02] p-1.5">
+      <div className="mb-1 flex items-center gap-2 text-[10px] text-white/45">
+        LoRA 门控
+        <span className="text-[9px] text-white/25">tela v0.6.3 · 留空不启用；填 sigma 自动按 branch 挂载</span>
+      </div>
+      <div className="grid grid-cols-4 gap-1.5">
+        <label className={label} title="主 LoRA 生效的 sigma 区间，格式 lo..hi（0..1），如 0..0.5">
+          主 LoRA sigma
+          <input className={NUM} value={str('lora_sigma')} placeholder="0..0.5" onChange={(e) => set('lora_sigma', e.target.value.trim())} />
+        </label>
+        <label className={label} title="主 LoRA 只挂载指定 DiT block，如 0..41 或 0,5..12">
+          主 LoRA blocks
+          <input className={NUM} value={str('lora_blocks')} placeholder="0..41" onChange={(e) => set('lora_blocks', e.target.value.trim())} />
+        </label>
+        <label className={label} title="副 LoRA 生效的 sigma 区间（lo..hi），需配 branch；留空不启用">
+          副 LoRA sigma
+          <input className={NUM} value={str('lora2_sigma')} placeholder="0..0.5" onChange={(e) => set('lora2_sigma', e.target.value.trim())} />
+        </label>
+        <label className={label} title="副 LoRA 只挂载指定 block，如 0,5..12；与 ref 模式互斥">
+          副 LoRA blocks
+          <input className={NUM} value={str('lora2_blocks')} placeholder="0,5..12" onChange={(e) => set('lora2_blocks', e.target.value.trim())} />
+        </label>
+      </div>
+    </div>
+  )
+
   const checkbox = (key: string, text: string, title?: string): JSX.Element => (
     <label className="flex items-center gap-1.5 pt-3 text-[10px] text-white/45" title={title}>
       <input type="checkbox" className={BOX} checked={bool(key)} onChange={(e) => set(key, e.target.checked)} />
@@ -245,6 +275,7 @@ export function TelaExpert({
                   onChange={(v) => set('lora2_strength', v)}
                 />
               </label>
+              {loraGateBlock}
 
               <label className={label}>
                 DiT 量化
@@ -448,6 +479,7 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
+              {loraGateBlock}
               <label className={label}>
                 DiT 量化
                 <select className={SEL} value={str('dit_quant') || 'auto'} onChange={(e) => set('dit_quant', e.target.value)}>
@@ -713,6 +745,19 @@ export function TelaExpert({
                   ))}
                 </select>
               </label>
+              <label className={label} title="Tela v0.6.0+：前缀噪声增强（0..0.5）。仅视频续写或 Window 融合 pin/warmup 时有意义；0 或留空保持默认。与局部重绘 / 配音 / facefix 互斥">
+                前缀噪声增强
+                <input
+                  className={NUM}
+                  type="number"
+                  min={0}
+                  max={0.5}
+                  step={0.01}
+                  value={num('prefix_noise_aug')}
+                  placeholder="0（关闭）"
+                  onChange={(e) => set('prefix_noise_aug', e.target.value === '' ? '' : Number(e.target.value))}
+                />
+              </label>
               <label className={label}>
                 RoPE
                 <select className={SEL} value={str('window_rope') || 'local'} onChange={(e) => set('window_rope', e.target.value)}>
@@ -804,7 +849,7 @@ export function TelaExpert({
                   <option value="pcrg">pcrg</option>
                 </select>
               </label>
-              <label className={label} title="引导视频编码前的像素预算（MP），默认 0.23；仅影响 --ref 视频，单条 :Xmp 仍优先">
+              <label className={label} title="引导视频编码前的像素预算（MP），默认 0.23；v0.6.2+ 同时用于解码时缩放参考图/引导视频（不放大）；单条 :Xmp 仍优先">
                 引导视频预算 MP
                 <input
                   className={NUM}
@@ -964,6 +1009,33 @@ export function TelaExpert({
                     </p>
                   </>
                 )}
+              </section>
+
+              <section className="col-span-4 rounded-lg border border-white/[0.07] bg-white/[0.025] p-2">
+                <div className="mb-1 flex items-center gap-2 text-[10.5px] text-white/60">
+                  多段 Latent 合并解码
+                  <span className="text-[9px] text-white/30">tela decode · v0.6.0+ 单次连续解码，减少接缝</span>
+                </div>
+                <textarea
+                  className="scroll-area h-16 w-full resize-none rounded-md border border-white/8 bg-white/[0.04] p-1.5 text-[10.5px] leading-relaxed text-white/80 outline-none placeholder:text-white/20"
+                  value={str('latent_decode_inputs')}
+                  placeholder={'每行一个 .safetensors 路径（第一行如 E:/out/seg1.safetensors）\n第二段起可加 :overlap=auto 或 :overlap=17'}
+                  onChange={(e) => set('latent_decode_inputs', e.target.value)}
+                />
+                <div className="mt-1 grid grid-cols-4 gap-1.5">
+                  <label className={label + ' col-span-2'} title="未在每行写 :overlap= 时，从第二段起统一使用；auto 由引擎按 5+17k 相位自动选">
+                    默认重叠帧（overlap）
+                    <input
+                      className={NUM}
+                      value={str('latent_decode_overlap')}
+                      placeholder="auto（可填 5+17k）"
+                      onChange={(e) => set('latent_decode_overlap', e.target.value.trim())}
+                    />
+                  </label>
+                  <div className="col-span-2 self-end text-[9px] leading-relaxed text-white/30">
+                    填了就跳过本次 render，直接把这些 latent 连续解码到本节点输出；使用当前 CRF / 像素格式 / 编码器 / VAE 解码设置。
+                  </div>
+                </div>
               </section>
 
               <label className="col-span-4 space-y-0.5 text-[10px] text-white/40">

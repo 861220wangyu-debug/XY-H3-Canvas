@@ -56,9 +56,10 @@ export const IPC = {
   telaTask: 'tela:task',
   /** 取消当前正在跑的任务（Tela 的 /api/task/cancel 是全局取消，不带 task_id） */
   telaTaskCancel: 'tela:taskCancel',
-  /** 队列控制：暂停 / 排序 / 清空 */
+  /** 队列控制：暂停 / 排序 / 清空 / 取消单个任务 */
   telaQueuePause: 'tela:queuePause',
   telaQueueReorder: 'tela:queueReorder',
+  telaQueueCancel: 'tela:queueCancel',
   telaQueueClear: 'tela:queueClear',
   /** 从视频抽最后一帧（ffmpeg 本地抽取，落项目资产） */
   telaLastFrame: 'tela:lastFrame',
@@ -161,11 +162,13 @@ export interface ComfyEvent {
 export interface TelaEvent {
   jobId: string
   nodeId: string
-  type: 'queued' | 'progress' | 'preview' | 'succeeded' | 'failed' | 'canceled' | 'log' | 'logline'
+  type: 'queued' | 'progress' | 'preview' | 'succeeded' | 'failed' | 'canceled' | 'log' | 'logline' | 'hud'
   progress?: number
   message?: string
   /** Tela 原始日志行（/api/logs/stream 的 line 字段） */
   line?: string
+  /** 生成日志面板顶部固定显示的 ANSI 字符 HUD（字符画预览 + 字符进度条） */
+  hudLines?: string[]
   /** Tela 预览帧（data:image/png;base64） */
   preview?: string
   previewSize?: { w: number; h: number }

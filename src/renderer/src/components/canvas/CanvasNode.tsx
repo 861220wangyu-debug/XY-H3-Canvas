@@ -384,10 +384,10 @@ function NodeCardBase({
               <div className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-[#13d5ff]">引用上游</div>
             </div>
           )}
+
         </div>
 
-        {/* 生成进度：沿节点框跑一圈（起点左上，顺时针走到起点即 100%）。
-            不用底部横条——那条和圆角、1px 边框本来就对不齐，会露一截。 */}
+        {/* 生成进度：沿节点框跑一圈（起点左上，顺时针走到起点即 100%）。 */}
         {isBusy && h > 24 && (
           <svg
             className="pointer-events-none absolute inset-0 z-20 overflow-visible"

@@ -1,5 +1,10 @@
 import { create } from 'zustand'
-import type { Asset, AppConfig, BackendStatus, ComfyStatus, Job, Project } from '@shared/types'
+import type { Asset, AppConfig, BackendStatus, ComfyStatus, HardwareProfile, Job, Project } from '@shared/types'
+import {
+  collectHardwareInput,
+  hardwareInputFromProfile,
+  recommendHardwareConfig
+} from '@shared/hardwareProfile'
 
 export interface Toast {
   id: string
@@ -25,6 +30,8 @@ interface AppState {
   patchConfig: (patch: Partial<AppConfig>) => Promise<void>
   setComfyStatus: (s: ComfyStatus) => void
   setTelaStatus: (s: BackendStatus) => void
+  /** 按本机硬件写入推荐配置；startup 只自动执行一次，manual 由设置页一键触发 */
+  applyHardwareRecommendation: (opts?: { source?: 'startup' | 'manual' }) => Promise<HardwareProfile | null>
   refreshProjects: () => Promise<void>
   createProject: (name: string) => Promise<Project>
   selectProject: (id: string) => Promise<void>
@@ -86,6 +93,53 @@ export const useApp = create<AppState>((set, get) => ({
   setComfyStatus: (s) => set({ comfy: s }),
 
   setTelaStatus: (s) => set({ tela: s }),
+
+  applyHardwareRecommendation: async (opts) => {
+    const source = opts?.source ?? 'manual'
+    const state = get()
+    const config = state.config
+    if (!config) return null
+    if (state.busy['hardwareRecommend']) return config.hardwareProfile ?? null
+    const input = collectHardwareInput(state.tela) ?? hardwareInputFromProfile(config.hardwareProfile)
+    if (!input) {
+      if (source === 'manual') get().toast('未检测到可用显卡信息：请先启动 Tela 服务并刷新状态', 'warn')
+      return null
+    }
+    const rec = recommendHardwareConfig(input)
+    set((s) => ({ busy: { ...s.busy, hardwareRecommend: true } }))
+    try {
+      let telaSaved = false
+      let telaErr = ''
+      const live = get()
+      if (live.tela?.online) {
+        try {
+          const status = await window.api.tela.saveSettings(rec.telaSettings)
+          set({ tela: status })
+          telaSaved = true
+        } catch (e) {
+          telaErr = e instanceof Error ? e.message : String(e)
+        }
+      }
+      const saved = await window.api.config.patch({
+        gen: { ...config.gen, ...rec.gen },
+        hardwareProfile: rec.profile
+      })
+      set({ config: saved })
+      if (source === 'manual') {
+        if (live.tela?.online && !telaSaved) get().toast(`画布默认值已应用；Tela 引擎设置写入失败：${telaErr}`, 'warn')
+        else if (!live.tela?.online) get().toast('画布默认值已应用；Tela 当前离线，引擎设置未写入', 'warn')
+        else get().toast('已按本机硬件应用推荐配置', 'ok')
+      } else {
+        get().toast(`已根据本机 ${rec.profile.gpuName || '硬件'} 自动应用推荐配置`, 'ok')
+      }
+      return rec.profile
+    } catch (e) {
+      get().toast(e instanceof Error ? e.message : String(e), 'error')
+      return null
+    } finally {
+      set((s) => ({ busy: { ...s.busy, hardwareRecommend: false } }))
+    }
+  },
 
   refreshProjects: async () => {
     const projects = await window.api.project.list()

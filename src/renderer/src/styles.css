@@ -650,6 +650,11 @@ button:focus-visible {
   50% { box-shadow: 0 0 0 1px rgba(53, 230, 194, 0.85), 0 0 32px rgba(53, 230, 194, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
 }
 .node-running { animation: node-breathe 2.1s ease-in-out infinite; }
+@keyframes node-progress-sheen {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(520%); }
+}
+.node-progress-sheen { animation: node-progress-sheen 1.5s linear infinite; }
 .node-error {
   animation: ui-shake 0.32s ease-out 1;
   box-shadow: 0 0 0 1px rgba(255, 92, 108, 0.6), 0 0 24px rgba(255, 92, 108, 0.22) !important;
